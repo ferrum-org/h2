@@ -24,6 +24,7 @@ pub struct Decoder {
     pub(crate) nginx: Option<crate::server::Nginx>,
     pub(crate) malformed: bool,
     pub(crate) fatal: bool,
+    pub(crate) unfinished: bool,
     block: NginxBlock,
 }
 
@@ -198,6 +199,7 @@ impl Decoder {
             nginx: None,
             malformed: false,
             fatal: false,
+            unfinished: false,
             block: NginxBlock::default(),
         }
     }
@@ -236,6 +238,12 @@ impl Decoder {
         tracing::trace!("decode");
 
         while let Some(ty) = peek_u8(src) {
+            // XRAY PATCH (section 25): nginx begins no field with less left of
+            // an unfinished header block.
+            const LEAST: usize = 4;
+            if self.nginx.is_some() && self.unfinished && src.remaining() < LEAST {
+                return Err(DecoderError::NeedMore(NeedMore::UnexpectedEndOfStream));
+            }
             // At this point we are always at the beginning of the next block
             // within the HPACK data. The type of the block can always be
             // determined from the first byte.

@@ -200,6 +200,9 @@ struct FrameDecoder {
     /// XRAY PATCH (section 25): the last stream opened, if frames for a later
     /// one are nothing, as to nginx.
     opened: Option<frame::StreamId>,
+
+    /// XRAY PATCH (section 25): the header block is for a stream opened before.
+    repeated: bool,
 }
 
 /// Partially loaded headers frame
@@ -449,6 +452,7 @@ impl FrameDecoder {
             ),
             partial: None,
             opened: None,
+            repeated: false,
         }
     }
 
@@ -469,7 +473,7 @@ impl FrameDecoder {
     fn hpack_reason(&self, error: &frame::Error) -> Reason {
         use hpack::DecoderError::{EmptyName, NeedMore, StringTooLong};
         match error {
-            _ if self.hpack.nginx.is_none() => Reason::PROTOCOL_ERROR,
+            _ if self.hpack.nginx.is_none() || self.repeated => Reason::PROTOCOL_ERROR,
             frame::Error::Hpack(NeedMore(_)) => Reason::FRAME_SIZE_ERROR,
             frame::Error::Hpack(EmptyName) => Reason::PROTOCOL_ERROR,
             frame::Error::Hpack(StringTooLong) => Reason::ENHANCE_YOUR_CALM,
@@ -504,6 +508,47 @@ impl FrameDecoder {
     }
 }
 
+/// XRAY PATCH (section 25): what nginx refuses before it reads the payload.
+fn nginx_refusal(head: frame::Head, payload: &[u8]) -> Option<Reason> {
+    let size = payload.len();
+    let padded = head.flag() & 0x8 != 0;
+    let priority = 5 * usize::from(head.flag() & 0x20 != 0);
+    let wrong_size = match head.kind() {
+        Kind::Data => padded && size == 0,
+        Kind::Headers => size <= usize::from(padded) + priority,
+        Kind::Priority => size != 5,
+        Kind::Ping => size != 8,
+        Kind::GoAway => size < 8,
+        _ => false,
+    };
+    if wrong_size {
+        return Some(Reason::FRAME_SIZE_ERROR);
+    }
+    let refused = match head.kind() {
+        Kind::Data => padded && usize::from(payload[0]) >= size,
+        Kind::Headers => !head.stream_id().is_client_initiated(),
+        Kind::PushPromise => true,
+        _ => false,
+    };
+    refused.then(|| Reason::PROTOCOL_ERROR)
+}
+
+/// XRAY PATCH (section 25): SETTINGS are an ACK to nginx only when ACK is their
+/// one flag, and it knows no ENABLE_CONNECT_PROTOCOL.
+fn as_nginx_reads(head: frame::Head, payload: &mut [u8]) -> frame::Head {
+    const ACK: u8 = 0x1;
+    for setting in payload.chunks_exact_mut(6) {
+        if setting[..2] == [0, 8] {
+            setting[2..].fill(0);
+        }
+    }
+    let flags = match head.flag() {
+        ACK => ACK,
+        flags => flags & !ACK,
+    };
+    frame::Head::new(head.kind(), flags, head.stream_id())
+}
+
 /// Decodes a frame.
 ///
 /// This function is intentionally de-generified and outlined because it is very large.
@@ -523,25 +568,13 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
 
     let kind = head.kind();
 
-    if kind == Kind::Headers && decoder.hpack.nginx.is_some() {
-        let padding = usize::from(head.flag() & 0x8 != 0);
-        let priority = 5 * usize::from(head.flag() & 0x20 != 0);
-        if bytes.len() <= frame::HEADER_LEN + padding + priority {
-            proto_err!(conn: "HEADERS without a header block");
-            return Err(Error::library_go_away(Reason::FRAME_SIZE_ERROR));
-        }
-    }
-
-    if kind == Kind::Data && head.flag() & 0x8 != 0 && decoder.hpack.nginx.is_some() {
-        let payload = &bytes[frame::HEADER_LEN..];
-        let reason = match payload.first() {
-            None => Some(Reason::FRAME_SIZE_ERROR),
-            Some(&padding) if usize::from(padding) >= payload.len() => Some(Reason::PROTOCOL_ERROR),
-            Some(_) => None,
-        };
-        if let Some(reason) = reason {
-            proto_err!(conn: "DATA with more padding than payload");
+    if decoder.hpack.nginx.is_some() {
+        if let Some(reason) = nginx_refusal(head, &bytes[frame::HEADER_LEN..]) {
+            proto_err!(conn: "a frame nginx refuses by its head: {:?}", kind);
             return Err(Error::library_go_away(reason));
+        }
+        if kind == Kind::Headers {
+            decoder.repeated = !decoder.is_idle(head.stream_id());
         }
     }
 
@@ -586,6 +619,8 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
 
             let is_end_headers = frame.is_end_headers();
 
+            decoder.hpack.unfinished = !is_end_headers;
+
             // Load the HPACK encoded headers
             match frame.load_hpack(&mut payload, decoder.max_header_list_size, &mut decoder.hpack) {
                 Ok(_) => {},
@@ -626,6 +661,10 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
 
     let frame = match kind {
         Kind::Settings => {
+            let head = match decoder.hpack.nginx {
+                Some(_) => as_nginx_reads(head, &mut bytes[frame::HEADER_LEN..]),
+                None => head,
+            };
             let res = frame::Settings::load(head, &bytes[frame::HEADER_LEN..]);
 
             res.map_err(|e| {
@@ -683,20 +722,18 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
         }
         Kind::GoAway => {
             let res = frame::GoAway::load(head, &bytes[frame::HEADER_LEN..]);
-            res.map_err(|e| {
+            let frame = res.map_err(|e| {
                 proto_err!(conn: "failed to load GO_AWAY frame; err={:?}", e);
                 Error::library_go_away(FrameDecoder::reason(&e))
-            })?
-            .into()
-        }
-        Kind::PushPromise if decoder.hpack.nginx.is_some() => {
-            proto_err!(conn: "PUSH_PROMISE from a client");
-            return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+            })?;
+            if decoder.hpack.nginx.is_some() {
+                return Ok(None);
+            }
+            frame.into()
         }
         Kind::PushPromise => header_block!(PushPromise, head, bytes),
         Kind::Priority => {
-            let sized = bytes.len() == frame::HEADER_LEN + 5;
-            if head.stream_id() == 0 && (sized || decoder.hpack.nginx.is_none()) {
+            if head.stream_id() == 0 {
                 // Invalid stream identifier
                 proto_err!(conn: "invalid stream ID 0");
                 return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
@@ -720,6 +757,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
         }
         Kind::Continuation => {
             let is_end_headers = (head.flag() & 0x4) == 0x4;
+            decoder.hpack.unfinished = !is_end_headers;
 
             let mut partial = match decoder.partial.take() {
                 Some(partial) => partial,

@@ -601,8 +601,14 @@ does the same, so it must tell its probes apart and drop a lost one.
   An unknown frame over 1 MiB is thrown away as it comes.
   DATA, RST_STREAM and WINDOW_UPDATE for a stream not opened yet, or one only
   a server may open, are skipped, but an increment of 0 ends the connection on any stream (PROTOCOL_ERROR).
-  So does a PUSH_PROMISE. A PRIORITY of a wrong size is FRAME_SIZE_ERROR on
-  stream 0, too. A SETTINGS ACK nobody asked for is skipped.
+  So do a PUSH_PROMISE and HEADERS on an even stream, whatever their block. A
+  broken block on a stream opened before is PROTOCOL_ERROR, too. A PRIORITY or
+  PING of a wrong size is FRAME_SIZE_ERROR on any stream.
+  A SETTINGS ACK nobody asked for is skipped; one with other flags set, too,
+  is SETTINGS like any other. ENABLE_CONNECT_PROTOCOL is an unknown setting. A
+  client's GOAWAY is skipped.
+  A field of an unfinished header block is not begun with less than 4 bytes
+  left of the frame: it waits for the CONTINUATION.
   DATA with more padding than it has bytes ends the connection first, on any
   stream (PROTOCOL_ERROR; without a padding length, FRAME_SIZE_ERROR).
 - `Connection::admit(max_streams)` lifts the request limit and sets how many
