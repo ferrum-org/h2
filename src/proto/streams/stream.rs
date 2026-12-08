@@ -51,6 +51,10 @@ pub(super) struct Stream {
     /// Task tracking additional send capacity (i.e. window updates).
     send_task: Option<Waker>,
 
+    /// Sender readiness and the pending stream's writer can wait concurrently.
+    /// Sharing send_task loses one of their wakeups when the peer admits it.
+    pending_open_task: Option<Waker>,
+
     /// Frames pending for this stream being sent to the socket
     pub pending_send: buffer::Deque,
 
@@ -84,6 +88,13 @@ pub(super) struct Stream {
     pub recv_flow: FlowControl,
 
     pub in_flight_recv_data: WindowSize,
+
+    /// XRAY PATCH (§14): of `in_flight_recv_data`, what the connection's
+    /// credit went back for only once it is read.
+    pub conn_owed: WindowSize,
+
+    /// XRAY PATCH (§18): window above the initial one, borrowed from the pool.
+    pub recv_growth: WindowSize,
 
     /// Next node in the linked list of streams waiting to send window updates.
     pub next_window_update: Option<store::Key>,
@@ -152,6 +163,7 @@ impl Stream {
             .expect("invalid initial receive window");
         // TODO: proper error handling?
         let _res = recv_flow.assign_capacity(init_recv_window);
+        recv_flow.begin(tokio::time::Instant::now());
         debug_assert!(_res.is_ok());
 
         send_flow
@@ -171,6 +183,7 @@ impl Stream {
             requested_send_capacity: 0,
             buffered_send_data: 0,
             send_task: None,
+            pending_open_task: None,
             pending_send: buffer::Deque::new(),
             is_pending_send_capacity: false,
             next_pending_send_capacity: None,
@@ -184,6 +197,8 @@ impl Stream {
             is_pending_accept: false,
             recv_flow,
             in_flight_recv_data: 0,
+            conn_owed: 0,
+            recv_growth: 0,
             next_window_update: None,
             is_pending_window_update: false,
             reset_at: None,
@@ -359,9 +374,16 @@ impl Stream {
     }
 
     pub fn notify_send(&mut self) {
+        if let Some(task) = self.pending_open_task.take() {
+            task.wake();
+        }
         if let Some(task) = self.send_task.take() {
             task.wake();
         }
+    }
+
+    pub fn wait_open(&mut self, cx: &Context) {
+        self.pending_open_task = Some(cx.waker().clone());
     }
 
     pub fn wait_send(&mut self, cx: &Context) {
@@ -403,6 +425,10 @@ impl fmt::Debug for Stream {
             .field("requested_send_capacity", &self.requested_send_capacity)
             .field("buffered_send_data", &self.buffered_send_data)
             .h2_field_some("send_task", &self.send_task.as_ref().map(|_| ()))
+            .h2_field_some(
+                "pending_open_task",
+                &self.pending_open_task.as_ref().map(|_| ()),
+            )
             .h2_field_if_then(
                 "pending_send",
                 !self.pending_send.is_empty(),

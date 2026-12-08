@@ -38,6 +38,12 @@ pub const DEFAULT_LOCAL_RESET_COUNT_MAX: usize = 1024;
 pub const DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD: usize = 256;
 pub const DEFAULT_DATA_FRAME_BUDGET: usize = DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD * 100;
 pub const MAX_RECV_EMPTY_DATA_FRAMES: usize = 100;
+/// Small-frame overhead each open stream adds to the DATA frame budget: four
+/// buffered frames.
+pub const DATA_FRAME_BUDGET_PER_STREAM: usize = DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD * 4;
+/// Open streams counted for [`DATA_FRAME_BUDGET_PER_STREAM`]: a connection
+/// without MAX_CONCURRENT_STREAMS must not grow the budget without bound.
+pub const DATA_FRAME_BUDGET_STREAMS_MAX: usize = 1024;
 // RFC 9113 suggests allowing at minimum 100 streams, it seems reasonable to
 // by default allow a portion of that to be remembered as reset for some time.
 pub const DEFAULT_RESET_STREAM_MAX: usize = 50;

@@ -81,6 +81,21 @@ pub struct Config {
 
     /// Connection-level budget policy for DATA framing overhead.
     pub(crate) data_frame_budget: DataFrameBudget,
+
+    /// XRAY PATCH: when receive credit goes back.
+    pub window_updates: crate::Refresh,
+
+    /// XRAY PATCH: connection credit returns on receipt, like grpc-go,
+    /// while what the streams hold unread stays within this many bytes: 0
+    /// never (upstream), `u64::MAX` always.
+    pub connection_window_on_receive: u64,
+
+    /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
+    pub stream_boost: crate::proto::WindowSize,
+
+    /// XRAY PATCH: DATA frames up to the peer's `SETTINGS_MAX_FRAME_SIZE`
+    /// instead of one TLS record (§8).
+    pub peer_sized_data_frames: bool,
 }
 
 trait DebugStructExt<'a, 'b> {

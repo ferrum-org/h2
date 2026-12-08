@@ -137,6 +137,7 @@
 
 use crate::codec::{Codec, SendError, UserError};
 use crate::ext::Protocol;
+pub use crate::frame::PseudoHeaderOrder;
 use crate::frame::{Headers, Pseudo, Reason, Settings, StreamId};
 use crate::proto::{self, Error};
 use crate::{FlowControl, PingPong, RecvStream, SendStream};
@@ -146,9 +147,10 @@ use http::{uri, HeaderMap, Method, Request, Response, Version};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::AtomicUsize;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::Instrument;
 
 /// Initializes new HTTP/2 streams on a connection by sending a request.
@@ -307,6 +309,7 @@ pub struct PushPromises {
 /// ```
 #[derive(Clone, Debug)]
 pub struct Builder {
+    receive_buffer_idle_timeout: Option<Duration>,
     /// Time to keep locally reset streams around before reaping.
     reset_stream_duration: Duration,
 
@@ -348,6 +351,22 @@ pub struct Builder {
     ///
     /// When this gets exhausted, we issue a GOAWAY with `ENHANCE_YOUR_CALM`.
     data_frame_budget: proto::DataFrameBudget,
+
+    /// XRAY PATCH: when receive credit goes back.
+    window_updates: crate::Refresh,
+
+    /// XRAY PATCH: return connection credit on receipt, like grpc-go, while
+    /// the streams hold no more than this unread (0: never).
+    connection_window_on_receive: u64,
+
+    /// XRAY PATCH (section 23): [`crate::with_browser_receive`]'s.
+    browser: Option<crate::BrowserReceive>,
+
+    /// XRAY PATCH: DATA frames sized by the peer's limit, not a TLS record.
+    peer_sized_data_frames: bool,
+
+    /// XRAY PATCH: the request pseudo-header order.
+    pseudo_header_order: PseudoHeaderOrder,
 }
 
 #[derive(Debug)]
@@ -590,6 +609,11 @@ impl<B> SendRequest<B>
 where
     B: Buf,
 {
+    /// Returns protocol-active streams, excluding retained closed reset entries.
+    pub fn num_protocol_active_streams(&self) -> usize {
+        self.inner.as_dyn().num_protocol_active_streams()
+    }
+
     /// Returns the number of active streams.
     ///
     /// An active stream is a stream that has not yet transitioned to a closed
@@ -659,6 +683,7 @@ impl Builder {
     /// ```
     pub fn new() -> Builder {
         Builder {
+            receive_buffer_idle_timeout: None,
             max_send_buffer_size: proto::DEFAULT_MAX_SEND_BUFFER_SIZE,
             reset_stream_duration: Duration::from_secs(proto::DEFAULT_RESET_STREAM_SECS),
             reset_stream_max: proto::DEFAULT_RESET_STREAM_MAX,
@@ -669,7 +694,20 @@ impl Builder {
             stream_id: 1.into(),
             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
             data_frame_budget: proto::DataFrameBudget::Auto,
+            window_updates: crate::window_updates_default(),
+            connection_window_on_receive: crate::connection_window_on_receive_default(),
+            browser: crate::browser_default(),
+            peer_sized_data_frames: false,
+            pseudo_header_order: Default::default(),
         }
+    }
+
+    /// Opt into bounded receive arenas that are released after idle DATA.
+    /// Disabled by default. Enabling requires a Tokio time driver; this local
+    /// storage policy changes no HTTP/2 settings, windows or frame limits.
+    pub fn receive_buffer_idle_timeout(&mut self, timeout: Option<Duration>) -> &mut Self {
+        self.receive_buffer_idle_timeout = timeout;
+        self
     }
 
     /// Indicates the initial window size (in octets) for stream-level
@@ -1152,6 +1190,53 @@ impl Builder {
         self
     }
 
+    /// XRAY PATCH: hand receive credit back like Go's x/net, once 4 KiB of
+    /// a window are unclaimed rather than half of it. Defaults to
+    /// [`crate::with_eager_window_updates`].
+    pub fn eager_window_updates(&mut self, enabled: bool) -> &mut Self {
+        self.window_updates = if enabled {
+            crate::Refresh::Eager
+        } else {
+            crate::Refresh::Half
+        };
+        self
+    }
+
+    /// XRAY PATCH: return connection-window credit as DATA arrives, as
+    /// grpc-go does, instead of when the application releases it. Each
+    /// stream stays bounded by its own window, and a stream whose reader
+    /// stalls no longer starves the others of connection credit. Off by
+    /// default.
+    pub fn connection_window_on_receive(&mut self, enabled: bool) -> &mut Self {
+        self.connection_window_on_receive = if enabled { u64::MAX } else { 0 };
+        self
+    }
+
+    /// XRAY PATCH: [`Self::connection_window_on_receive`] while the streams
+    /// hold no more than `limit` bytes unread; past it a stream's DATA gets
+    /// connection credit when it is read, as upstream's. Readers that stall
+    /// then hold the connection's credit only once they hold `limit`, and
+    /// the client buffers at most about `limit` plus the connection window.
+    pub fn connection_window_on_receive_up_to(&mut self, limit: u32) -> &mut Self {
+        self.connection_window_on_receive = limit as u64;
+        self
+    }
+
+    /// XRAY PATCH: DATA frames up to the peer's `SETTINGS_MAX_FRAME_SIZE`,
+    /// like upstream h2 and Go's x/net, instead of one 16 KiB TLS record
+    /// each (XRAY-PATCH §8). Off by default.
+    pub fn peer_sized_data_frames(&mut self, enabled: bool) -> &mut Self {
+        self.peer_sized_data_frames = enabled;
+        self
+    }
+
+    /// XRAY PATCH: the order of each request's pseudo-header fields;
+    /// [`PseudoHeaderOrder::GoHttp`] by default.
+    pub fn pseudo_header_order(&mut self, order: PseudoHeaderOrder) -> &mut Self {
+        self.pseudo_header_order = order;
+        self
+    }
+
     /// Sets a connection-level budget for limiting memory overhead from
     /// received small DATA frames.
     ///
@@ -1313,19 +1398,7 @@ where
 
 // ===== impl Connection =====
 
-async fn bind_connection<T>(io: &mut T) -> Result<(), crate::Error>
-where
-    T: AsyncRead + AsyncWrite + Unpin,
-{
-    tracing::debug!("binding client connection");
-
-    let msg: &'static [u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-    io.write_all(msg).await.map_err(crate::Error::from_io)?;
-
-    tracing::debug!("client connection bound");
-
-    Ok(())
-}
+const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 impl<T, B> Connection<T, B>
 where
@@ -1333,13 +1406,16 @@ where
     B: Buf,
 {
     async fn handshake2(
-        mut io: T,
+        io: T,
         builder: Builder,
     ) -> Result<(SendRequest<B>, Connection<T, B>), crate::Error> {
-        bind_connection(&mut io).await?;
-
         // Create the codec
         let mut codec = Codec::new(io);
+        // The preface goes out in the same write as SETTINGS, like browsers
+        // do: written alone it makes a 41-byte TLS record no browser sends.
+        codec.buffer_preface(PREFACE);
+        codec.set_receive_buffer_idle_timeout(builder.receive_buffer_idle_timeout);
+        codec.set_pseudo_header_order(builder.pseudo_header_order);
 
         if let Some(max) = builder.settings.max_frame_size() {
             codec.set_max_recv_frame_size(max as usize);
@@ -1349,9 +1425,15 @@ where
             codec.set_max_recv_header_list_size(max as usize);
         }
 
-        // Send initial settings frame
+        // Send initial settings frame. XRAY PATCH (section 23): a browser's
+        // MAX_HEADER_LIST_SIZE, or none, is only said; the limit enforced
+        // stays the builder's.
+        let mut settings = builder.settings.clone();
+        if let Some(browser) = builder.browser {
+            settings.set_max_header_list_size(browser.header_list);
+        }
         codec
-            .buffer(builder.settings.clone().into())
+            .buffer(settings.into())
             .expect("invalid SETTINGS frame");
 
         let inner = proto::Connection::new(
@@ -1366,6 +1448,10 @@ where
                 local_error_reset_streams_max: builder.local_max_error_reset_streams,
                 settings: builder.settings,
                 data_frame_budget: builder.data_frame_budget,
+                window_updates: builder.window_updates,
+                connection_window_on_receive: builder.connection_window_on_receive,
+                stream_boost: builder.browser.map_or(0, |b| b.stream_boost),
+                peer_sized_data_frames: builder.peer_sized_data_frames,
             },
         );
         let send_request = SendRequest {
@@ -1404,6 +1490,16 @@ where
         self.inner.set_target_window_size(size);
     }
 
+    /// XRAY PATCH (§18): grow stream receive windows above the initial
+    /// window, up to `max_window`, only with credit taken from `pool` (bytes,
+    /// shared by every connection given it). A stream whose reader keeps up
+    /// borrows; one that lags or is dropped returns its growth. Calling it
+    /// again changes `max_window` for later growth.
+    pub fn set_stream_window_growth(&mut self, pool: &'static AtomicUsize, max_window: u32) {
+        assert!(max_window <= proto::MAX_WINDOW_SIZE);
+        self.inner.streams().set_stream_window_growth(pool, max_window);
+    }
+
     /// Set a new `INITIAL_WINDOW_SIZE` setting (in octets) for stream-level
     /// flow control for received data.
     ///
@@ -1421,6 +1517,13 @@ where
         assert!(size <= proto::MAX_WINDOW_SIZE);
         self.inner.set_initial_window_size(size)?;
         Ok(())
+    }
+
+    /// Queue an immediate GOAWAY with debug data and fail active streams.
+    /// Continue polling the connection to flush the frame and close the I/O;
+    /// callers must bound this write opportunity when the peer is unresponsive.
+    pub fn abrupt_shutdown_with_debug_data(&mut self, reason: Reason, data: Bytes) {
+        self.inner.go_away_from_user_data(reason, data);
     }
 
     /// Takes a `PingPong` instance from the connection.

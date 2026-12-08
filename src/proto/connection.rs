@@ -87,6 +87,11 @@ pub(crate) struct Config {
     pub local_error_reset_streams_max: Option<usize>,
     pub settings: frame::Settings,
     pub data_frame_budget: DataFrameBudget,
+    pub window_updates: crate::Refresh,
+    pub connection_window_on_receive: u64,
+    /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
+    pub stream_boost: WindowSize,
+    pub peer_sized_data_frames: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -152,6 +157,10 @@ where
                     .map(|max| max as usize),
                 local_max_error_reset_streams: config.local_error_reset_streams_max,
                 data_frame_budget: config.data_frame_budget,
+                window_updates: config.window_updates,
+                connection_window_on_receive: config.connection_window_on_receive,
+                stream_boost: config.stream_boost,
+                peer_sized_data_frames: config.peer_sized_data_frames,
             }
         }
         let streams = Streams::new(streams_config(&config));
@@ -180,6 +189,10 @@ where
         debug_assert!(_res.is_ok());
     }
 
+    pub(crate) fn connection_window_update_sent(&mut self, incr: WindowSize) -> Result<(), Reason> {
+        self.inner.streams.connection_window_update_sent(incr)
+    }
+
     /// Send a new SETTINGS frame with an updated initial window size.
     pub(crate) fn set_initial_window_size(&mut self, size: WindowSize) -> Result<(), UserError> {
         let mut settings = frame::Settings::default();
@@ -204,6 +217,11 @@ where
     /// by the remote peer.
     pub(crate) fn max_recv_streams(&self) -> usize {
         self.inner.streams.max_recv_streams()
+    }
+
+    #[cfg(feature = "unstable")]
+    pub fn set_ping_observer(&mut self, observer: Box<dyn Fn(usize) + Send>) {
+        self.inner.ping_pong.incoming_observer = Some(observer);
     }
 
     #[cfg(feature = "unstable")]
@@ -248,7 +266,11 @@ where
     }
 
     pub fn go_away_from_user(&mut self, e: Reason) {
-        self.inner.as_dyn().go_away_from_user(e)
+        self.inner.as_dyn().go_away_from_user(e, Bytes::new())
+    }
+
+    pub fn go_away_from_user_data(&mut self, e: Reason, data: Bytes) {
+        self.inner.as_dyn().go_away_from_user(e, data)
     }
 
     fn take_error(&mut self, ours: Reason, initiator: Initiator) -> Result<(), Error> {
@@ -460,9 +482,9 @@ where
         self.go_away.go_away_now(frame);
     }
 
-    fn go_away_from_user(&mut self, e: Reason) {
+    fn go_away_from_user(&mut self, e: Reason, data: Bytes) {
         let last_processed_id = self.streams.last_processed_id();
-        let frame = frame::GoAway::new(last_processed_id, e);
+        let frame = frame::GoAway::with_debug_data(last_processed_id, e, data);
         self.go_away.go_away_from_user(frame);
 
         // Notify all streams of reason we're abruptly closing.
@@ -597,6 +619,12 @@ where
             }
             Some(Ping(frame)) => {
                 tracing::trace!(?frame, "recv PING");
+                #[cfg(feature = "unstable")]
+                if !frame.is_ack() {
+                    if let Some(observer) = &self.ping_pong.incoming_observer {
+                        observer(self.streams.num_protocol_active_streams());
+                    }
+                }
                 let status = self.ping_pong.recv_ping(frame);
                 if status.is_shutdown() {
                     assert!(

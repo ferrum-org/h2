@@ -12,6 +12,7 @@ use http::{HeaderMap, Request, Response};
 use std::task::{Context, Poll, Waker};
 use tokio::io::AsyncWrite;
 
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::{fmt, io};
 
@@ -128,6 +129,11 @@ where
         }
     }
 
+    pub fn connection_window_update_sent(&mut self, incr: WindowSize) -> Result<(), Reason> {
+        let mut me = self.inner.lock().unwrap();
+        me.actions.recv.connection_window_update_sent(incr)
+    }
+
     pub fn set_target_connection_window_size(&mut self, size: WindowSize) -> Result<(), Reason> {
         let mut me = self.inner.lock().unwrap();
         let me = &mut *me;
@@ -137,6 +143,11 @@ where
             .set_target_connection_window(size, &mut me.actions.task)?;
         me.counts.set_target_connection_window_size(size);
         Ok(())
+    }
+
+    /// XRAY PATCH (§18).
+    pub fn set_stream_window_growth(&self, pool: &'static AtomicUsize, max_window: WindowSize) {
+        self.inner.lock().unwrap().actions.recv.window_growth = Some((pool, max_window));
     }
 
     pub fn next_incoming(&mut self) -> Option<StreamRef<B>> {
@@ -272,6 +283,20 @@ where
         use http::Method;
 
         let protocol = request.extensions_mut().remove::<Protocol>();
+        // XRAY PATCH (section 13): Go's http2 Transport sends `req.Host` as
+        // `:authority` and no `host` field.
+        if request
+            .extensions_mut()
+            .remove::<crate::ext::HostAsAuthority>()
+            .is_some()
+        {
+            if let Some(host) = request.headers_mut().remove(http::header::HOST) {
+                let invalid = || UserError::MissingUriSchemeAndAuthority;
+                let mut uri = std::mem::take(request.uri_mut()).into_parts();
+                uri.authority = Some(host.as_bytes().try_into().map_err(|_| invalid())?);
+                *request.uri_mut() = http::Uri::from_parts(uri).map_err(|_| invalid())?;
+            }
+        }
 
         // Clear before taking lock, incase extensions contain a StreamRef.
         request.extensions_mut().clear();
@@ -345,6 +370,23 @@ where
         // closed state.
         debug_assert!(!stream.state.is_closed());
 
+        // XRAY PATCH (section 23): Firefox raises a pulled stream past the
+        // window SETTINGS gives every stream, in a WINDOW_UPDATE right
+        // after its HEADERS (`AdjustInitialWindow`).
+        let boost = me.actions.recv.stream_boost();
+        if boost > 0
+            && stream.recv_flow.inc_window(boost).is_ok()
+            && stream.recv_flow.assign_capacity(boost).is_ok()
+        {
+            let frame = frame::WindowUpdate::new(stream.id, boost);
+            me.actions.send.queue_after_headers(
+                frame.into(),
+                send_buffer,
+                &mut stream,
+                &mut me.actions.task,
+            );
+        }
+
         // TODO: ideally, OpaqueStreamRefs::new would do this, but we're holding
         // the lock, so it can't.
         me.refs += 1;
@@ -380,6 +422,11 @@ where
 }
 
 impl<B> DynStreams<'_, B> {
+    #[cfg(feature = "unstable")]
+    pub(crate) fn num_protocol_active_streams(&self) -> usize {
+        self.inner.lock().unwrap().num_protocol_active_streams()
+    }
+
     pub fn is_buffer_empty(&self) -> bool {
         self.send_buffer.is_empty()
     }
@@ -799,6 +846,11 @@ impl Inner {
         last_processed_id
     }
 
+    #[cfg(feature = "unstable")]
+    pub(crate) fn num_protocol_active_streams(&self) -> usize {
+        self.counts.num_protocol_active_streams()
+    }
+
     fn recv_go_away<B>(
         &mut self,
         send_buffer: &SendBuffer<B>,
@@ -1093,7 +1145,7 @@ where
             let mut stream = me.store.resolve(pending.key);
             tracing::trace!("poll_pending_open; stream = {:?}", stream.is_pending_open);
             if stream.is_pending_open {
-                stream.wait_send(cx);
+                stream.wait_open(cx);
                 return Poll::Pending;
             }
         }

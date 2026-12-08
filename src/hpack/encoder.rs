@@ -1,16 +1,32 @@
-use super::table::{Index, Table};
+//! XRAY PATCH (XRAY-PATCH.md §15): the encoding choices of Go's
+//! `golang.org/x/net/http2/hpack` encoder, which the Go peers Xray copies
+//! (x/net clients and servers, grpc-go) all use. A field is indexed when it
+//! is in a table with its value (static first, then the newest dynamic
+//! entry); otherwise its name comes from the static table (the highest
+//! index with that name) or else the newest dynamic entry, and every field
+//! that fits the table is added to it. A string is Huffman coded only when
+//! that is shorter. A peer's SETTINGS_HEADER_TABLE_SIZE always queues a
+//! size update, capped at 4096.
+
 use super::{huffman, Header};
 
 use bytes::{BufMut, BytesMut};
-use http::header::{HeaderName, HeaderValue};
+use http::header::HeaderName;
+use std::collections::VecDeque;
 
 const DEFAULT_MAX_ALLOWED_SIZE: usize = 4 * 1024;
 
 #[derive(Debug)]
 pub struct Encoder {
-    table: Table,
+    /// The dynamic table, newest first (HPACK index 62 onwards).
+    table: VecDeque<Header>,
+    /// Its size in HPACK's accounting.
+    size: usize,
+    max_size: usize,
     max_allowed_size: usize,
-    size_update: Option<SizeUpdate>,
+    /// The smallest size set since the last size update (Go `minSize`).
+    min_size: Option<usize>,
+    size_update: bool,
     /// Reusable buffer for the encoded header block of a single frame.
     ///
     /// A header block only has to live until it is copied into the
@@ -18,32 +34,21 @@ pub struct Encoder {
     /// across frames instead of being allocated and freed per frame. See
     /// `take_scratch` / `return_scratch`.
     scratch: BytesMut,
-}
-
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-enum SizeUpdate {
-    One(usize),
-    Two(usize, usize), // min, max
+    /// XRAY PATCH: this connection's request pseudo-header order.
+    pub(crate) pseudo_header_order: crate::frame::PseudoHeaderOrder,
 }
 
 impl Encoder {
-    pub fn new(max_size: usize, capacity: usize) -> Encoder {
-        let max_size = max_size.min(DEFAULT_MAX_ALLOWED_SIZE);
-
+    pub fn new(max_size: usize, _capacity: usize) -> Encoder {
         Encoder {
-            table: Table::new(max_size, capacity),
+            table: VecDeque::new(),
+            size: 0,
+            max_size: max_size.min(DEFAULT_MAX_ALLOWED_SIZE),
             max_allowed_size: DEFAULT_MAX_ALLOWED_SIZE,
-            size_update: None,
+            min_size: None,
+            size_update: false,
             scratch: BytesMut::new(),
-        }
-    }
-
-    #[cfg(test)]
-    fn set_max_allowed_size(&mut self, max: usize) {
-        self.max_allowed_size = max;
-
-        if self.table.max_size() > max {
-            self.update_max_size(max);
+            pseudo_header_order: Default::default(),
         }
     }
 
@@ -62,39 +67,15 @@ impl Encoder {
         self.scratch = scratch;
     }
 
-    /// Queues a max size update.
-    ///
-    /// The next call to `encode` will include a dynamic size update frame.
+    /// The peer's table size (Go `SetMaxDynamicTableSize`): capped at the
+    /// allowed size, it takes effect now and is announced at the start of
+    /// the next header block, even when it does not change.
     pub fn update_max_size(&mut self, val: usize) {
         let val = val.min(self.max_allowed_size);
-
-        match self.size_update {
-            Some(SizeUpdate::One(old)) => {
-                if val > old {
-                    if old > self.table.max_size() {
-                        self.size_update = Some(SizeUpdate::One(val));
-                    } else {
-                        self.size_update = Some(SizeUpdate::Two(old, val));
-                    }
-                } else {
-                    self.size_update = Some(SizeUpdate::One(val));
-                }
-            }
-            Some(SizeUpdate::Two(min, _)) => {
-                if val < min {
-                    self.size_update = Some(SizeUpdate::One(val));
-                } else {
-                    self.size_update = Some(SizeUpdate::Two(min, val));
-                }
-            }
-            None => {
-                if val != self.table.max_size() {
-                    // Don't bother writing a frame if the value already matches
-                    // the table's max size.
-                    self.size_update = Some(SizeUpdate::One(val));
-                }
-            }
-        }
+        self.min_size = Some(self.min_size.map_or(val, |min| min.min(val)));
+        self.size_update = true;
+        self.max_size = val;
+        self.evict(0);
     }
 
     /// Encode a set of headers into the provide buffer
@@ -105,118 +86,95 @@ impl Encoder {
         let span = tracing::trace_span!("hpack::encode");
         let _e = span.enter();
 
-        self.encode_size_updates(dst);
-
-        let mut last_index = None;
-
-        for header in headers {
-            match header.reify() {
-                // The header has an associated name. In which case, try to
-                // index it in the table.
-                Ok(header) => {
-                    let index = self.table.index(header);
-                    self.encode_header(&index, dst);
-
-                    last_index = Some(index);
-                }
-                // The header does not have an associated name. This means that
-                // the name is the same as the previously yielded header. In
-                // which case, we skip table lookup and just use the same index
-                // as the previous entry.
-                Err(value) => {
-                    self.encode_header_without_name(
-                        last_index.as_ref().unwrap_or_else(|| {
-                            panic!("encoding header without name, but no previous index to use for name");
-                        }),
-                        &value,
-                        dst,
-                    );
-                }
-            }
-        }
-    }
-
-    fn encode_size_updates(&mut self, dst: &mut BytesMut) {
-        match self.size_update.take() {
-            Some(SizeUpdate::One(val)) => {
-                self.table.resize(val);
-                encode_size_update(val, dst);
-            }
-            Some(SizeUpdate::Two(min, max)) => {
-                self.table.resize(min);
-                self.table.resize(max);
+        if std::mem::take(&mut self.size_update) {
+            if let Some(min) = self.min_size.take().filter(|&min| min < self.max_size) {
                 encode_size_update(min, dst);
-                encode_size_update(max, dst);
             }
-            None => {}
+            encode_size_update(self.max_size, dst);
+        }
+
+        let mut last_name = None;
+        for header in headers {
+            let header = match header.reify() {
+                Ok(header) => {
+                    if let Header::Field { name, .. } = &header {
+                        last_name = Some(name.clone());
+                    }
+                    header
+                }
+                // Another value of the previous field's name.
+                Err(value) => Header::Field {
+                    name: last_name
+                        .clone()
+                        .expect("encoding header without name, but no previous name"),
+                    value,
+                },
+            };
+            self.encode_field(header, dst);
         }
     }
 
-    fn encode_header(&mut self, index: &Index, dst: &mut BytesMut) {
-        match *index {
-            Index::Indexed(idx, _) => {
-                encode_int(idx, 7, 0x80, dst);
+    fn encode_field(&mut self, header: Header, dst: &mut BytesMut) {
+        let sensitive = header.is_sensitive();
+        let (index, exact) = {
+            let name = header.name();
+            let (name, value) = (name.as_slice(), header.value_slice());
+            match search_static(name, value, sensitive) {
+                (index, true) => (index, true),
+                (index, false) => match self.search_dynamic(name, value, sensitive) {
+                    (Some(found), exact) if exact || index == 0 => (found, exact),
+                    _ => (index, false),
+                },
             }
-            Index::Name(idx, _) => {
-                let header = self.table.resolve(index);
-
-                encode_not_indexed(idx, header.value_slice(), header.is_sensitive(), dst);
-            }
-            Index::Inserted(_) => {
-                let header = self.table.resolve(index);
-
-                assert!(!header.is_sensitive());
-
-                dst.put_u8(0b0100_0000);
-
-                encode_str(header.name().as_slice(), dst);
-                encode_str(header.value_slice(), dst);
-            }
-            Index::InsertedValue(idx, _) => {
-                let header = self.table.resolve(index);
-
-                assert!(!header.is_sensitive());
-
-                encode_int(idx, 6, 0b0100_0000, dst);
-                encode_str(header.value_slice(), dst);
-            }
-            Index::NotIndexed(_) => {
-                let header = self.table.resolve(index);
-
-                encode_not_indexed2(
-                    header.name().as_slice(),
-                    header.value_slice(),
-                    header.is_sensitive(),
-                    dst,
-                );
-            }
+        };
+        if exact {
+            encode_int(index, 7, 0x80, dst);
+            return;
+        }
+        let indexing = !sensitive && header.len() <= self.max_size;
+        let kind = if sensitive {
+            0b0001_0000
+        } else if indexing {
+            0b0100_0000
+        } else {
+            0
+        };
+        if index == 0 {
+            dst.put_u8(kind);
+            encode_str(header.name().as_slice(), dst);
+        } else {
+            encode_int(index, if indexing { 6 } else { 4 }, kind, dst);
+        }
+        encode_str(header.value_slice(), dst);
+        if indexing {
+            self.evict(header.len());
+            self.size += header.len();
+            self.table.push_front(header);
         }
     }
 
-    fn encode_header_without_name(
-        &mut self,
-        last: &Index,
-        value: &HeaderValue,
-        dst: &mut BytesMut,
-    ) {
-        match *last {
-            Index::Indexed(..)
-            | Index::Name(..)
-            | Index::Inserted(..)
-            | Index::InsertedValue(..) => {
-                let idx = self.table.resolve_idx(last);
-
-                encode_not_indexed(idx, value.as_ref(), value.is_sensitive(), dst);
+    /// The newest dynamic entry with this name and value, else with this
+    /// name: (HPACK index, value matched).
+    fn search_dynamic(&self, name: &[u8], value: &[u8], sensitive: bool) -> (Option<usize>, bool) {
+        let mut by_name = None;
+        for (i, entry) in self.table.iter().enumerate() {
+            if entry.name().as_slice() != name {
+                continue;
             }
-            Index::NotIndexed(_) => {
-                let last = self.table.resolve(last);
+            if !sensitive && entry.value_slice() == value {
+                return (Some(STATIC_TABLE.len() + 1 + i), true);
+            }
+            by_name.get_or_insert(STATIC_TABLE.len() + 1 + i);
+        }
+        (by_name, false)
+    }
 
-                encode_not_indexed2(
-                    last.name().as_slice(),
-                    value.as_ref(),
-                    value.is_sensitive(),
-                    dst,
-                );
+    /// Evicts the oldest entries until `room` more bytes fit.
+    fn evict(&mut self, room: usize) {
+        while self.size + room > self.max_size {
+            match self.table.pop_back() {
+                Some(oldest) => self.size -= oldest.len(),
+                None => break,
             }
         }
     }
@@ -228,75 +186,107 @@ impl Default for Encoder {
     }
 }
 
+/// RFC 7541 Appendix A.
+const STATIC_TABLE: [(&[u8], &[u8]); 61] = [
+    (b":authority", b""),
+    (b":method", b"GET"),
+    (b":method", b"POST"),
+    (b":path", b"/"),
+    (b":path", b"/index.html"),
+    (b":scheme", b"http"),
+    (b":scheme", b"https"),
+    (b":status", b"200"),
+    (b":status", b"204"),
+    (b":status", b"206"),
+    (b":status", b"304"),
+    (b":status", b"400"),
+    (b":status", b"404"),
+    (b":status", b"500"),
+    (b"accept-charset", b""),
+    (b"accept-encoding", b"gzip, deflate"),
+    (b"accept-language", b""),
+    (b"accept-ranges", b""),
+    (b"accept", b""),
+    (b"access-control-allow-origin", b""),
+    (b"age", b""),
+    (b"allow", b""),
+    (b"authorization", b""),
+    (b"cache-control", b""),
+    (b"content-disposition", b""),
+    (b"content-encoding", b""),
+    (b"content-language", b""),
+    (b"content-length", b""),
+    (b"content-location", b""),
+    (b"content-range", b""),
+    (b"content-type", b""),
+    (b"cookie", b""),
+    (b"date", b""),
+    (b"etag", b""),
+    (b"expect", b""),
+    (b"expires", b""),
+    (b"from", b""),
+    (b"host", b""),
+    (b"if-match", b""),
+    (b"if-modified-since", b""),
+    (b"if-none-match", b""),
+    (b"if-range", b""),
+    (b"if-unmodified-since", b""),
+    (b"last-modified", b""),
+    (b"link", b""),
+    (b"location", b""),
+    (b"max-forwards", b""),
+    (b"proxy-authenticate", b""),
+    (b"proxy-authorization", b""),
+    (b"range", b""),
+    (b"referer", b""),
+    (b"refresh", b""),
+    (b"retry-after", b""),
+    (b"server", b""),
+    (b"set-cookie", b""),
+    (b"strict-transport-security", b""),
+    (b"transfer-encoding", b""),
+    (b"user-agent", b""),
+    (b"vary", b""),
+    (b"via", b""),
+    (b"www-authenticate", b""),
+];
+
+/// Go's static search: the entry with this name and value, else the
+/// highest index with this name, else 0: (HPACK index, value matched).
+fn search_static(name: &[u8], value: &[u8], sensitive: bool) -> (usize, bool) {
+    let mut by_name = 0;
+    for (i, (n, v)) in STATIC_TABLE.iter().enumerate().rev() {
+        if *n != name {
+            continue;
+        }
+        if !sensitive && *v == value {
+            return (i + 1, true);
+        }
+        if by_name == 0 {
+            by_name = i + 1;
+        }
+    }
+    (by_name, false)
+}
+
 fn encode_size_update(val: usize, dst: &mut BytesMut) {
     encode_int(val, 5, 0b0010_0000, dst)
 }
 
-fn encode_not_indexed(name: usize, value: &[u8], sensitive: bool, dst: &mut BytesMut) {
-    if sensitive {
-        encode_int(name, 4, 0b10000, dst);
-    } else {
-        encode_int(name, 4, 0, dst);
-    }
-
-    encode_str(value, dst);
-}
-
-fn encode_not_indexed2(name: &[u8], value: &[u8], sensitive: bool, dst: &mut BytesMut) {
-    if sensitive {
-        dst.put_u8(0b10000);
-    } else {
-        dst.put_u8(0);
-    }
-
-    encode_str(name, dst);
-    encode_str(value, dst);
-}
-
+/// A string literal, Huffman coded only when that is shorter (Go
+/// `appendHpackString`).
 fn encode_str(val: &[u8], dst: &mut BytesMut) {
-    if !val.is_empty() {
-        let idx = position(dst);
-
-        // Push a placeholder byte for the length header
-        dst.put_u8(0);
-
-        // Encode with huffman
+    let bits: usize = val
+        .iter()
+        .map(|&b| huffman::code_length(b) as usize)
+        .sum();
+    let huffman_len = bits.div_ceil(8);
+    if huffman_len < val.len() {
+        encode_int(huffman_len, 7, 0x80, dst);
         huffman::encode(val, dst);
-
-        let huff_len = position(dst) - (idx + 1);
-
-        if encode_int_one_byte(huff_len, 7) {
-            // Write the string head
-            dst[idx] = 0x80 | huff_len as u8;
-        } else {
-            // Write the head to a placeholder
-            const PLACEHOLDER_LEN: usize = 8;
-            let mut buf = [0u8; PLACEHOLDER_LEN];
-
-            let head_len = {
-                let mut head_dst = &mut buf[..];
-                encode_int(huff_len, 7, 0x80, &mut head_dst);
-                PLACEHOLDER_LEN - head_dst.remaining_mut()
-            };
-
-            // This is just done to reserve space in the destination
-            dst.put_slice(&buf[1..head_len]);
-
-            // Shift the header forward
-            for i in 0..huff_len {
-                let src_i = idx + 1 + (huff_len - (i + 1));
-                let dst_i = idx + head_len + (huff_len - (i + 1));
-                dst[dst_i] = dst[src_i];
-            }
-
-            // Copy in the head
-            for i in 0..head_len {
-                dst[idx + i] = buf[i];
-            }
-        }
     } else {
-        // Write an empty string
-        dst.put_u8(0);
+        encode_int(val.len(), 7, 0, dst);
+        dst.put_slice(val);
     }
 }
 
@@ -332,428 +322,69 @@ fn encode_int_one_byte(value: usize, prefix_bits: usize) -> bool {
     value < (1 << prefix_bits) - 1
 }
 
-fn position(buf: &BytesMut) -> usize {
-    buf.len()
-}
 
 #[cfg(test)]
 mod test {
     use super::*;
     use http::*;
 
+    // Expected bytes: Go's golang.org/x/net/http2/hpack v0.61.0 encoder.
+    // The workspace compares many more blocks against it at test time
+    // (xray-grpc vendor_patches `*_hpack_matches_go_x_net`).
+
     #[test]
-    fn test_encode_method_get() {
+    fn a_name_comes_from_the_highest_static_index_and_raw_beats_equal_huffman() {
         let mut encoder = Encoder::default();
+        let res = encode(&mut encoder, vec![method("CONNECT")]);
+        assert_eq!(*res, *b"\x43\x07CONNECT");
+        let res = encode(&mut encoder, vec![method("CONNECT")]);
+        assert_eq!(*res, [0x80 | 62]);
+    }
+
+    #[test]
+    fn shorter_huffman_is_used() {
+        let mut encoder = Encoder::default();
+        let res = encode(&mut encoder, vec![header("accept-encoding", "gzip")]);
+        assert_eq!(*res, [0x50, 0x83, 0x9b, 0xd9, 0xab]);
+    }
+
+    #[test]
+    fn a_peer_table_size_is_always_announced_capped() {
+        let mut encoder = Encoder::default();
+        encoder.update_max_size(65536);
         let res = encode(&mut encoder, vec![method("GET")]);
-        assert_eq!(*res, [0x80 | 2]);
-        assert_eq!(encoder.table.len(), 0);
-    }
-
-    #[test]
-    fn test_encode_method_post() {
-        let mut encoder = Encoder::default();
-        let res = encode(&mut encoder, vec![method("POST")]);
-        assert_eq!(*res, [0x80 | 3]);
-        assert_eq!(encoder.table.len(), 0);
-    }
-
-    #[test]
-    fn test_encode_method_patch() {
-        let mut encoder = Encoder::default();
-        let res = encode(&mut encoder, vec![method("PATCH")]);
-
-        assert_eq!(res[0], 0b01000000 | 2); // Incremental indexing w/ name pulled from table
-        assert_eq!(res[1], 0x80 | 5); // header value w/ huffman coding
-
-        assert_eq!("PATCH", huff_decode(&res[2..7]));
-        assert_eq!(encoder.table.len(), 1);
-
-        let res = encode(&mut encoder, vec![method("PATCH")]);
-
-        assert_eq!(1 << 7 | 62, res[0]);
-        assert_eq!(1, res.len());
-    }
-
-    #[test]
-    fn test_encode_indexed_name_literal_value() {
-        let mut encoder = Encoder::default();
-        let res = encode(&mut encoder, vec![header("content-language", "foo")]);
-
-        assert_eq!(res[0], 0b01000000 | 27); // Indexed name
-        assert_eq!(res[1], 0x80 | 2); // header value w/ huffman coding
-
-        assert_eq!("foo", huff_decode(&res[2..4]));
-
-        // Same name, new value should still use incremental
-        let res = encode(&mut encoder, vec![header("content-language", "bar")]);
-        assert_eq!(res[0], 0b01000000 | 27); // Indexed name
-        assert_eq!(res[1], 0x80 | 3); // header value w/ huffman coding
-        assert_eq!("bar", huff_decode(&res[2..5]));
-    }
-
-    #[test]
-    fn test_repeated_headers_are_indexed() {
-        let mut encoder = Encoder::default();
-        let res = encode(&mut encoder, vec![header("foo", "hello")]);
-
-        assert_eq!(&[0b01000000, 0x80 | 2], &res[0..2]);
-        assert_eq!("foo", huff_decode(&res[2..4]));
-        assert_eq!(0x80 | 4, res[4]);
-        assert_eq!("hello", huff_decode(&res[5..]));
-        assert_eq!(9, res.len());
-
-        assert_eq!(1, encoder.table.len());
-
-        let res = encode(&mut encoder, vec![header("foo", "hello")]);
-        assert_eq!([0x80 | 62], *res);
-
-        assert_eq!(encoder.table.len(), 1);
-    }
-
-    #[test]
-    fn test_evicting_headers() {
-        let mut encoder = Encoder::default();
-
-        // Fill the table
-        for i in 0..64 {
-            let key = format!("x-hello-world-{:02}", i);
-            let res = encode(&mut encoder, vec![header(&key, &key)]);
-
-            assert_eq!(&[0b01000000, 0x80 | 12], &res[0..2]);
-            assert_eq!(key, huff_decode(&res[2..14]));
-            assert_eq!(0x80 | 12, res[14]);
-            assert_eq!(key, huff_decode(&res[15..]));
-            assert_eq!(27, res.len());
-
-            // Make sure the header can be found...
-            let res = encode(&mut encoder, vec![header(&key, &key)]);
-
-            // Only check that it is found
-            assert_eq!(0x80, res[0] & 0x80);
-        }
-
-        assert_eq!(4096, encoder.table.size());
-        assert_eq!(64, encoder.table.len());
-
-        // Find existing headers
-        for i in 0..64 {
-            let key = format!("x-hello-world-{:02}", i);
-            let res = encode(&mut encoder, vec![header(&key, &key)]);
-            assert_eq!(0x80, res[0] & 0x80);
-        }
-
-        // Insert a new header
-        let key = "x-hello-world-64";
-        let res = encode(&mut encoder, vec![header(key, key)]);
-
-        assert_eq!(&[0b01000000, 0x80 | 12], &res[0..2]);
-        assert_eq!(key, huff_decode(&res[2..14]));
-        assert_eq!(0x80 | 12, res[14]);
-        assert_eq!(key, huff_decode(&res[15..]));
-        assert_eq!(27, res.len());
-
-        assert_eq!(64, encoder.table.len());
-
-        // Now try encoding entries that should exist in the table
-        for i in 1..65 {
-            let key = format!("x-hello-world-{:02}", i);
-            let res = encode(&mut encoder, vec![header(&key, &key)]);
-            assert_eq!(0x80 | (61 + (65 - i)), res[0]);
-        }
-    }
-
-    #[test]
-    fn test_large_headers_are_not_indexed() {
-        let mut encoder = Encoder::new(128, 0);
-        let key = "hello-world-hello-world-HELLO-zzz";
-
-        let res = encode(&mut encoder, vec![header(key, key)]);
-
-        assert_eq!(&[0, 0x80 | 25], &res[..2]);
-
-        assert_eq!(0, encoder.table.len());
-        assert_eq!(0, encoder.table.size());
-    }
-
-    #[test]
-    fn test_sensitive_headers_are_never_indexed() {
-        use http::header::HeaderValue;
-
-        let name = "my-password".parse().unwrap();
-        let mut value = HeaderValue::from_bytes(b"12345").unwrap();
-        value.set_sensitive(true);
-
-        let header = Header::Field {
-            name: Some(name),
-            value,
-        };
-
-        // Now, try to encode the sensitive header
-
-        let mut encoder = Encoder::default();
-        let res = encode(&mut encoder, vec![header]);
-
-        assert_eq!(&[0b10000, 0x80 | 8], &res[..2]);
-        assert_eq!("my-password", huff_decode(&res[2..10]));
-        assert_eq!(0x80 | 4, res[10]);
-        assert_eq!("12345", huff_decode(&res[11..]));
-
-        // Now, try to encode a sensitive header w/ a name in the static table
-        let name = "authorization".parse().unwrap();
-        let mut value = HeaderValue::from_bytes(b"12345").unwrap();
-        value.set_sensitive(true);
-
-        let header = Header::Field {
-            name: Some(name),
-            value,
-        };
-
-        let mut encoder = Encoder::default();
-        let res = encode(&mut encoder, vec![header]);
-
-        assert_eq!(&[0b11111, 8], &res[..2]);
-        assert_eq!(0x80 | 4, res[2]);
-        assert_eq!("12345", huff_decode(&res[3..]));
-
-        // Using the name component of a previously indexed header (without
-        // sensitive flag set)
-
-        let _ = encode(
-            &mut encoder,
-            vec![self::header("my-password", "not-so-secret")],
-        );
-
-        let name = "my-password".parse().unwrap();
-        let mut value = HeaderValue::from_bytes(b"12345").unwrap();
-        value.set_sensitive(true);
-
-        let header = Header::Field {
-            name: Some(name),
-            value,
-        };
-        let res = encode(&mut encoder, vec![header]);
-
-        assert_eq!(&[0b11111, 47], &res[..2]);
-        assert_eq!(0x80 | 4, res[2]);
-        assert_eq!("12345", huff_decode(&res[3..]));
-    }
-
-    #[test]
-    fn test_content_length_value_not_indexed() {
-        let mut encoder = Encoder::default();
-        let res = encode(&mut encoder, vec![header("content-length", "1234")]);
-
-        assert_eq!(&[15, 13, 0x80 | 3], &res[0..3]);
-        assert_eq!("1234", huff_decode(&res[3..]));
-        assert_eq!(6, res.len());
-    }
-
-    #[test]
-    fn test_encoding_headers_with_same_name() {
-        let mut encoder = Encoder::default();
-        let name = "hello";
-
-        // Encode first one
-        let _ = encode(&mut encoder, vec![header(name, "one")]);
-
-        // Encode second one
-        let res = encode(&mut encoder, vec![header(name, "two")]);
-        assert_eq!(&[0x40 | 62, 0x80 | 3], &res[0..2]);
-        assert_eq!("two", huff_decode(&res[2..]));
-        assert_eq!(5, res.len());
-
-        // Encode the first one again
-        let res = encode(&mut encoder, vec![header(name, "one")]);
-        assert_eq!(&[0x80 | 63], &res[..]);
-
-        // Now the second one
-        let res = encode(&mut encoder, vec![header(name, "two")]);
-        assert_eq!(&[0x80 | 62], &res[..]);
-    }
-
-    #[test]
-    fn test_evicting_headers_when_multiple_of_same_name_are_in_table() {
-        // The encoder only has space for 2 headers
-        let mut encoder = Encoder::new(76, 0);
-
-        let _ = encode(&mut encoder, vec![header("foo", "bar")]);
-        assert_eq!(1, encoder.table.len());
-
-        let _ = encode(&mut encoder, vec![header("bar", "foo")]);
-        assert_eq!(2, encoder.table.len());
-
-        // This will evict the first header, while still referencing the header
-        // name
-        let res = encode(&mut encoder, vec![header("foo", "baz")]);
-        assert_eq!(&[0x40 | 63, 0, 0x80 | 3], &res[..3]);
-        assert_eq!(2, encoder.table.len());
-
-        // Try adding the same header again
-        let res = encode(&mut encoder, vec![header("foo", "baz")]);
-        assert_eq!(&[0x80 | 62], &res[..]);
-        assert_eq!(2, encoder.table.len());
-    }
-
-    #[test]
-    fn test_max_size_zero() {
-        // Static table only
-        let mut encoder = Encoder::new(0, 0);
-        let res = encode(&mut encoder, vec![method("GET")]);
-        assert_eq!(*res, [0x80 | 2]);
-        assert_eq!(encoder.table.len(), 0);
-
-        let res = encode(&mut encoder, vec![header("foo", "bar")]);
-        assert_eq!(&[0, 0x80 | 2], &res[..2]);
-        assert_eq!("foo", huff_decode(&res[2..4]));
-        assert_eq!(0x80 | 3, res[4]);
-        assert_eq!("bar", huff_decode(&res[5..8]));
-        assert_eq!(0, encoder.table.len());
-
-        // Encode a custom value
-        let res = encode(&mut encoder, vec![header("transfer-encoding", "chunked")]);
-        assert_eq!(&[15, 42, 0x80 | 6], &res[..3]);
-        assert_eq!("chunked", huff_decode(&res[3..]));
-    }
-
-    #[test]
-    fn test_update_max_size_combos() {
-        let mut encoder = Encoder::default();
-        assert!(encoder.size_update.is_none());
-        assert_eq!(4096, encoder.table.max_size());
-
-        encoder.update_max_size(4096); // Default size
-        assert!(encoder.size_update.is_none());
-
+        assert_eq!(*res, [0x3f, 0xe1, 0x1f, 0x82]);
         encoder.update_max_size(0);
-        assert_eq!(Some(SizeUpdate::One(0)), encoder.size_update);
-
-        encoder.update_max_size(100);
-        assert_eq!(Some(SizeUpdate::Two(0, 100)), encoder.size_update);
-
-        let mut encoder = Encoder::default();
-        encoder.set_max_allowed_size(8000);
-        encoder.update_max_size(8000);
-        assert_eq!(Some(SizeUpdate::One(8000)), encoder.size_update);
-
-        encoder.update_max_size(100);
-        assert_eq!(Some(SizeUpdate::One(100)), encoder.size_update);
-
-        encoder.update_max_size(8000);
-        assert_eq!(Some(SizeUpdate::Two(100, 8000)), encoder.size_update);
-
-        encoder.update_max_size(4000);
-        assert_eq!(Some(SizeUpdate::Two(100, 4000)), encoder.size_update);
-
-        encoder.update_max_size(50);
-        assert_eq!(Some(SizeUpdate::One(50)), encoder.size_update);
-    }
-
-    #[test]
-    fn test_resizing_table() {
-        let mut encoder = Encoder::default();
-
-        // Add a header
-        let _ = encode(&mut encoder, vec![header("foo", "bar")]);
-
-        encoder.update_max_size(1);
-        assert_eq!(1, encoder.table.len());
-
+        encoder.update_max_size(4096);
         let res = encode(&mut encoder, vec![method("GET")]);
-        assert_eq!(&[32 | 1, 0x80 | 2], &res[..]);
-        assert_eq!(0, encoder.table.len());
-
-        let res = encode(&mut encoder, vec![header("foo", "bar")]);
-        assert_eq!(0, res[0]);
-
-        encoder.update_max_size(100);
-        let res = encode(&mut encoder, vec![header("foo", "bar")]);
-        assert_eq!(&[32 | 31, 69, 64], &res[..3]);
-
-        encoder.update_max_size(0);
-        let res = encode(&mut encoder, vec![header("foo", "bar")]);
-        assert_eq!(&[32, 0], &res[..2]);
+        assert_eq!(*res, [0x20, 0x3f, 0xe1, 0x1f, 0x82]);
     }
 
     #[test]
-    fn test_decreasing_table_size_without_eviction() {
+    fn too_large_and_sensitive_fields_are_not_indexed() {
         let mut encoder = Encoder::default();
-
-        // Add a header
-        let _ = encode(&mut encoder, vec![header("foo", "bar")]);
-
-        encoder.update_max_size(100);
-        assert_eq!(1, encoder.table.len());
-
-        let res = encode(&mut encoder, vec![header("foo", "bar")]);
-        assert_eq!(&[32 | 31, 69, 0x80 | 62], &res[..]);
-    }
-
-    #[test]
-    fn test_nameless_header() {
-        let mut encoder = Encoder::default();
-
+        encoder.update_max_size(64);
+        let _ = encode(&mut encoder, vec![]);
+        let res = encode(&mut encoder, vec![header("x-a", &"b".repeat(40))]);
+        assert_eq!(res[0], 0);
+        assert!(encoder.table.is_empty());
+        let mut value = HeaderValue::from_static("secret");
+        value.set_sensitive(true);
         let res = encode(
             &mut encoder,
-            vec![
-                Header::Field {
-                    name: Some("hello".parse().unwrap()),
-                    value: HeaderValue::from_bytes(b"world").unwrap(),
-                },
-                Header::Field {
-                    name: None,
-                    value: HeaderValue::from_bytes(b"zomg").unwrap(),
-                },
-            ],
+            vec![Header::Field {
+                name: Some(header::AUTHORIZATION),
+                value,
+            }],
         );
-
-        assert_eq!(&[0x40, 0x80 | 4], &res[0..2]);
-        assert_eq!("hello", huff_decode(&res[2..6]));
-        assert_eq!(0x80 | 4, res[6]);
-        assert_eq!("world", huff_decode(&res[7..11]));
-
-        // Next is not indexed
-        assert_eq!(&[15, 47, 0x80 | 3], &res[11..14]);
-        assert_eq!("zomg", huff_decode(&res[14..]));
-    }
-
-    #[test]
-    fn test_large_size_update() {
-        let mut encoder = Encoder::default();
-        encoder.set_max_allowed_size(usize::MAX);
-
-        encoder.update_max_size(1912930560);
-        assert_eq!(Some(SizeUpdate::One(1912930560)), encoder.size_update);
-
-        let mut dst = BytesMut::with_capacity(6);
-        encoder.encode_size_updates(&mut dst);
-        assert_eq!([63, 225, 129, 148, 144, 7], &dst[..]);
-    }
-
-    #[test]
-    fn test_large_size_update_is_capped() {
-        let mut encoder = Encoder::new(0, 0);
-
-        encoder.update_max_size(1912930560);
-        assert_eq!(
-            Some(SizeUpdate::One(DEFAULT_MAX_ALLOWED_SIZE)),
-            encoder.size_update
-        );
-
-        let mut dst = BytesMut::with_capacity(3);
-        encoder.encode_size_updates(&mut dst);
-        assert_eq!([63, 225, 31], &dst[..]);
-        assert_eq!(DEFAULT_MAX_ALLOWED_SIZE, encoder.table.max_size());
-    }
-
-    #[test]
-    #[ignore]
-    fn test_evicted_overflow() {
-        // Not sure what the best way to do this is.
+        // Never indexed, name 23 on a 4-bit prefix.
+        assert_eq!(res[..2], [0x1f, 23 - 15]);
+        assert!(encoder.table.is_empty());
     }
 
     fn encode(e: &mut Encoder, hdrs: Vec<Header<Option<HeaderName>>>) -> BytesMut {
         let mut dst = BytesMut::with_capacity(1024);
-        e.encode(hdrs, &mut dst);
+        e.encode(&mut hdrs.into_iter(), &mut dst);
         dst
     }
 
@@ -764,15 +395,9 @@ mod test {
     fn header(name: &str, val: &str) -> Header<Option<HeaderName>> {
         let name = HeaderName::from_bytes(name.as_bytes()).unwrap();
         let value = HeaderValue::from_bytes(val.as_bytes()).unwrap();
-
         Header::Field {
             name: Some(name),
             value,
         }
-    }
-
-    fn huff_decode(src: &[u8]) -> BytesMut {
-        let mut buf = BytesMut::new();
-        huffman::decode(src, &mut buf).unwrap()
     }
 }

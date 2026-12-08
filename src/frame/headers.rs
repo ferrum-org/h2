@@ -77,10 +77,25 @@ pub struct Pseudo {
     pub status: Option<StatusCode>,
 }
 
+/// XRAY PATCH: the order of a request's `:method`, `:scheme`, `:authority`
+/// and `:path` fields (`:protocol` follows them). Go clients differ.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PseudoHeaderOrder {
+    /// Go net/http and x/net/http2: `:authority :method :path :scheme`.
+    #[default]
+    GoHttp,
+    /// grpc-go: `:method :scheme :path :authority`.
+    GrpcGo,
+    /// Xray's MASQUE HTTP/2 client: `:method :authority :scheme :path`.
+    XrayMasque,
+}
+
 #[derive(Debug)]
 pub struct Iter {
     /// Pseudo headers
     pseudo: Option<Pseudo>,
+
+    order: PseudoHeaderOrder,
 
     /// Header fields
     fields: header::IntoIter<HeaderValue>,
@@ -292,6 +307,12 @@ impl Headers {
 
     fn head(&self) -> Head {
         Head::new(Kind::Headers, self.flags.into(), self.stream_id)
+    }
+
+    /// XRAY PATCH: the header block alone, as [`Self::encode`] writes it
+    /// ([`crate::first_response_block`]).
+    pub(crate) fn header_block(self, encoder: &mut hpack::Encoder) -> BytesMut {
+        self.header_block.into_encoding(encoder).hpack
     }
 }
 
@@ -717,20 +738,18 @@ impl Iterator for Iter {
         use crate::hpack::Header::*;
 
         if let Some(ref mut pseudo) = self.pseudo {
-            if let Some(method) = pseudo.method.take() {
-                return Some(Method(method));
-            }
-
-            if let Some(scheme) = pseudo.scheme.take() {
-                return Some(Scheme(scheme));
-            }
-
-            if let Some(authority) = pseudo.authority.take() {
-                return Some(Authority(authority));
-            }
-
-            if let Some(path) = pseudo.path.take() {
-                return Some(Path(path));
+            type Take = fn(&mut Pseudo) -> Option<hpack::Header<Option<HeaderName>>>;
+            let method: Take = |p| p.method.take().map(Method);
+            let scheme: Take = |p| p.scheme.take().map(Scheme);
+            let authority: Take = |p| p.authority.take().map(Authority);
+            let path: Take = |p| p.path.take().map(Path);
+            let order = match self.order {
+                PseudoHeaderOrder::GoHttp => [authority, method, path, scheme],
+                PseudoHeaderOrder::GrpcGo => [method, scheme, path, authority],
+                PseudoHeaderOrder::XrayMasque => [method, authority, scheme, path],
+            };
+            if let Some(field) = order.iter().find_map(|take| take(pseudo)) {
+                return Some(field);
             }
 
             if let Some(protocol) = pseudo.protocol.take() {
@@ -994,6 +1013,7 @@ impl HeaderBlock {
         hpack.clear();
         let headers = Iter {
             pseudo: Some(self.pseudo),
+            order: encoder.pseudo_header_order,
             fields: self.fields.into_iter(),
         };
 
@@ -1043,7 +1063,7 @@ fn decoded_header_size(name: usize, value: usize) -> usize {
 mod test {
     use super::*;
     use crate::frame;
-    use crate::hpack::{huffman, Encoder};
+    use crate::hpack::Encoder;
 
     #[test]
     fn test_nameless_header_at_resume() {
@@ -1073,13 +1093,10 @@ mod test {
             .encode(&mut encoder, &mut (&mut dst).limit(frame::HEADER_LEN + 8))
             .unwrap();
 
+        // A HEADERS frame without END_HEADERS carrying 8 bytes of the block.
         assert_eq!(17, dst.len());
         assert_eq!([0, 0, 8, 1, 0, 0, 0, 0, 0], &dst[0..9]);
-        assert_eq!(&[0x40, 0x80 | 4], &dst[9..11]);
-        assert_eq!("hello", huff_decode(&dst[11..15]));
-        assert_eq!(0x80 | 4, dst[15]);
-
-        let mut world = dst[16..17].to_owned();
+        let mut block = BytesMut::from(&dst[9..]);
 
         dst.clear();
 
@@ -1087,22 +1104,26 @@ mod test {
             .encode(&mut (&mut dst).limit(frame::HEADER_LEN + 16))
             .is_none());
 
-        world.extend_from_slice(&dst[9..12]);
-        assert_eq!("world", huff_decode(&world));
+        // A CONTINUATION frame with END_HEADERS and the rest of the block.
+        assert_eq!([9, 4, 0, 0, 0, 0], &dst[3..9]);
+        assert_eq!(dst.len() - 9, usize::from(dst[2]));
+        block.extend_from_slice(&dst[9..]);
 
-        assert_eq!(24, dst.len());
-        assert_eq!([0, 0, 15, 9, 4, 0, 0, 0, 0], &dst[0..9]);
-
-        // // Next is not indexed
-        assert_eq!(&[15, 47, 0x80 | 3], &dst[12..15]);
-        assert_eq!("zomg", huff_decode(&dst[15..18]));
-        assert_eq!(&[15, 47, 0x80 | 3], &dst[18..21]);
-        assert_eq!("sup", huff_decode(&dst[21..]));
-    }
-
-    fn huff_decode(src: &[u8]) -> BytesMut {
-        let mut buf = BytesMut::new();
-        huffman::decode(src, &mut buf).unwrap()
+        // Every field resumes whole, its name included.
+        let mut fields = Vec::new();
+        crate::hpack::Decoder::new(4096)
+            .decode(&mut Cursor::new(&mut block), |header| {
+                if let crate::hpack::Header::Field { name, value } = header {
+                    fields.push((name, value));
+                }
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        let hello = HeaderName::from_static("hello");
+        assert_eq!(
+            fields,
+            ["world", "zomg", "sup"].map(|v| (hello.clone(), HeaderValue::from_static(v)))
+        );
     }
 
     #[test]

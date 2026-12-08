@@ -234,6 +234,7 @@ pub struct Connection<T, B: Buf> {
 /// ```
 #[derive(Clone, Debug)]
 pub struct Builder {
+    receive_buffer_idle_timeout: Option<Duration>,
     /// Time to keep locally reset streams around before reaping.
     reset_stream_duration: Duration,
 
@@ -263,6 +264,18 @@ pub struct Builder {
     ///
     /// When this gets exhausted, we issue a GOAWAY with `ENHANCE_YOUR_CALM`.
     data_frame_budget: proto::DataFrameBudget,
+
+    /// XRAY PATCH: when receive credit goes back.
+    window_updates: crate::Refresh,
+
+    /// XRAY PATCH: return connection credit on receipt, like grpc-go
+    /// (`u64::MAX`), or never (0).
+    connection_window_on_receive: u64,
+
+    /// XRAY PATCH: DATA frames sized by the peer's limit, not a TLS record.
+    peer_sized_data_frames: bool,
+
+    unadvertised_header_list_size: Option<u32>,
 }
 
 /// Send a response back to the client
@@ -283,6 +296,24 @@ pub struct Builder {
 #[derive(Debug)]
 pub struct SendResponse<B: Buf> {
     inner: proto::StreamRef<B>,
+}
+
+/// XRAY-PATCH §17: resets a stream whose [`SendResponse`] is elsewhere.
+pub struct ResetHandle<B: Buf> {
+    inner: proto::StreamRef<B>,
+}
+
+impl<B: Buf> ResetHandle<B> {
+    /// [`SendResponse::send_reset`].
+    pub fn send_reset(&mut self, reason: Reason) {
+        self.inner.send_reset(reason)
+    }
+}
+
+impl<B: Buf> fmt::Debug for ResetHandle<B> {
+    fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
+        fmt.debug_struct("ResetHandle").finish()
+    }
 }
 
 /// Send a response to a promised request
@@ -387,6 +418,7 @@ where
 
         // Create the codec.
         let mut codec = Codec::new(io);
+        codec.set_receive_buffer_idle_timeout(builder.receive_buffer_idle_timeout);
 
         if let Some(max) = builder.settings.max_frame_size() {
             codec.set_max_recv_frame_size(max as usize);
@@ -396,10 +428,23 @@ where
             codec.set_max_recv_header_list_size(max as usize);
         }
 
+        if let Some(max) = builder.unadvertised_header_list_size {
+            codec.set_max_recv_header_list_size(max as usize);
+        }
+
         // Send initial settings frame.
         codec
             .buffer(builder.settings.clone().into())
             .expect("invalid SETTINGS frame");
+
+        if let Some(incr) = builder
+            .initial_target_connection_window_size
+            .and_then(startup_window_update)
+        {
+            codec
+                .buffer(frame::WindowUpdate::new(StreamId::zero(), incr).into())
+                .expect("invalid WINDOW_UPDATE frame");
+        }
 
         // Create the handshake future.
         let state =
@@ -536,6 +581,12 @@ where
         self.connection.go_away_from_user(reason);
     }
 
+    /// XRAY PATCH: [`abrupt_shutdown`](Connection::abrupt_shutdown) with
+    /// GOAWAY debug data (grpc-go's `too_many_pings`).
+    pub fn abrupt_shutdown_with_debug_data(&mut self, reason: Reason, data: Bytes) {
+        self.connection.go_away_from_user_data(reason, data);
+    }
+
     /// Starts a [graceful shutdown][1] process.
     ///
     /// Must continue being polled to close connection.
@@ -548,6 +599,12 @@ where
     /// [1]: http://httpwg.org/specs/rfc7540.html#GOAWAY
     pub fn graceful_shutdown(&mut self) {
         self.connection.go_away_gracefully();
+    }
+
+    /// Observe peer non-ACK PINGs after preceding frames updated stream state.
+    #[cfg(feature = "unstable")]
+    pub fn set_ping_observer(&mut self, observer: impl Fn(usize) + Send + 'static) {
+        self.connection.set_ping_observer(Box::new(observer));
     }
 
     /// Takes a `PingPong` instance from the connection.
@@ -592,8 +649,7 @@ where
         self.connection.max_recv_streams()
     }
 
-    // Could disappear at anytime.
-    #[doc(hidden)]
+    /// Number of streams retained by handles.
     #[cfg(feature = "unstable")]
     pub fn num_wired_streams(&self) -> usize {
         self.connection.num_wired_streams()
@@ -655,6 +711,7 @@ impl Builder {
     /// ```
     pub fn new() -> Builder {
         Builder {
+            receive_buffer_idle_timeout: None,
             reset_stream_duration: Duration::from_secs(proto::DEFAULT_RESET_STREAM_SECS),
             reset_stream_max: proto::DEFAULT_RESET_STREAM_MAX,
             pending_accept_reset_stream_max: proto::DEFAULT_REMOTE_RESET_STREAM_MAX,
@@ -663,7 +720,19 @@ impl Builder {
             max_send_buffer_size: proto::DEFAULT_MAX_SEND_BUFFER_SIZE,
             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
             data_frame_budget: proto::DataFrameBudget::Auto,
+            window_updates: crate::window_updates_default(),
+            connection_window_on_receive: 0,
+            peer_sized_data_frames: false,
+            unadvertised_header_list_size: None,
         }
+    }
+
+    /// Opt into bounded receive arenas that are released after idle DATA.
+    /// Disabled by default. Enabling requires a Tokio time driver; this local
+    /// storage policy changes no HTTP/2 settings, windows or frame limits.
+    pub fn receive_buffer_idle_timeout(&mut self, timeout: Option<Duration>) -> &mut Self {
+        self.receive_buffer_idle_timeout = timeout;
+        self
     }
 
     /// Indicates the initial window size (in octets) for stream-level
@@ -803,6 +872,13 @@ impl Builder {
     /// ```
     pub fn max_header_list_size(&mut self, max: u32) -> &mut Self {
         self.settings.set_max_header_list_size(Some(max));
+        self
+    }
+
+    /// [`Self::max_header_list_size`] enforced, not sent in SETTINGS.
+    pub fn max_header_list_size_unadvertised(&mut self, max: u32) -> &mut Self {
+        self.settings.set_max_header_list_size(None);
+        self.unadvertised_header_list_size = Some(max);
         self
     }
 
@@ -1043,6 +1119,36 @@ impl Builder {
     /// [extended CONNECT protocol]: https://datatracker.ietf.org/doc/html/rfc8441#section-4
     pub fn enable_connect_protocol(&mut self) -> &mut Self {
         self.settings.set_enable_connect_protocol(Some(1));
+        self
+    }
+
+    /// XRAY PATCH: hand receive credit back like Go's x/net, once 4 KiB of
+    /// a window are unclaimed rather than half of it. Defaults to
+    /// [`crate::with_eager_window_updates`].
+    pub fn eager_window_updates(&mut self, enabled: bool) -> &mut Self {
+        self.window_updates = if enabled {
+            crate::Refresh::Eager
+        } else {
+            crate::Refresh::Half
+        };
+        self
+    }
+
+    /// XRAY PATCH: return connection-window credit as DATA arrives, as
+    /// grpc-go does, instead of when the application releases it. Each
+    /// stream stays bounded by its own window, and a stream whose reader
+    /// stalls no longer starves the others of connection credit. Off by
+    /// default.
+    pub fn connection_window_on_receive(&mut self, enabled: bool) -> &mut Self {
+        self.connection_window_on_receive = if enabled { u64::MAX } else { 0 };
+        self
+    }
+
+    /// XRAY PATCH: DATA frames up to the peer's `SETTINGS_MAX_FRAME_SIZE`,
+    /// like upstream h2 and Go's x/net, instead of one 16 KiB TLS record
+    /// each (XRAY-PATCH §8). Off by default.
+    pub fn peer_sized_data_frames(&mut self, enabled: bool) -> &mut Self {
+        self.peer_sized_data_frames = enabled;
         self
     }
 
@@ -1309,6 +1415,14 @@ impl<B: Buf> SendResponse<B> {
         self.inner.send_reset(reason)
     }
 
+    /// XRAY-PATCH §17: a handle that can only reset this stream, for a
+    /// deadline kept apart from the response being sent.
+    pub fn reset_handle(&self) -> ResetHandle<B> {
+        ResetHandle {
+            inner: self.inner.clone(),
+        }
+    }
+
     /// Polls to be notified when the client resets this stream.
     ///
     /// If stream is still open, this returns `Poll::Pending`, and
@@ -1481,6 +1595,12 @@ where
     }
 }
 
+fn startup_window_update(target: u32) -> Option<u32> {
+    target
+        .checked_sub(frame::DEFAULT_INITIAL_WINDOW_SIZE)
+        .filter(|&incr| incr > 0)
+}
+
 // ===== impl Handshake =====
 
 impl<T, B: Buf> Future for Handshake<T, B>
@@ -1535,6 +1655,12 @@ where
                                 .local_max_error_reset_streams,
                             settings: self.builder.settings.clone(),
                             data_frame_budget: self.builder.data_frame_budget,
+                            window_updates: self.builder.window_updates,
+                            connection_window_on_receive: self
+                                .builder
+                                .connection_window_on_receive,
+                            stream_boost: 0,
+                            peer_sized_data_frames: self.builder.peer_sized_data_frames,
                         },
                     );
 
@@ -1542,6 +1668,11 @@ where
                     let mut c = Connection { connection };
                     if let Some(sz) = self.builder.initial_target_connection_window_size {
                         c.set_target_window_size(sz);
+                        if let Some(incr) = startup_window_update(sz) {
+                            c.connection
+                                .connection_window_update_sent(incr)
+                                .map_err(crate::Error::from)?;
+                        }
                     }
 
                     return Poll::Ready(Ok(c));

@@ -15,6 +15,7 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::AsyncRead;
+use tokio::time::{Duration, Instant, Sleep};
 use tokio_util::codec::FramedRead as InnerFramedRead;
 use tokio_util::codec::{LengthDelimitedCodec, LengthDelimitedCodecError};
 
@@ -26,6 +27,20 @@ pub struct FramedRead<T> {
     inner: InnerFramedRead<T, LengthDelimitedCodec>,
 
     decoder: FrameDecoder,
+
+    // Large DATA enables a bounded pair of read arenas. These remain owned
+    // BytesMut tails; retained RecvStream/Bytes slices prohibit reclamation.
+    spare_read_buffer: BytesMut,
+    bulk_read: bool,
+    arena_idle: Option<Pin<Box<Sleep>>>,
+    // Bulk DATA since the timer was armed: it re-arms instead of freeing.
+    arena_used: bool,
+    arena_timeout: Option<Duration>,
+    arena_needed: usize,
+    oversized_read: bool,
+
+    // The second of two coalesced WINDOW_UPDATE runs, returned next.
+    window_update: Option<frame::WindowUpdate>,
 }
 
 #[derive(Debug)]
@@ -61,7 +76,105 @@ enum Continuable {
 impl<T> FramedRead<T> {
     pub fn new(inner: InnerFramedRead<T, LengthDelimitedCodec>) -> FramedRead<T> {
         let decoder = FrameDecoder::new(inner.decoder().max_frame_length());
-        FramedRead { inner, decoder }
+        FramedRead {
+            inner,
+            decoder,
+            spare_read_buffer: BytesMut::new(),
+            bulk_read: false,
+            arena_idle: None,
+            arena_used: false,
+            arena_timeout: None,
+            arena_needed: 0,
+            oversized_read: false,
+            window_update: None,
+        }
+    }
+
+    /// Adds the WINDOW_UPDATE frames that follow `first` in the read buffer
+    /// to it, or to one other stream's update kept for the next call, until
+    /// any other frame, a third stream, a zero increment or a sum above the
+    /// largest window. The codec has just returned a frame, so the buffer
+    /// starts at a frame header. Increments add up, and nothing is sent
+    /// between frames of one read, so the peer cannot tell this apart.
+    fn coalesce_window_updates(&mut self, first: &mut frame::WindowUpdate) {
+        const LEN: usize = frame::HEADER_LEN + 4;
+        let buf = self.inner.read_buffer_mut();
+        while buf.len() >= LEN && buf[..4] == [0, 0, 4, Kind::WindowUpdate as u8] {
+            let Ok(next) = frame::WindowUpdate::load(frame::Head::parse(buf), &buf[9..LEN]) else {
+                break;
+            };
+            let total = if next.stream_id() == first.stream_id() {
+                &mut *first
+            } else if let Some(other) = &mut self.window_update {
+                if next.stream_id() != other.stream_id() {
+                    break;
+                }
+                other
+            } else {
+                self.window_update = Some(next);
+                buf.advance(LEN);
+                continue;
+            };
+            let sum = total.size_increment() + next.size_increment();
+            if sum > crate::proto::MAX_WINDOW_SIZE {
+                break;
+            }
+            *total = frame::WindowUpdate::new(total.stream_id(), sum);
+            buf.advance(LEN);
+        }
+    }
+
+    pub(crate) fn set_receive_buffer_idle_timeout(&mut self, timeout: Option<Duration>) {
+        self.arena_timeout = timeout;
+    }
+
+    fn prepare_read_arena(&mut self) {
+        if !self.bulk_read || !self.inner.read_buffer().is_empty() {
+            return;
+        }
+        // Retention follows observed DATA size, never SETTINGS_MAX_FRAME_SIZE
+        // (which can reach 16 MiB). The unchanged codec handles larger frames.
+        const MAX_CAPACITY: usize = 64 * 1024;
+        let needed = self.arena_needed;
+        let capacity = (needed * 2).next_power_of_two().min(MAX_CAPACITY);
+        let buffer = self.inner.read_buffer_mut();
+        if self.oversized_read {
+            *buffer = BytesMut::new();
+            self.oversized_read = false;
+        }
+        if buffer.try_reclaim(needed) && buffer.capacity() <= MAX_CAPACITY {
+            return;
+        }
+        if self.spare_read_buffer.try_reclaim(needed) {
+            std::mem::swap(buffer, &mut self.spare_read_buffer);
+        } else {
+            self.spare_read_buffer = std::mem::replace(buffer, BytesMut::with_capacity(capacity));
+        }
+        if self.spare_read_buffer.capacity() > MAX_CAPACITY {
+            self.spare_read_buffer = BytesMut::new();
+        }
+    }
+
+    fn poll_arena_idle(&mut self, cx: &mut Context<'_>) {
+        use std::future::Future;
+        let Some(timer) = self.arena_idle.as_mut() else {
+            return;
+        };
+        while timer.as_mut().poll(cx).is_ready() {
+            if std::mem::take(&mut self.arena_used) {
+                let timeout = self.arena_timeout.unwrap_or_default();
+                timer.as_mut().reset(Instant::now() + timeout);
+                continue;
+            }
+            self.arena_idle = None;
+            self.bulk_read = false;
+            self.spare_read_buffer = BytesMut::new();
+            // Incomplete frames must survive an arbitrarily slow peer.
+            if self.inner.read_buffer().is_empty() {
+                *self.inner.read_buffer_mut() = BytesMut::new();
+            }
+            return;
+        }
     }
 
     pub fn get_ref(&self) -> &T {
@@ -419,17 +532,46 @@ where
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let span = tracing::trace_span!("FramedRead::poll_next");
         let _e = span.enter();
+        if let Some(frame) = self.window_update.take() {
+            return Poll::Ready(Some(Ok(frame.into())));
+        }
         loop {
             tracing::trace!("poll");
-            let bytes = match ready!(Pin::new(&mut self.inner).poll_next(cx)) {
-                Some(Ok(bytes)) => bytes,
-                Some(Err(e)) => return Poll::Ready(Some(Err(map_err(e)))),
-                None => return Poll::Ready(None),
+            self.prepare_read_arena();
+            let bytes = match Pin::new(&mut self.inner).poll_next(cx) {
+                Poll::Ready(Some(Ok(bytes))) => bytes,
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(map_err(e)))),
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Pending => {
+                    self.poll_arena_idle(cx);
+                    return Poll::Pending;
+                }
             };
+
+            if let Some(timeout) = self.arena_timeout {
+                if bytes.len() > 4096 && bytes[3] == Kind::Data as u8 {
+                    self.bulk_read = true;
+                    self.arena_needed = (bytes.len() + frame::HEADER_LEN)
+                        .min(DEFAULT_MAX_FRAME_SIZE as usize + 2 * frame::HEADER_LEN);
+                    self.oversized_read |= bytes.len() > 64 * 1024;
+                    // A frame only marks the arena; the timer re-arms when
+                    // it fires (freed 1-2 timeouts after the last bulk DATA).
+                    if self.arena_idle.is_some() {
+                        self.arena_used = true;
+                    } else {
+                        self.arena_used = false;
+                        self.arena_idle = Some(Box::pin(tokio::time::sleep(timeout)));
+                    }
+                }
+            }
 
             tracing::trace!(read.bytes = bytes.len());
             if let Some(frame) = self.decoder.decode(bytes)? {
                 tracing::debug!(?frame, "received");
+                if let Frame::WindowUpdate(mut first) = frame {
+                    self.coalesce_window_updates(&mut first);
+                    return Poll::Ready(Some(Ok(first.into())));
+                }
                 return Poll::Ready(Some(Ok(frame)));
             }
         }
@@ -489,5 +631,247 @@ impl<T> From<Continuable> for Frame<T> {
                 push.into()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod arena_tests {
+    use super::*;
+    use bytes::Bytes;
+    use std::collections::VecDeque;
+    use tokio::io::ReadBuf;
+
+    #[derive(Default, Debug)]
+    pub(super) struct Input {
+        chunks: VecDeque<Bytes>,
+        eof: bool,
+    }
+    impl AsyncRead for Input {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            out: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if let Some(front) = self.chunks.front_mut() {
+                let count = front.len().min(out.remaining());
+                out.put_slice(&front.split_to(count));
+                if front.is_empty() {
+                    self.chunks.pop_front();
+                }
+                Poll::Ready(Ok(()))
+            } else if self.eof {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+    pub(super) fn frame(kind: u8, flags: u8, id: u32, body: &[u8]) -> Bytes {
+        let mut out = BytesMut::new();
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        out.extend_from_slice(&[kind, flags]);
+        out.extend_from_slice(&id.to_be_bytes());
+        out.extend_from_slice(body);
+        out.freeze()
+    }
+    pub(super) fn reader(input: Bytes) -> FramedRead<Input> {
+        let mut reader = FramedRead::new(
+            tokio_util::codec::length_delimited::Builder::new()
+                .big_endian()
+                .length_field_length(3)
+                .length_adjustment(9)
+                .num_skip(0)
+                .new_read(Input {
+                    chunks: VecDeque::from([input]),
+                    eof: false,
+                }),
+        );
+        reader.set_receive_buffer_idle_timeout(Some(Duration::from_secs(1)));
+        reader.set_max_frame_size(DEFAULT_MAX_FRAME_SIZE as usize);
+        reader
+    }
+    pub(super) async fn next(reader: &mut FramedRead<Input>) -> Result<Frame, Error> {
+        std::future::poll_fn(|cx| Pin::new(&mut *reader).poll_next(cx))
+            .await
+            .unwrap()
+    }
+    pub(super) async fn pending(reader: &mut FramedRead<Input>) {
+        assert!(
+            std::future::poll_fn(|cx| Poll::Ready(
+                Pin::new(&mut *reader).poll_next(cx).is_pending()
+            ))
+            .await
+        );
+    }
+
+    #[test]
+    fn default_bulk_decoder_needs_no_tokio_time_driver() {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut reader = reader(frame(0, 0, 1, &[0x37; 16384]));
+                reader.set_receive_buffer_idle_timeout(None);
+                assert!(matches!(next(&mut reader).await.unwrap(), Frame::Data(_)));
+                pending(&mut reader).await;
+                assert!(reader.arena_idle.is_none());
+                assert!(!reader.bulk_read);
+            });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn larger_negotiated_frames_do_not_expand_the_retained_arena_cache() {
+        let mut reader = reader(frame(0, 0, 1, &[0x37; 96 * 1024]));
+        reader.set_max_frame_size(128 * 1024);
+        let retained = match next(&mut reader).await.unwrap() {
+            Frame::Data(data) => data.into_payload(),
+            _ => unreachable!(),
+        };
+        pending(&mut reader).await;
+        assert!(reader.inner.read_buffer().capacity() <= 64 * 1024);
+        assert!(reader.spare_read_buffer.capacity() <= 64 * 1024);
+        tokio::time::advance(Duration::from_millis(1100)).await;
+        pending(&mut reader).await;
+        assert_eq!(reader.inner.read_buffer().capacity(), 0);
+        assert_eq!(reader.spare_read_buffer.capacity(), 0);
+        assert_eq!(retained.len(), 96 * 1024);
+        assert!(retained.iter().all(|byte| *byte == 0x37));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retained_padded_data_survives_arena_reuse_idle_release_and_control_frames() {
+        let mut wire = BytesMut::new();
+        let mut padded = vec![0x37; 16384];
+        padded[0] = 2;
+        padded[16382..].fill(0);
+        wire.extend_from_slice(&frame(0, 8, 1, &padded));
+        wire.extend_from_slice(&frame(255, 0, 0, b"unknown"));
+        wire.extend_from_slice(&frame(6, 0, 0, &[0; 8]));
+        for value in 1..16u8 {
+            wire.extend_from_slice(&frame(0, 0, 3, &[value; 16384]));
+        }
+        let mut reader = reader(wire.freeze());
+        let retained = match next(&mut reader).await.unwrap() {
+            Frame::Data(data) => data.into_payload(),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(retained.len(), 16381);
+        assert!(matches!(next(&mut reader).await.unwrap(), Frame::Ping(_)));
+        for value in 1..16u8 {
+            let data = match next(&mut reader).await.unwrap() {
+                Frame::Data(data) => data.into_payload(),
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(&data[..], &[value; 16384]);
+        }
+        pending(&mut reader).await;
+        assert!(reader.inner.read_buffer().capacity() <= 64 * 1024);
+        assert!(reader.spare_read_buffer.capacity() <= 64 * 1024);
+        // Used since the timer was armed: kept one more timeout, then freed.
+        tokio::time::advance(Duration::from_millis(1100)).await;
+        pending(&mut reader).await;
+        assert!(reader.arena_idle.is_some());
+        tokio::time::advance(Duration::from_millis(1000)).await;
+        pending(&mut reader).await;
+        assert_eq!(reader.inner.read_buffer().capacity(), 0);
+        assert_eq!(reader.spare_read_buffer.capacity(), 0);
+        assert!(retained.iter().all(|byte| *byte == 0x37));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_release_preserves_partial_headers_and_unchanged_length_and_eof_errors() {
+        let first = frame(0, 0, 1, &[0x37; 16384]);
+        let second = frame(0, 1, 1, &[0x42; 16384]);
+        let mut wire = BytesMut::from(first.as_ref());
+        wire.extend_from_slice(&second[..2]);
+        let mut reader = reader(wire.freeze());
+        assert!(matches!(next(&mut reader).await.unwrap(), Frame::Data(_)));
+        pending(&mut reader).await;
+        tokio::time::advance(Duration::from_millis(1100)).await;
+        pending(&mut reader).await;
+        assert_eq!(&reader.inner.read_buffer()[..], &second[..2]);
+        reader.get_mut().chunks.push_back(second.slice(2..));
+        let data = match next(&mut reader).await.unwrap() {
+            Frame::Data(data) => data,
+            _ => unreachable!(),
+        };
+        assert!(data.is_end_stream());
+        assert_eq!(&data.payload()[..], &[0x42; 16384]);
+        reader
+            .get_mut()
+            .chunks
+            .push_back(frame(0, 0, 1, &[1; 16385]));
+        assert!(matches!(
+            next(&mut reader).await,
+            Err(Error::GoAway(_, Reason::FRAME_SIZE_ERROR, _))
+        ));
+
+        let mut truncated = reader_for_eof();
+        assert!(matches!(
+            next(&mut truncated).await,
+            Err(Error::Io(io::ErrorKind::Other, _)) | Err(Error::Io(io::ErrorKind::InvalidData, _))
+        ));
+    }
+    fn reader_for_eof() -> FramedRead<Input> {
+        let mut reader = reader(Bytes::from_static(&[0, 0]));
+        reader.get_mut().eof = true;
+        reader
+    }
+}
+
+#[cfg(test)]
+mod window_update_tests {
+    use super::arena_tests::{frame, next, pending, reader};
+    use super::*;
+
+    fn update(id: u32, increment: u32) -> bytes::Bytes {
+        frame(Kind::WindowUpdate as u8, 0, id, &increment.to_be_bytes())
+    }
+    async fn expect(reader: &mut FramedRead<super::arena_tests::Input>, id: u32, increment: u32) {
+        match next(reader).await.unwrap() {
+            Frame::WindowUpdate(frame) => {
+                assert_eq!(u32::from(frame.stream_id()), id);
+                assert_eq!(frame.size_increment(), increment);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_window_updates_of_two_streams_coalesce_until_another_frame() {
+        let mut wire = BytesMut::new();
+        for _ in 0..3 {
+            wire.extend_from_slice(&update(1, 4096));
+            wire.extend_from_slice(&update(0, 8192));
+        }
+        // A third stream ends the run; so do a PING and a zero increment.
+        wire.extend_from_slice(&update(3, 1));
+        wire.extend_from_slice(&update(1, 5));
+        wire.extend_from_slice(&frame(Kind::Ping as u8, 0, 0, &[0; 8]));
+        wire.extend_from_slice(&update(1, 7));
+        wire.extend_from_slice(&update(1, 0));
+        let mut reader = reader(wire.freeze());
+        expect(&mut reader, 1, 3 * 4096).await;
+        expect(&mut reader, 0, 3 * 8192).await;
+        expect(&mut reader, 3, 1).await;
+        expect(&mut reader, 1, 5).await;
+        assert!(matches!(next(&mut reader).await.unwrap(), Frame::Ping(_)));
+        expect(&mut reader, 1, 7).await;
+        assert!(matches!(
+            next(&mut reader).await,
+            Err(Error::GoAway(_, Reason::PROTOCOL_ERROR, _))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_sum_above_the_largest_window_is_not_coalesced() {
+        let mut wire = BytesMut::new();
+        wire.extend_from_slice(&update(1, 0x7fff_fff0));
+        wire.extend_from_slice(&update(1, 0x10));
+        wire.extend_from_slice(&update(1, 0x0f));
+        let mut reader = reader(wire.freeze());
+        expect(&mut reader, 1, 0x7fff_fff0).await;
+        expect(&mut reader, 1, 0x1f).await;
+        pending(&mut reader).await;
     }
 }

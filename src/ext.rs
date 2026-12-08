@@ -5,6 +5,12 @@ use crate::hpack::BytesStr;
 use bytes::Bytes;
 use std::fmt;
 
+/// XRAY PATCH (section 13): a request extension that sends the request's
+/// `host` field as `:authority` instead of as a field, as Go's http2
+/// Transport sends `req.Host`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HostAsAuthority;
+
 /// Represents the `:protocol` pseudo-header used by
 /// the [Extended CONNECT Protocol].
 ///

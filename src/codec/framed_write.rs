@@ -76,6 +76,11 @@ const CHAIN_THRESHOLD: usize = 256;
 /// fragmented data being sent, and hereby improve the throughput.
 const CHAIN_THRESHOLD_WITHOUT_VECTORED_IO: usize = 1024;
 
+/// A full TLS record's plaintext. Until a flush, writes to `T` are whole
+/// multiples of it, so TLS under h2 sends full records, not a small one per
+/// frame boundary (grpc-go: a 32 KiB `bufio.Writer` under `tls.Conn`).
+const RECORD: usize = 16 * 1_024;
+
 // TODO: Make generic
 impl<T, B> FramedWrite<T, B>
 where
@@ -109,6 +114,9 @@ where
     /// to be flushed to `T`.
     pub fn poll_ready(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
         if !self.encoder.has_capacity() {
+            ready!(self.write_records(cx))?;
+        }
+        if !self.encoder.has_capacity() {
             // Try flushing
             ready!(self.flush(cx))?;
 
@@ -118,6 +126,11 @@ where
         }
 
         Poll::Ready(Ok(()))
+    }
+
+    /// Puts raw bytes ahead of the buffered frames, so they share a write.
+    pub(crate) fn buffer_preface(&mut self, preface: &[u8]) {
+        self.encoder.buf.get_mut().put_slice(preface);
     }
 
     /// Returns whether a frame can be buffered without first flushing the
@@ -132,6 +145,44 @@ where
     /// accepted.
     pub fn buffer(&mut self, item: Frame<B>) -> Result<(), UserError> {
         self.encoder.buffer(item)
+    }
+
+    /// Once the buffer and the chained DATA payload make two records, writes
+    /// their whole records; the payload, or what is left of it (< `RECORD`),
+    /// is copied into the buffer, where the next frames top it up. So a
+    /// write before a flush carries at least two records: half the syscalls
+    /// of one per frame, for one copy of at most every other payload.
+    fn write_records(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
+        let Some(Next::Data(frame)) = &mut self.encoder.next else {
+            return Poll::Ready(Ok(()));
+        };
+        let buf = &mut self.encoder.buf;
+        while buf.remaining() + frame.payload().remaining() >= 2 * RECORD {
+            let whole = (buf.remaining() + frame.payload().remaining()) / RECORD * RECORD;
+            let mut records = (&mut *buf).chain(frame.payload_mut()).take(whole);
+            if ready!(poll_write_buf(Pin::new(&mut self.inner), cx, &mut records))? == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+        }
+        let start = buf.position() as usize;
+        let rest = buf.get_ref().len() - start;
+        let need = rest + frame.payload().remaining() + self.encoder.min_buffer_capacity;
+        if need > 2 * RECORD + self.encoder.min_buffer_capacity {
+            return Poll::Ready(Ok(())); // A frame above `RECORD`: flush it.
+        }
+        let bytes = buf.get_mut();
+        bytes.copy_within(start.., 0);
+        bytes.truncate(rest);
+        if need > bytes.capacity() {
+            // Grown once per connection that sends bulk DATA.
+            bytes.reserve(2 * RECORD + self.encoder.min_buffer_capacity - rest);
+        }
+        bytes.put(frame.payload_mut());
+        buf.set_position(0);
+        if let Some(Next::Data(frame)) = self.encoder.next.take() {
+            self.encoder.last_data_frame = Some(frame);
+        }
+        Poll::Ready(Ok(()))
     }
 
     /// Flush buffered data to the wire
@@ -341,6 +392,11 @@ impl<T, B> FramedWrite<T, B> {
     /// Set the peer's header table size.
     pub fn set_header_table_size(&mut self, val: usize) {
         self.encoder.hpack.update_max_size(val);
+    }
+
+    /// XRAY PATCH: the request pseudo-header order.
+    pub fn set_pseudo_header_order(&mut self, order: frame::PseudoHeaderOrder) {
+        self.encoder.hpack.pseudo_header_order = order;
     }
 
     /// Retrieve the last data frame that has been sent

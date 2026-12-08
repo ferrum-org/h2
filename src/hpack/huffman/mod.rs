@@ -5,6 +5,11 @@ mod table;
 pub use self::decode::decode;
 pub use self::encode::encode;
 
+/// XRAY PATCH: the length in bits of `byte`'s code.
+pub fn code_length(byte: u8) -> u8 {
+    table::ENCODE_CODE_LENGTHS[byte as usize]
+}
+
 #[cfg(test)]
 mod test {
     use super::*;

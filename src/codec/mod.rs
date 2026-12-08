@@ -59,6 +59,10 @@ where
 }
 
 impl<T, B> Codec<T, B> {
+    pub(crate) fn set_receive_buffer_idle_timeout(&mut self, timeout: Option<std::time::Duration>) {
+        self.inner.set_receive_buffer_idle_timeout(timeout);
+    }
+
     /// Updates the max received frame size.
     ///
     /// The change takes effect the next time a frame is decoded. In other
@@ -93,6 +97,11 @@ impl<T, B> Codec<T, B> {
     /// Set the peer's header table size size.
     pub fn set_send_header_table_size(&mut self, val: usize) {
         self.framed_write().set_header_table_size(val)
+    }
+
+    /// XRAY PATCH: the request pseudo-header order.
+    pub fn set_pseudo_header_order(&mut self, order: crate::frame::PseudoHeaderOrder) {
+        self.framed_write().set_pseudo_header_order(order)
     }
 
     /// Set the decoder header table size size.
@@ -150,6 +159,11 @@ where
     /// TODO: Rename this to avoid conflicts with Sink::buffer
     pub fn buffer(&mut self, item: Frame<B>) -> Result<(), UserError> {
         self.framed_write().buffer(item)
+    }
+
+    /// Buffer the client connection preface ahead of the first frame
+    pub(crate) fn buffer_preface(&mut self, preface: &[u8]) {
+        self.framed_write().buffer_preface(preface)
     }
 
     /// Flush buffered data to the wire

@@ -56,6 +56,9 @@ pub(super) struct Prioritize {
 
     /// The maximum amount of bytes a stream should buffer.
     max_buffer_size: usize,
+
+    /// XRAY PATCH: DATA frames up to the peer's limit, not a TLS record.
+    peer_sized_data_frames: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -101,6 +104,7 @@ impl Prioritize {
             last_opened_id: StreamId::ZERO,
             in_flight_data_frame: InFlightData::Nothing,
             max_buffer_size: config.local_max_buffer_size,
+            peer_sized_data_frames: config.peer_sized_data_frames,
         }
     }
 
@@ -519,8 +523,15 @@ impl Prioritize {
         // Reclaim any frame that has previously been written
         self.reclaim_frame(buffer, store, dst);
 
-        // The max frame length
-        let max_frame_len = dst.max_send_frame_size();
+        // The max frame length. A DATA frame and its header fit one 16 KiB
+        // TLS record, so TLS writes one record per frame, not a full one
+        // plus a 9-byte one (the peer reads and decrypts twice as many).
+        let max_frame_len = match self.peer_sized_data_frames {
+            true => dst.max_send_frame_size(),
+            false => dst
+                .max_send_frame_size()
+                .min(frame::DEFAULT_MAX_FRAME_SIZE as usize - frame::HEADER_LEN),
+        };
 
         tracing::trace!("buffer_pending");
 

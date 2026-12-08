@@ -136,6 +136,142 @@ mod share;
 pub mod fuzz_bridge;
 
 pub use crate::error::{Error, Reason};
+
+/// XRAY PATCH: when a receiver hands credit back with a WINDOW_UPDATE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refresh {
+    /// Upstream: once half of what the window has left is unclaimed.
+    Half,
+    /// Go's x/net (`inflow.add`): once 4 KiB, or the rest of the window, are.
+    Eager,
+    /// XRAY PATCH (section 23): Chromium's `IncreaseRecvWindowSize`, as a
+    /// read releases credit: once more than half of the full window (its
+    /// target) is unclaimed, or 5 s after the last WINDOW_UPDATE.
+    Chrome,
+    /// XRAY PATCH (section 23): Firefox's `UpdateLocalStreamWindow` and
+    /// `UpdateLocalSessionWindow`, as a read releases credit: once 4 MiB
+    /// are unclaimed, or the window the peer has left is at most 96 KiB.
+    /// Firefox weighs it as DATA comes, counting what its reader took,
+    /// the frame that came included when the reader keeps up; here a
+    /// read of that frame does, which sends the same credit, and a reader
+    /// that stalls gets none for data it has not read (Firefox's
+    /// connection credit counts it).
+    Firefox,
+}
+
+/// XRAY PATCH (section 23): whose rules [`BrowserReceive`] follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserCredit {
+    /// Chromium's (Chrome, Edge).
+    Chrome,
+    /// Firefox's.
+    Firefox,
+}
+
+/// XRAY PATCH (section 23): how a client receives as a browser: when it
+/// hands credit back, what each new stream's window grows by after its
+/// HEADERS and whether SETTINGS says MAX_HEADER_LIST_SIZE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BrowserReceive {
+    /// When credit goes back.
+    pub credit: BrowserCredit,
+    /// A WINDOW_UPDATE of this much follows each new stream's HEADERS, as
+    /// Firefox raises a pulled stream from the window SETTINGS gives every
+    /// stream (`AdjustInitialWindow`). 0 for none.
+    pub stream_boost: u32,
+    /// The MAX_HEADER_LIST_SIZE SETTINGS says (Chrome's), or none
+    /// (Firefox's). Only said: the builder's `max_header_list_size` is
+    /// what is enforced.
+    pub header_list: Option<u32>,
+}
+
+std::thread_local! {
+    static WINDOW_UPDATES: std::cell::Cell<Refresh> = const { std::cell::Cell::new(Refresh::Half) };
+    static BROWSER: std::cell::Cell<Option<BrowserReceive>> = const { std::cell::Cell::new(None) };
+    static CONN_ON_RECEIVE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn with_window_updates<R>(refresh: Refresh, f: impl FnOnce() -> R) -> R {
+    struct Reset(Refresh);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            WINDOW_UPDATES.with(|w| w.set(self.0));
+        }
+    }
+    let _reset = Reset(WINDOW_UPDATES.with(|w| w.replace(refresh)));
+    f()
+}
+
+/// XRAY PATCH: runs `f` with every `client::Builder` and `server::Builder`
+/// it creates on this thread defaulting to
+/// [`server::Builder::eager_window_updates`]. For stacks such as hyper that
+/// build h2 themselves and do not expose that option.
+pub fn with_eager_window_updates<R>(f: impl FnOnce() -> R) -> R {
+    with_window_updates(Refresh::Eager, f)
+}
+
+/// XRAY PATCH (section 23): runs `f` with every `client::Builder` it
+/// creates on this thread receiving as `browser` does. For stacks such as
+/// hyper that build h2 themselves.
+pub fn with_browser_receive<R>(browser: BrowserReceive, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<BrowserReceive>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BROWSER.with(|b| b.set(self.0));
+        }
+    }
+    let _reset = Reset(BROWSER.with(|b| b.replace(Some(browser))));
+    let refresh = match browser.credit {
+        BrowserCredit::Chrome => Refresh::Chrome,
+        BrowserCredit::Firefox => Refresh::Firefox,
+    };
+    with_window_updates(refresh, f)
+}
+
+/// XRAY PATCH (section 14): runs `f` with every `client::Builder` it
+/// creates on this thread defaulting to
+/// [`client::Builder::connection_window_on_receive_up_to`] `limit`. For
+/// stacks such as hyper that build h2 themselves.
+pub fn with_connection_window_on_receive_up_to<R>(limit: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(u32);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CONN_ON_RECEIVE.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(CONN_ON_RECEIVE.with(|c| c.replace(limit)));
+    f()
+}
+
+pub(crate) fn connection_window_on_receive_default() -> u64 {
+    CONN_ON_RECEIVE.with(|c| c.get()) as u64
+}
+
+pub(crate) fn window_updates_default() -> Refresh {
+    WINDOW_UPDATES.with(|w| w.get())
+}
+
+pub(crate) fn browser_default() -> Option<BrowserReceive> {
+    BROWSER.with(|b| b.get())
+}
+
+/// XRAY PATCH: the header block a server writes for the first response on
+/// a connection, `:status` then `fields` in their order, its encoder's table
+/// at the peer's SETTINGS_HEADER_TABLE_SIZE when the peer set one.
+pub fn first_response_block(
+    status: http::StatusCode,
+    fields: http::HeaderMap,
+    peer_table_size: Option<usize>,
+) -> bytes::Bytes {
+    let mut encoder = hpack::Encoder::default();
+    if let Some(size) = peer_table_size {
+        encoder.update_max_size(size);
+    }
+    let pseudo = frame::Pseudo::response(status);
+    frame::Headers::new(frame::StreamId::from(1), pseudo, fields)
+        .header_block(&mut encoder)
+        .freeze()
+}
 pub use crate::share::{FlowControl, Ping, PingPong, Pong, RecvStream, SendStream, StreamId};
 
 #[cfg(feature = "unstable")]

@@ -167,6 +167,18 @@ impl Send {
         Ok(())
     }
 
+    /// XRAY PATCH (section 23): `frame` goes right after the stream's
+    /// HEADERS, which it follows in the stream's queue.
+    pub fn queue_after_headers<B>(
+        &mut self,
+        frame: Frame<B>,
+        buffer: &mut Buffer<Frame<B>>,
+        stream: &mut store::Ptr,
+        task: &mut Option<Waker>,
+    ) {
+        self.prioritize.queue_frame(frame, buffer, stream, task);
+    }
+
     /// Send interim informational headers (1xx responses) without changing stream state.
     /// This allows multiple interim informational responses to be sent before the final response.
     pub fn send_interim_informational_headers<B>(

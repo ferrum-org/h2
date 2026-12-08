@@ -206,7 +206,7 @@ pub struct PingPong {
 ///
 /// [`PingPong`]: struct.PingPong.html
 pub struct Ping {
-    _p: (),
+    payload: [u8; 8],
 }
 
 /// Received via [`PingPong`][] when a peer acknowledges a [`Ping`][].
@@ -554,15 +554,16 @@ impl PingPong {
 
     #[doc(hidden)]
     pub fn send_ping(&mut self, ping: Ping) -> Result<(), crate::Error> {
-        // Passing a `Ping` here is just to be forwards-compatible with
-        // eventually allowing choosing a ping payload. For now, we can
-        // just ignore it.
-        let _ = ping;
-
-        self.inner.send_ping().map_err(|err| match err {
+        self.inner.send_ping(ping.payload).map_err(|err| match err {
             Some(err) => err.into(),
             None => UserError::SendPingWhilePending.into(),
         })
+    }
+
+    /// Forget a pending user probe. Late ACKs must use a different payload
+    /// than any replacement probe and will be ignored.
+    pub fn cancel_ping(&mut self) {
+        self.inner.cancel_ping();
     }
 
     #[doc(hidden)]
@@ -581,13 +582,20 @@ impl fmt::Debug for PingPong {
 // ===== impl Ping =====
 
 impl Ping {
+    /// Explicit payload for coordinated keepalive/BDP probes.
+    pub fn with_payload(payload: [u8; 8]) -> Self {
+        Self { payload }
+    }
+
     /// Creates a new opaque `Ping` to be sent via a [`PingPong`][].
     ///
     /// The payload is "opaque", such that it shouldn't be depended on.
     ///
     /// [`PingPong`]: struct.PingPong.html
     pub fn opaque() -> Ping {
-        Ping { _p: () }
+        Ping {
+            payload: crate::frame::Ping::USER,
+        }
     }
 }
 

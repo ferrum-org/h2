@@ -7,15 +7,16 @@ use bytes::Buf;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::task::{Context, Poll};
 use tokio::io::AsyncWrite;
 
 /// Acknowledges ping requests from the remote.
-#[derive(Debug)]
 pub(crate) struct PingPong {
     pending_ping: Option<PendingPing>,
     pending_pong: Option<PingPayload>,
     user_pings: Option<UserPingsRx>,
+    pub(crate) incoming_observer: Option<Box<dyn Fn(usize) + Send>>,
 }
 
 #[derive(Debug)]
@@ -27,6 +28,7 @@ struct UserPingsRx(Arc<UserPingsInner>);
 #[derive(Debug)]
 struct UserPingsInner {
     state: AtomicUsize,
+    payload: Mutex<PingPayload>,
     /// Task to wake up the main `Connection`.
     ping_task: AtomicWaker,
     /// Task to wake up `share::PingPong::poll_pong`.
@@ -58,6 +60,16 @@ const USER_STATE_RECEIVED_PONG: usize = 3;
 /// The connection is closed.
 const USER_STATE_CLOSED: usize = 4;
 
+impl std::fmt::Debug for PingPong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PingPong")
+            .field("pending_ping", &self.pending_ping)
+            .field("pending_pong", &self.pending_pong)
+            .field("user_pings", &self.user_pings)
+            .finish()
+    }
+}
+
 // ===== impl PingPong =====
 
 impl PingPong {
@@ -66,6 +78,7 @@ impl PingPong {
             pending_ping: None,
             pending_pong: None,
             user_pings: None,
+            incoming_observer: None,
         }
     }
 
@@ -77,6 +90,7 @@ impl PingPong {
 
         let user_pings = Arc::new(UserPingsInner {
             state: AtomicUsize::new(USER_STATE_EMPTY),
+            payload: Mutex::new(Ping::USER),
             ping_task: AtomicWaker::new(),
             pong_task: AtomicWaker::new(),
         });
@@ -116,7 +130,7 @@ impl PingPong {
             }
 
             if let Some(ref users) = self.user_pings {
-                if ping.payload() == &Ping::USER && users.receive_pong() {
+                if users.receive_pong(ping.payload()) {
                     tracing::trace!("recv PING USER ack");
                     return ReceivedPing::Unknown;
                 }
@@ -178,19 +192,23 @@ impl PingPong {
                 ping.sent = true;
             }
         } else if let Some(ref users) = self.user_pings {
+            // Register first so cancel/send races cannot lose the connection wakeup.
+            users.0.ping_task.register(cx.waker());
+            // DATA polling stays on the upstream atomic fast path. Serialize
+            // payload/state only when an actual user probe is being sent.
             if users.0.state.load(Ordering::Acquire) == USER_STATE_PENDING_PING {
-                if !dst.poll_ready(cx)?.is_ready() {
-                    return Poll::Pending;
+                let payload = users.0.payload.lock().unwrap();
+                if users.0.state.load(Ordering::Acquire) == USER_STATE_PENDING_PING {
+                    if !dst.poll_ready(cx)?.is_ready() {
+                        return Poll::Pending;
+                    }
+                    dst.buffer(Ping::new(*payload).into())
+                        .expect("invalid ping frame");
+                    users
+                        .0
+                        .state
+                        .store(USER_STATE_PENDING_PONG, Ordering::Release);
                 }
-
-                dst.buffer(Ping::new(Ping::USER).into())
-                    .expect("invalid ping frame");
-                users
-                    .0
-                    .state
-                    .store(USER_STATE_PENDING_PONG, Ordering::Release);
-            } else {
-                users.0.ping_task.register(cx.waker());
             }
         }
 
@@ -207,70 +225,54 @@ impl ReceivedPing {
 // ===== impl UserPings =====
 
 impl UserPings {
-    pub(crate) fn send_ping(&self) -> Result<(), Option<proto::Error>> {
-        let prev = self
-            .0
-            .state
-            .compare_exchange(
-                USER_STATE_EMPTY,        // current
-                USER_STATE_PENDING_PING, // new
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .unwrap_or_else(|v| v);
-
-        match prev {
+    pub(crate) fn send_ping(&self, payload: PingPayload) -> Result<(), Option<proto::Error>> {
+        let mut value = self.0.payload.lock().unwrap();
+        match self.0.state.load(Ordering::Acquire) {
             USER_STATE_EMPTY => {
+                *value = payload;
+                self.0
+                    .state
+                    .store(USER_STATE_PENDING_PING, Ordering::Release);
+                drop(value);
                 self.0.ping_task.wake();
                 Ok(())
             }
             USER_STATE_CLOSED => Err(Some(broken_pipe().into())),
-            _ => {
-                // Was already pending, user error!
-                Err(None)
-            }
+            _ => Err(None),
         }
     }
-
+    pub(crate) fn cancel_ping(&self) {
+        let _value = self.0.payload.lock().unwrap();
+        if self.0.state.load(Ordering::Acquire) != USER_STATE_CLOSED {
+            self.0.state.store(USER_STATE_EMPTY, Ordering::Release);
+        }
+    }
     pub(crate) fn poll_pong(&self, cx: &mut Context) -> Poll<Result<(), proto::Error>> {
-        // Must register before checking state, in case state were to change
-        // before we could register, and then the ping would just be lost.
         self.0.pong_task.register(cx.waker());
-        let prev = self
-            .0
-            .state
-            .compare_exchange(
-                USER_STATE_RECEIVED_PONG, // current
-                USER_STATE_EMPTY,         // new
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .unwrap_or_else(|v| v);
-
-        match prev {
-            USER_STATE_RECEIVED_PONG => Poll::Ready(Ok(())),
+        match self.0.state.load(Ordering::Acquire) {
+            USER_STATE_RECEIVED_PONG => {
+                let _value = self.0.payload.lock().unwrap();
+                if self.0.state.load(Ordering::Acquire) == USER_STATE_RECEIVED_PONG {
+                    self.0.state.store(USER_STATE_EMPTY, Ordering::Release);
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Pending
+                }
+            }
             USER_STATE_CLOSED => Poll::Ready(Err(broken_pipe().into())),
             _ => Poll::Pending,
         }
     }
 }
-
-// ===== impl UserPingsRx =====
-
 impl UserPingsRx {
-    fn receive_pong(&self) -> bool {
-        let prev = self
-            .0
-            .state
-            .compare_exchange(
-                USER_STATE_PENDING_PONG,  // current
-                USER_STATE_RECEIVED_PONG, // new
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .unwrap_or_else(|v| v);
-
-        if prev == USER_STATE_PENDING_PONG {
+    fn receive_pong(&self, payload: &PingPayload) -> bool {
+        let expected = self.0.payload.lock().unwrap();
+        if self.0.state.load(Ordering::Acquire) == USER_STATE_PENDING_PONG && &*expected == payload
+        {
+            self.0
+                .state
+                .store(USER_STATE_RECEIVED_PONG, Ordering::Release);
+            drop(expected);
             self.0.pong_task.wake();
             true
         } else {
@@ -278,14 +280,13 @@ impl UserPingsRx {
         }
     }
 }
-
 impl Drop for UserPingsRx {
     fn drop(&mut self) {
+        let _expected = self.0.payload.lock().unwrap();
         self.0.state.store(USER_STATE_CLOSED, Ordering::Release);
         self.0.pong_task.wake();
     }
 }
-
 fn broken_pipe() -> io::Error {
     io::ErrorKind::BrokenPipe.into()
 }

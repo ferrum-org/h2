@@ -7,6 +7,7 @@ use http::{HeaderMap, Request, Response};
 
 use std::cmp::Ordering;
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
@@ -54,6 +55,25 @@ pub(super) struct Recv {
     /// If push promises are allowed to be received.
     is_push_enabled: bool,
 
+    /// XRAY PATCH: when credit goes back (upstream's, x/net's or Chrome's).
+    window_updates: crate::Refresh,
+
+    /// XRAY PATCH: connection credit returns when DATA arrives (grpc-go), so
+    /// a stream whose reader stalls holds only its own stream window, while
+    /// the streams hold no more than this unread; past it a stream's DATA
+    /// gets it back when read. 0: always when read (upstream).
+    connection_window_on_receive: u64,
+
+    /// XRAY PATCH (§14): what the streams hold unread.
+    unread: u64,
+
+    /// XRAY PATCH (§18): the shared pool of window growth and the window a
+    /// stream may grow to. `None`: windows stay at the initial size.
+    pub(super) window_growth: Option<(&'static AtomicUsize, WindowSize)>,
+
+    /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
+    stream_boost: WindowSize,
+
     /// If extended connect protocol is enabled.
     is_extended_connect_protocol_enabled: bool,
 }
@@ -95,6 +115,7 @@ impl Recv {
         flow.inc_window(DEFAULT_INITIAL_WINDOW_SIZE)
             .expect("invalid initial remote window size");
         flow.assign_capacity(DEFAULT_INITIAL_WINDOW_SIZE).unwrap();
+        flow.begin(tokio::time::Instant::now());
 
         Recv {
             init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
@@ -110,7 +131,18 @@ impl Recv {
             buffer: Buffer::new(),
             is_push_enabled: config.local_push_enabled,
             is_extended_connect_protocol_enabled: config.extended_connect_protocol_enabled,
+            window_updates: config.window_updates,
+            connection_window_on_receive: config.connection_window_on_receive,
+            unread: 0,
+            window_growth: None,
+            stream_boost: config.stream_boost,
         }
+    }
+
+    /// XRAY PATCH (section 23): what a new local stream's window grows by
+    /// after its HEADERS.
+    pub fn stream_boost(&self) -> WindowSize {
+        self.stream_boost
     }
 
     /// Returns the initial receive window size
@@ -453,11 +485,31 @@ impl Recv {
         // TODO: proper error handling
         let _res = self.flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
+        self.flow.check_due(
+            self.window_updates,
+            self.in_flight_data,
+            tokio::time::Instant::now(),
+        );
+        self.check_short();
 
-        if self.flow.unclaimed_capacity().is_some() {
+        if self
+            .flow
+            .unclaimed_capacity(self.window_updates, self.in_flight_data)
+            .is_some()
+        {
             if let Some(task) = task.take() {
                 task.wake();
             }
+        }
+    }
+
+    /// XRAY PATCH (section 14): while streams owe the connection credit
+    /// (they got past the limit, and what they hold since is not read),
+    /// see [`FlowControl::check_short`]. With a limit, what the connection
+    /// has in flight is what they owe.
+    fn check_short(&mut self) {
+        if self.connection_window_on_receive > 0 && self.in_flight_data > 0 {
+            self.flow.check_short(self.window_updates);
         }
     }
 
@@ -474,17 +526,38 @@ impl Recv {
             return Err(UserError::ReleaseCapacityTooBig);
         }
 
-        self.release_connection_capacity(capacity, task);
+        // XRAY PATCH (§14): the connection's part for what it did not get
+        // on receipt.
+        let owed = capacity.min(stream.conn_owed);
+        if owed > 0 {
+            stream.conn_owed -= owed;
+            self.release_connection_capacity(owed, task);
+        }
+        self.unread -= capacity as u64;
 
         // Decrement in-flight data
         stream.in_flight_recv_data -= capacity;
 
         // Assign capacity to stream
         // TODO: proper error handling
+        let capacity = self.resize_window(capacity, stream);
         let _res = stream.recv_flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
+        let in_flight = stream.in_flight_recv_data;
+        stream
+            .recv_flow
+            .check_due(self.window_updates, in_flight, tokio::time::Instant::now());
 
-        if stream.recv_flow.unclaimed_capacity().is_some() {
+        // A closed receive half cannot use stream credit. In particular, the
+        // application may drain buffered DATA after the driver handled EOF;
+        // enqueuing here would orphan a WINDOW_UPDATE after queue cleanup.
+        // Connection credit and in-flight accounting above still get restored.
+        if stream.state.is_recv_streaming()
+            && stream
+                .recv_flow
+                .unclaimed_capacity(self.window_updates, stream.in_flight_recv_data)
+                .is_some()
+        {
             // Queue the stream for sending the WINDOW_UPDATE frame.
             self.pending_window_updates.push(stream);
 
@@ -494,6 +567,32 @@ impl Recv {
         }
 
         Ok(())
+    }
+
+    /// XRAY PATCH (§18): returns the credit to hand back for `released` bytes.
+    /// A reader that keeps up borrows as much again from the pool, up to the
+    /// maximum window; one that still has more than half its window unread
+    /// (a slow or parked reader) hands that much of its growth back instead.
+    fn resize_window(&self, released: WindowSize, stream: &mut Stream) -> WindowSize {
+        let Some((pool, max_window)) = self.window_growth else {
+            return released;
+        };
+        if !stream.state.is_recv_streaming() {
+            return released;
+        }
+        if stream.in_flight_recv_data > (self.init_window_sz + stream.recv_growth) / 2 {
+            let back = released.min(stream.recv_growth);
+            stream.recv_growth -= back;
+            pool.fetch_add(back as usize, Relaxed);
+            return released - back;
+        }
+        let room = max_window.saturating_sub(self.init_window_sz + stream.recv_growth);
+        let want = released.min(room) as usize;
+        let got = pool
+            .try_update(Relaxed, Relaxed, |free| Some(free - free.min(want)))
+            .map_or(0, |free| free.min(want)) as WindowSize;
+        stream.recv_growth += got;
+        released + got
     }
 
     /// Release any unclaimed capacity for a closed stream.
@@ -512,7 +611,11 @@ impl Recv {
                 stream.in_flight_recv_data,
             );
 
-            self.release_connection_capacity(stream.in_flight_recv_data, task);
+            let owed = std::mem::take(&mut stream.conn_owed);
+            if owed > 0 {
+                self.release_connection_capacity(owed, task);
+            }
+            self.unread -= stream.in_flight_recv_data as u64;
             stream.in_flight_recv_data = 0;
         }
 
@@ -555,6 +658,7 @@ impl Recv {
             .checked_size();
         if target > current {
             self.flow.assign_capacity(target - current)?;
+            self.flow.grant();
         } else {
             self.flow.claim_capacity(current - target)?;
         }
@@ -562,7 +666,11 @@ impl Recv {
         // If changing the target capacity means we gained a bunch of capacity,
         // enough that we went over the update threshold, then schedule sending
         // a connection WINDOW_UPDATE.
-        if self.flow.unclaimed_capacity().is_some() {
+        if self
+            .flow
+            .unclaimed_capacity(self.window_updates, self.in_flight_data)
+            .is_some()
+        {
             if let Some(task) = task.take() {
                 task.wake();
             }
@@ -745,6 +853,13 @@ impl Recv {
 
         // Track the data as in-flight
         stream.in_flight_recv_data += sz;
+        self.unread += sz as u64;
+        if self.unread <= self.connection_window_on_receive {
+            self.release_connection_capacity(sz, &mut None);
+        } else {
+            stream.conn_owed += sz;
+            self.check_short();
+        }
 
         // Auto-release padding overhead (pad_len field + padding bytes),
         // since the user only sees the data payload via `payload()`.
@@ -971,13 +1086,22 @@ impl Recv {
                     .min(stream.in_flight_recv_data);
             }
         }
+        // XRAY PATCH (§18): the receiver is gone; later DATA is discarded.
+        if let Some((pool, _)) = self.window_growth {
+            pool.fetch_add(std::mem::take(&mut stream.recv_growth) as usize, Relaxed);
+        }
         // Release flow control capacity. Cases:
         // * User read data but hasn't released: buf=0, in_flight>0 -> release 0
         // * User released without reading: buf>0, in_flight=0 -> release 0
         // * Normal drop without reading: buf=in_flight -> full release
         if to_release > 0 {
             stream.in_flight_recv_data -= to_release;
-            self.release_connection_capacity(to_release, task);
+            self.unread -= to_release as u64;
+            let owed = to_release.min(stream.conn_owed);
+            if owed > 0 {
+                stream.conn_owed -= owed;
+                self.release_connection_capacity(owed, task);
+            }
         }
     }
 
@@ -1105,6 +1229,15 @@ impl Recv {
         T: AsyncWrite + Unpin,
         B: Buf,
     {
+        // XRAY PATCH (section 23): Firefox writes a stream's credit before
+        // the connection's, the two in one flush (`UpdateLocalRwin`).
+        if self.window_updates == crate::Refresh::Firefox {
+            if self.send_stream_window_updates(store, counts, dst)? == BufferStatus::CodecFull {
+                return Ok(BufferStatus::CodecFull);
+            }
+            return self.send_connection_window_update(dst);
+        }
+
         // Send any pending connection level window updates
         if self.send_connection_window_update(dst)? == BufferStatus::CodecFull {
             return Ok(BufferStatus::CodecFull);
@@ -1118,6 +1251,10 @@ impl Recv {
         Ok(BufferStatus::Complete)
     }
 
+    pub fn connection_window_update_sent(&mut self, incr: WindowSize) -> Result<(), Reason> {
+        self.flow.inc_window(incr)
+    }
+
     /// Send connection level window update
     fn send_connection_window_update<T, B>(
         &mut self,
@@ -1127,7 +1264,7 @@ impl Recv {
         T: AsyncWrite + Unpin,
         B: Buf,
     {
-        if let Some(incr) = self.flow.unclaimed_capacity() {
+        if let Some(incr) = self.flow.unclaimed_capacity(self.window_updates, self.in_flight_data) {
             let frame = frame::WindowUpdate::new(StreamId::zero(), incr);
 
             // Ensure the codec has capacity
@@ -1143,6 +1280,7 @@ impl Recv {
             self.flow
                 .inc_window(incr)
                 .expect("unexpected flow control state");
+            self.flow.credited(tokio::time::Instant::now());
         }
 
         Ok(BufferStatus::Complete)
@@ -1186,7 +1324,10 @@ impl Recv {
                 }
 
                 // TODO: de-dup
-                if let Some(incr) = stream.recv_flow.unclaimed_capacity() {
+                if let Some(incr) = stream
+                    .recv_flow
+                    .unclaimed_capacity(self.window_updates, stream.in_flight_recv_data)
+                {
                     // Create the WINDOW_UPDATE frame
                     let frame = frame::WindowUpdate::new(stream.id, incr);
 
@@ -1199,6 +1340,7 @@ impl Recv {
                         .recv_flow
                         .inc_window(incr)
                         .expect("unexpected flow control state");
+                    stream.recv_flow.credited(tokio::time::Instant::now());
                 }
             })
         }
@@ -1291,6 +1433,10 @@ mod tests {
             remote_max_initiated: None,
             local_max_error_reset_streams: None,
             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
+            window_updates: crate::Refresh::Half,
+            connection_window_on_receive: 0,
+            stream_boost: 0,
+            peer_sized_data_frames: false,
         };
         let mut recv = Recv::new(peer::Dyn::Server, &config);
         let mut store = Store::new();
@@ -1310,6 +1456,8 @@ mod tests {
             );
         }
         stream.in_flight_recv_data = DEFAULT_INITIAL_WINDOW_SIZE;
+        stream.conn_owed = DEFAULT_INITIAL_WINDOW_SIZE;
+        recv.unread = DEFAULT_INITIAL_WINDOW_SIZE as u64;
         recv.in_flight_data = DEFAULT_INITIAL_WINDOW_SIZE;
 
         let mut counts = Counts::new(peer::Dyn::Server, &config);
@@ -1318,6 +1466,13 @@ mod tests {
         assert!(stream.pending_recv.is_empty());
         assert_eq!(stream.in_flight_recv_data, 0);
         assert_eq!(recv.in_flight_data, 0);
+        // XRAY PATCH (§14): what the stream held and owed goes back.
+        assert_eq!(recv.unread, 0);
+        assert_eq!(stream.conn_owed, 0);
+        // The synthetic stream is not driven by a connection, so the test
+        // must release its store entry before the unstable leak assertion.
+        stream.unlink();
+        stream.remove();
     }
 }
 
