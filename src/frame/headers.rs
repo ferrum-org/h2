@@ -297,16 +297,25 @@ impl Headers {
         // At this point, the `is_end_headers` flag should always be set
         debug_assert!(self.flags.is_end_headers());
 
+        // XRAY PATCH: a request carries the connection's priority block.
+        let mut flags = self.flags;
+        let priority = encoder
+            .headers_priority
+            .filter(|_| self.header_block.pseudo.method.is_some());
+        if priority.is_some() {
+            flags.0 |= PRIORITY;
+        }
+
         // Get the HEADERS frame head
-        let head = self.head();
+        let head = Head::new(Kind::Headers, flags.into(), self.stream_id);
 
         self.header_block
             .into_encoding(encoder)
-            .encode(&head, dst, Some(encoder), |_| {})
-    }
-
-    fn head(&self) -> Head {
-        Head::new(Kind::Headers, self.flags.into(), self.stream_id)
+            .encode(&head, dst, Some(encoder), |dst| {
+                if let Some(block) = priority {
+                    dst.put_slice(&block);
+                }
+            })
     }
 
     /// XRAY PATCH: the header block alone, as [`Self::encode`] writes it

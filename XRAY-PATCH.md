@@ -516,6 +516,20 @@ does the same, so it must tell its probes apart and drop a lost one.
   edge, due credit kept until it goes, upstream's and x/net's rules
   unchanged).
 
+## 24. A PRIORITY block on request HEADERS (Chrome)
+
+- `client.rs` (`Builder::headers_priority(exclusive, dependency, weight)`),
+  `codec/mod.rs` and `codec/framed_write.rs` (`set_headers_priority`),
+  `hpack/encoder.rs` (`headers_priority`), `frame/headers.rs`
+  (`Headers::encode`): with it, every HEADERS frame carrying a request
+  (`:method` set; not trailers, not responses) gets the PRIORITY flag and
+  the 5-byte stream dependency (RFC 9113 6.2). Off by default. The decoder
+  already accepted the flag.
+- Why: Chrome 157 still sends `flags 0x25` (END_STREAM | END_HEADERS |
+  PRIORITY) with an exclusive dependency on stream 0 and weight 256 on its
+  request HEADERS; a client without it does not look like Chrome. Go's
+  x/net never sends it.
+
 ## 27. A stream reset after its connection is forgotten
 
 - `proto/streams/recv.rs` (`is_over`, `enqueue_reset_expiration`).

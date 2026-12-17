@@ -399,6 +399,11 @@ impl<T, B> FramedWrite<T, B> {
         self.encoder.hpack.pseudo_header_order = order;
     }
 
+    /// XRAY PATCH: the priority block of each request HEADERS frame.
+    pub fn set_headers_priority(&mut self, block: Option<[u8; 5]>) {
+        self.encoder.hpack.headers_priority = block;
+    }
+
     /// Retrieve the last data frame that has been sent
     pub fn take_last_data_frame(&mut self) -> Option<frame::Data<B>> {
         self.encoder.last_data_frame.take()
