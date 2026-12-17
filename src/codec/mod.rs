@@ -104,6 +104,11 @@ impl<T, B> Codec<T, B> {
         self.framed_write().set_pseudo_header_order(order)
     }
 
+    /// XRAY PATCH: the priority block of each request HEADERS frame.
+    pub fn set_headers_priority(&mut self, block: Option<[u8; 5]>) {
+        self.framed_write().set_headers_priority(block)
+    }
+
     /// Set the decoder header table size size.
     pub fn set_recv_header_table_size(&mut self, val: usize) {
         self.inner.set_header_table_size(val)

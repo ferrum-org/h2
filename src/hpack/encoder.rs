@@ -36,6 +36,8 @@ pub struct Encoder {
     scratch: BytesMut,
     /// XRAY PATCH: this connection's request pseudo-header order.
     pub(crate) pseudo_header_order: crate::frame::PseudoHeaderOrder,
+    /// XRAY PATCH: the priority block of each request HEADERS frame.
+    pub(crate) headers_priority: Option<[u8; 5]>,
 }
 
 impl Encoder {
@@ -49,6 +51,7 @@ impl Encoder {
             size_update: false,
             scratch: BytesMut::new(),
             pseudo_header_order: Default::default(),
+            headers_priority: None,
         }
     }
 
