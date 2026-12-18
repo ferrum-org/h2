@@ -5,6 +5,8 @@ use crate::{client, server};
 use crate::frame::DEFAULT_INITIAL_WINDOW_SIZE;
 use crate::proto::*;
 
+use super::ping_pong::ReceivedPing;
+
 use bytes::Bytes;
 use futures_core::Stream;
 use std::io;
@@ -92,6 +94,8 @@ pub(crate) struct Config {
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     pub stream_boost: WindowSize,
     pub peer_sized_data_frames: bool,
+    pub receive_autotune: Option<crate::ReceiveAutotune>,
+    pub settings_sent: tokio::time::Instant,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -161,9 +165,14 @@ where
                 connection_window_on_receive: config.connection_window_on_receive,
                 stream_boost: config.stream_boost,
                 peer_sized_data_frames: config.peer_sized_data_frames,
+                receive_autotune: config.receive_autotune.clone(),
             }
         }
         let streams = Streams::new(streams_config(&config));
+        let mut ping_pong = PingPong::new();
+        if config.receive_autotune.is_some() {
+            ping_pong.enable_rtt_probe();
+        }
         let span = tracing::debug_span!(parent: None, "Connection", peer = %P::NAME);
         span.follows_from(tracing::Span::current());
         Connection {
@@ -173,8 +182,8 @@ where
                 error: None,
                 go_away: GoAway::new(),
                 pending_refusal: None,
-                ping_pong: PingPong::new(),
-                settings: Settings::new(config.settings),
+                ping_pong,
+                settings: Settings::new(config.settings, config.settings_sent),
                 streams,
                 span,
                 _phantom: PhantomData,
@@ -220,8 +229,17 @@ where
     }
 
     #[cfg(feature = "unstable")]
-    pub fn set_ping_observer(&mut self, observer: Box<dyn Fn(usize) + Send>) {
+    pub fn set_ping_observer(&mut self, observer: Box<dyn Fn(usize, bool) + Send>) {
         self.inner.ping_pong.incoming_observer = Some(observer);
+    }
+
+    #[cfg(feature = "unstable")]
+    pub fn set_go_away_observer(&mut self, observer: Box<dyn Fn(Reason, &Bytes) + Send>) {
+        self.inner.ping_pong.go_away_observer = Some(observer);
+    }
+
+    pub(crate) fn has_received_settings(&self) -> bool {
+        self.inner.settings.received_initial()
     }
 
     #[cfg(feature = "unstable")]
@@ -240,6 +258,7 @@ where
         // The order of these calls don't really matter too much
         ready!(self.inner.ping_pong.send_pending_pong(cx, &mut self.codec))?;
         ready!(self.inner.ping_pong.send_pending_ping(cx, &mut self.codec))?;
+        ready!(self.inner.ping_pong.send_rtt_probe(cx, &mut self.codec))?;
         ready!(self
             .inner
             .settings
@@ -337,7 +356,9 @@ where
             match self.inner.state {
                 // When open, continue to poll a frame
                 State::Open => {
-                    let result = match self.poll2(cx) {
+                    let result = self.poll2(cx);
+                    self.inner.ping_pong.stamp_received();
+                    let result = match result {
                         Poll::Ready(result) => result,
                         // The connection is not ready to make progress
                         Poll::Pending => {
@@ -406,11 +427,16 @@ where
             }
             ready!(self.poll_ready(cx))?;
 
-            match self
-                .inner
-                .as_dyn()
-                .recv_frame(ready!(Pin::new(&mut self.codec).poll_next(cx)?))?
-            {
+            let frame = ready!(Pin::new(&mut self.codec).poll_next(cx)?);
+            if frame.is_some() {
+                self.inner.ping_pong.frame_received();
+                let settings = matches!(&frame, Some(frame::Frame::Settings(s)) if !s.is_ack());
+                if !settings && !self.inner.settings.received_initial() {
+                    proto_err!(conn: "first frame is not SETTINGS");
+                    return Poll::Ready(Err(Error::library_go_away(Reason::PROTOCOL_ERROR)));
+                }
+            }
+            match self.inner.as_dyn().recv_frame(frame)? {
                 ReceivedFrame::Settings(frame) => {
                     self.inner.settings.recv_settings(
                         frame,
@@ -591,6 +617,7 @@ where
             }
             Some(Data(frame)) => {
                 tracing::trace!(?frame, "recv DATA");
+                self.ping_pong.data_received();
                 self.streams.recv_data(frame)?;
             }
             Some(Reset(frame)) => {
@@ -615,6 +642,10 @@ where
                 // until they are all EOS. Once they are, State should
                 // transition to GoAway.
                 self.streams.recv_go_away(&frame)?;
+                #[cfg(feature = "unstable")]
+                if let Some(observer) = &self.ping_pong.go_away_observer {
+                    observer(frame.reason(), frame.debug_data());
+                }
                 *self.error = Some(frame);
             }
             Some(Ping(frame)) => {
@@ -622,11 +653,14 @@ where
                 #[cfg(feature = "unstable")]
                 if !frame.is_ack() {
                     if let Some(observer) = &self.ping_pong.incoming_observer {
-                        observer(self.streams.num_protocol_active_streams());
+                        let (active, wrote) = self.streams.ping_context();
+                        observer(active, wrote);
                     }
                 }
                 let status = self.ping_pong.recv_ping(frame);
-                if status.is_shutdown() {
+                if let ReceivedPing::Rtt(rtt) = status {
+                    self.streams.rtt_sample(rtt);
+                } else if status.is_shutdown() {
                     assert!(
                         self.go_away.is_going_away(),
                         "received unexpected shutdown ping"

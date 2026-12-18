@@ -12,7 +12,6 @@ use http::{HeaderMap, Request, Response};
 use std::task::{Context, Poll, Waker};
 use tokio::io::AsyncWrite;
 
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::{fmt, io};
 
@@ -145,9 +144,8 @@ where
         Ok(())
     }
 
-    /// XRAY PATCH (§18).
-    pub fn set_stream_window_growth(&self, pool: &'static AtomicUsize, max_window: WindowSize) {
-        self.inner.lock().unwrap().actions.recv.window_growth = Some((pool, max_window));
+    pub fn rtt_sample(&mut self, rtt: std::time::Duration) {
+        self.inner.lock().unwrap().actions.recv.rtt_sample(rtt);
     }
 
     pub fn next_incoming(&mut self) -> Option<StreamRef<B>> {
@@ -425,6 +423,17 @@ impl<B> DynStreams<'_, B> {
     #[cfg(feature = "unstable")]
     pub(crate) fn num_protocol_active_streams(&self) -> usize {
         self.inner.lock().unwrap().num_protocol_active_streams()
+    }
+
+    #[cfg(feature = "unstable")]
+    pub(crate) fn ping_context(&self) -> (usize, bool) {
+        let mut me = self.inner.lock().unwrap();
+        let wrote = std::mem::take(&mut me.actions.send.prioritize.wrote_data_or_headers);
+        (me.num_protocol_active_streams(), wrote)
+    }
+
+    pub(crate) fn rtt_sample(&mut self, rtt: std::time::Duration) {
+        self.inner.lock().unwrap().actions.recv.rtt_sample(rtt);
     }
 
     pub fn is_buffer_empty(&self) -> bool {

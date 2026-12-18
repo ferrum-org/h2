@@ -22,17 +22,17 @@ enum Local {
     ToSend(frame::Settings),
     /// We have sent these SETTINGS and are waiting for the remote to ACK
     /// before we apply them.
-    WaitingAck(frame::Settings),
+    WaitingAck(frame::Settings, tokio::time::Instant),
     /// Our local settings are in sync with the remote.
     Synced,
 }
 
 impl Settings {
-    pub(crate) fn new(local: frame::Settings) -> Self {
+    pub(crate) fn new(local: frame::Settings, sent: tokio::time::Instant) -> Self {
         Settings {
             // We assume the initial local SETTINGS were flushed during
             // the handshake process.
-            local: Local::WaitingAck(local),
+            local: Local::WaitingAck(local, sent),
             remote: None,
             has_received_remote_initial_settings: false,
         }
@@ -52,8 +52,10 @@ impl Settings {
     {
         if frame.is_ack() {
             match &self.local {
-                Local::WaitingAck(local) => {
+                Local::WaitingAck(local, sent) => {
                     tracing::debug!("received settings ACK; applying {:?}", local);
+                    streams
+                        .rtt_sample(tokio::time::Instant::now().saturating_duration_since(*sent));
 
                     if let Some(max) = local.max_frame_size() {
                         codec.set_max_recv_frame_size(max as usize);
@@ -97,6 +99,10 @@ impl Settings {
                 Ok(())
             }
         }
+    }
+
+    pub(crate) fn received_initial(&self) -> bool {
+        self.has_received_remote_initial_settings || self.remote.is_some()
     }
 
     /// Sets `true` to `self.has_received_remote_initial_settings`.
@@ -158,7 +164,7 @@ impl Settings {
                     .expect("invalid settings frame");
                 tracing::trace!("local settings sent; waiting for ack: {:?}", settings);
 
-                self.local = Local::WaitingAck(settings.clone());
+                self.local = Local::WaitingAck(settings.clone(), tokio::time::Instant::now());
             }
             Local::WaitingAck(..) | Local::Synced => {}
         }

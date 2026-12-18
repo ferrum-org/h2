@@ -1,0 +1,337 @@
+use crate::{client, server, GrowthBudget, ReceiveAutotune, RecvStream};
+
+use bytes::Bytes;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+
+const INITIAL: usize = 65_535;
+const CHUNK: usize = 16 * 1024;
+const MIB: usize = 1 << 20;
+
+type Frames = Arc<Mutex<Vec<(u8, u8, u32, Vec<u8>)>>>;
+
+fn direction<R, W>(mut from: R, mut to: W, bytes_per_ms: usize, delay: Duration, tap: Frames)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+    tokio::spawn(async move {
+        let mut free_at = Instant::now();
+        let mut parse = Vec::new();
+        loop {
+            let mut buf = vec![0; CHUNK];
+            let n = match from.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            buf.truncate(n);
+            parse.extend_from_slice(&buf);
+            parse_frames(&mut parse, &tap);
+            let wire = Duration::from_micros((n * 1000 / bytes_per_ms) as u64);
+            free_at = free_at.max(Instant::now()) + wire;
+            if tx.send((free_at + delay, buf)).is_err() {
+                return;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some((at, buf)) = rx.recv().await {
+            tokio::time::sleep_until(at).await;
+            if to.write_all(&buf).await.is_err() {
+                return;
+            }
+        }
+    });
+}
+
+fn parse_frames(buf: &mut Vec<u8>, tap: &Frames) {
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    if buf.starts_with(PREFACE) {
+        buf.drain(..PREFACE.len());
+    }
+    while buf.len() >= 9 {
+        let len = u32::from_be_bytes([0, buf[0], buf[1], buf[2]]) as usize;
+        if buf.len() < 9 + len {
+            return;
+        }
+        let stream = u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]) & 0x7fff_ffff;
+        let frame = (buf[3], buf[4], stream, buf[9..9 + len].to_vec());
+        tap.lock().unwrap().push(frame);
+        buf.drain(..9 + len);
+    }
+}
+
+struct Link {
+    client: DuplexStream,
+    server: DuplexStream,
+    from_client: Frames,
+}
+
+fn link(bytes_per_ms: usize, one_way: Duration) -> Link {
+    let (client, client_relay) = tokio::io::duplex(CHUNK);
+    let (server, server_relay) = tokio::io::duplex(CHUNK);
+    let (client_read, client_write) = tokio::io::split(client_relay);
+    let (server_read, server_write) = tokio::io::split(server_relay);
+    let from_client = Frames::default();
+    direction(
+        client_read,
+        server_write,
+        bytes_per_ms,
+        one_way,
+        from_client.clone(),
+    );
+    direction(
+        server_read,
+        client_write,
+        bytes_per_ms,
+        one_way,
+        Frames::default(),
+    );
+    Link {
+        client,
+        server,
+        from_client,
+    }
+}
+
+fn request() -> http::Request<()> {
+    http::Request::builder()
+        .uri("http://example.test/")
+        .body(())
+        .unwrap()
+}
+
+async fn send_body(mut send: crate::SendStream<Bytes>, mut left: usize) {
+    while left > 0 {
+        send.reserve_capacity(left.min(4 * CHUNK));
+        let Some(Ok(capacity)) = std::future::poll_fn(|cx| send.poll_capacity(cx)).await else {
+            return;
+        };
+        let n = capacity.min(left);
+        if send.send_data(Bytes::from(vec![7; n]), false).is_err() {
+            return;
+        }
+        left -= n;
+    }
+    std::future::pending::<()>().await;
+}
+
+fn serve_downloads(io: DuplexStream, body: usize) {
+    tokio::spawn(async move {
+        let mut server = server::handshake(io).await.unwrap();
+        while let Some(Ok((_, mut respond))) = server.accept().await {
+            let send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            tokio::spawn(send_body(send, body));
+        }
+    });
+}
+
+async fn autotuned_client(
+    io: DuplexStream,
+    autotune: ReceiveAutotune,
+) -> (client::SendRequest<Bytes>, crate::PingPong) {
+    let (sender, mut connection) = client::Builder::new()
+        .connection_window_on_receive(true)
+        .receive_autotune(autotune)
+        .handshake(io)
+        .await
+        .unwrap();
+    let ping = connection.ping_pong().unwrap();
+    tokio::spawn(connection);
+    (sender, ping)
+}
+
+async fn open(sender: &client::SendRequest<Bytes>) -> RecvStream {
+    let (response, _) = sender
+        .clone()
+        .ready()
+        .await
+        .unwrap()
+        .send_request(request(), true)
+        .unwrap();
+    response.await.unwrap().into_body()
+}
+
+async fn read(body: &mut RecvStream, n: usize) -> usize {
+    let mut read = 0;
+    while read < n {
+        let next = tokio::time::timeout(Duration::from_secs(30), body.data());
+        let chunk = next.await.expect("DATA stalled").unwrap().unwrap();
+        body.flow_control().release_capacity(chunk.len()).unwrap();
+        read += chunk.len();
+    }
+    read
+}
+
+async fn ping_rtt(ping: &mut crate::PingPong) -> Duration {
+    let start = Instant::now();
+    ping.ping(crate::Ping::opaque()).await.unwrap();
+    start.elapsed()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_download_grows_its_window_to_carry_the_link_and_no_further() {
+    const RATE: usize = 64 * 1024;
+    const ONE_WAY: Duration = Duration::from_millis(10);
+    const BDP: usize = RATE * 20;
+    const BODY: usize = 64 * MIB;
+    let link = link(RATE, ONE_WAY);
+    serve_downloads(link.server, BODY);
+    let budget = GrowthBudget::new(16 * MIB);
+    let autotune = ReceiveAutotune::new(16 * MIB as u32, budget.clone());
+    let (sender, mut ping) = autotuned_client(link.client, autotune).await;
+    let mut body = open(&sender).await;
+    let start = Instant::now();
+    let first = read(&mut body, BODY / 2).await;
+    let half = start.elapsed();
+    let ideal = Duration::from_millis((BODY / 2 / RATE) as u64);
+    assert!(half < ideal * 5 / 4, "{half:?} for {ideal:?} of link time");
+    let growth = 16 * MIB - budget.available();
+    assert!(growth + INITIAL >= BDP, "{growth} bytes of growth");
+    assert!(growth + INITIAL <= 4 * BDP, "{growth} bytes of growth");
+    let rtt = ping_rtt(&mut ping).await;
+    assert!(rtt <= ONE_WAY * 2 * 3, "{rtt:?} with the download running");
+    read(&mut body, BODY - first).await;
+
+    let frames = link.from_client.lock().unwrap();
+    let settings: Vec<_> = frames.iter().filter(|f| f.0 == 4 && f.1 == 0).collect();
+    assert_eq!(settings.len(), 1, "a SETTINGS beyond the first");
+    assert!(!settings[0].3.chunks(6).any(|s| s[..2] == [0, 4]));
+    let stream_credit: usize = frames
+        .iter()
+        .filter(|f| f.0 == 8 && f.2 == 1)
+        .map(|f| u32::from_be_bytes(f.3[..4].try_into().unwrap()) as usize)
+        .sum();
+    assert!(stream_credit >= BODY - INITIAL);
+    let pings = frames.iter().filter(|f| f.0 == 6 && f.1 == 0).count();
+    let seconds = start.elapsed().as_secs() as usize;
+    assert!(pings <= seconds + 3, "{pings} PINGs in {seconds} s");
+    drop(frames);
+    drop(body);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(budget.available(), 16 * MIB);
+}
+
+#[tokio::test(start_paused = true)]
+async fn parallel_downloads_share_the_link_without_a_connection_bottleneck() {
+    const RATE: usize = 64 * 1024;
+    const BODY: usize = 8 * MIB;
+    let link = link(RATE, Duration::from_millis(10));
+    serve_downloads(link.server, BODY);
+    let autotune = ReceiveAutotune::new(16 * MIB as u32, GrowthBudget::new(16 * MIB));
+    let (sender, _ping) = autotuned_client(link.client, autotune).await;
+    let start = Instant::now();
+    let mut readers = Vec::new();
+    for _ in 0..8 {
+        let mut body = open(&sender).await;
+        readers.push(tokio::spawn(async move { read(&mut body, BODY).await }));
+    }
+    for reader in readers {
+        reader.await.unwrap();
+    }
+    let ideal = Duration::from_millis((8 * BODY / RATE) as u64);
+    assert!(start.elapsed() < ideal * 5 / 4, "{:?}", start.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_and_slow_readers_never_grow() {
+    let link = link(64 * 1024, Duration::from_millis(10));
+    serve_downloads(link.server, 64 * MIB);
+    let budget = GrowthBudget::new(16 * MIB);
+    let autotune = ReceiveAutotune::new(16 * MIB as u32, budget.clone());
+    let (sender, _ping) = autotuned_client(link.client, autotune).await;
+    let mut stalled = open(&sender).await;
+    let mut slow = open(&sender).await;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        read(&mut slow, 1).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(budget.available(), 16 * MIB);
+    assert_eq!(stalled.flow_control().used_capacity(), INITIAL);
+    assert!(slow.flow_control().used_capacity() <= INITIAL);
+    read(&mut stalled, INITIAL).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_holds_no_more_than_initial_windows_and_its_budget() {
+    const STREAMS: usize = 40;
+    const BUDGET: usize = MIB;
+    let link = link(64 * 1024, Duration::from_millis(5));
+    let budget = GrowthBudget::new(BUDGET);
+    let autotune = ReceiveAutotune::new(16 * MIB as u32, budget.clone());
+    let (bodies_tx, mut bodies) = mpsc::unbounded_channel::<RecvStream>();
+    let io = link.server;
+    tokio::spawn(async move {
+        let mut server = server::Builder::new()
+            .connection_window_on_receive(true)
+            .receive_autotune(autotune)
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        let mut responds = Vec::new();
+        while let Some(Ok((request, respond))) = server.accept().await {
+            bodies_tx.send(request.into_body()).unwrap();
+            responds.push(respond);
+        }
+    });
+    let (mut sender, connection) = client::handshake(link.client).await.unwrap();
+    tokio::spawn(connection);
+    for _ in 0..STREAMS {
+        sender = sender.ready().await.unwrap();
+        let (_, send) = sender.send_request(request(), false).unwrap();
+        tokio::spawn(send_body(send, usize::MAX));
+    }
+    let mut held = Vec::new();
+    for i in 0..STREAMS {
+        let mut body = bodies.recv().await.unwrap();
+        if i < 4 {
+            read(&mut body, 4 * MIB).await;
+        }
+        held.push(body);
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let unread: usize = held
+        .iter_mut()
+        .map(|b| b.flow_control().used_capacity())
+        .sum();
+    assert!(budget.available() < BUDGET / 2, "the readers did not grow");
+    assert!(unread >= STREAMS * INITIAL, "{unread} unread bytes");
+    assert!(
+        unread <= STREAMS * INITIAL + BUDGET,
+        "{unread} unread bytes past {} streams' windows and the budget",
+        STREAMS
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn connections_sharing_a_budget_grow_within_it_and_return_it() {
+    const SHARED: usize = 512 * 1024;
+    let budget = GrowthBudget::new(SHARED);
+    let autotune = ReceiveAutotune::new(16 * MIB as u32, budget.clone());
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let link = link(64 * 1024, Duration::from_millis(10));
+        serve_downloads(link.server, 64 * MIB);
+        let (sender, _ping) = autotuned_client(link.client, autotune.clone()).await;
+        tasks.push(tokio::spawn(async move {
+            let mut body = open(&sender).await;
+            read(&mut body, 8 * MIB).await;
+            (sender, body)
+        }));
+    }
+    let mut held = Vec::new();
+    for task in tasks {
+        held.push(task.await.unwrap());
+    }
+    assert!(budget.available() < SHARED / 4);
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(budget.available(), SHARED);
+}

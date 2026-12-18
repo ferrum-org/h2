@@ -24,12 +24,14 @@ Each section's regression test in ferrum is in `crates/transport/grpc/tests/h2/v
 the rest), `xray_grpc::control` (1, `cancelled_ping_ignores_late_ack_payload`),
 `crates/transport/grpc/tests/h2/round2_runtime.rs` (2, 3, 5),
 `resource_lifecycle.rs` (3, server GOAWAY), `xray_grpc::owned::tests` (9),
-`xray_mux::h2mux::tests` (16) and `stream_window_pool.rs` (18).
+`xray_mux::h2mux::tests` (16) and `receive_autotune.rs` (24).
 
-## 1. Payload PINGs, cancellation and a PING observer (gRPC keepalive/BDP)
+## 1. Payload PINGs, cancellation and what gRPC keepalive observes
 
-grpc-go runs keepalive and BDP probes on one connection; Xray's `control.rs`
-does the same, so it must tell its probes apart and drop a lost one.
+grpc-go runs keepalive on its connection and enforces its PING policy;
+Xray's `control.rs` copies both. Its probes carry their own payloads, so a
+lost one can be dropped, and h2 reports what the policy and the keepalive
+watch, so nothing parses the byte stream a second time.
 
 - `share.rs`: `Ping` carries a payload; `Ping::with_payload([u8; 8])`;
   `PingPong::send_ping` sends it; `PingPong::cancel_ping` forgets a pending
@@ -40,12 +42,36 @@ does the same, so it must tell its probes apart and drop a lost one.
   only if its payload matches, so a late ACK of a cancelled probe is ignored.
   The connection waker is registered before the state check, so a
   cancel/send race cannot lose a wakeup. `PingPong` gets a hand-written
-  `Debug` because it now holds the observer closure.
+  `Debug` because it now holds the observer closures.
+- `share.rs` (`PingPong::last_frame_received`), `proto/ping_pong.rs`
+  (`frame_received`, `stamp_received`), `proto/connection.rs`: once the
+  `PingPong` is taken, the time the connection last read a frame of any kind
+  (grpc-go's `lastRead`: any frame proves liveness). Frames only set a flag;
+  the time is taken once per poll of the connection.
 - `proto/ping_pong.rs`, `proto/connection.rs`, `server.rs`
   (`set_ping_observer`, `unstable`): calls an observer with the
   protocol-active stream count for each received non-ACK PING, after the
-  preceding frames updated stream state. The listener uses it for grpc-go's
-  `too_many_pings` policy (2 h with no streams, 5 min with streams).
+  preceding frames updated stream state, and whether the server sent DATA or
+  HEADERS since the previous PING it received
+  (`proto/streams/prioritize.rs` `wrote_data_or_headers`, grpc-go's
+  `resetPingStrikes`). The listener uses it for grpc-go's `too_many_pings`
+  policy (2 h with no streams, 5 min with streams, no strike after DATA or
+  HEADERS).
+- `client.rs` (`Connection::set_go_away_observer`, `unstable`): calls an
+  observer with each GOAWAY's reason and debug data as it arrives; the gRPC
+  client doubles its keepalive interval on `ENHANCE_YOUR_CALM`
+  `too_many_pings` as grpc-go does, whether or not the close that follows
+  shows the GOAWAY.
+- `proto/connection.rs`, `proto/settings.rs` (`received_initial`),
+  `server.rs` (`Connection::has_received_settings`): a first frame other
+  than SETTINGS is a connection error, GOAWAY `PROTOCOL_ERROR` (RFC 9113
+  3.4; upstream accepted any frame first), and the server tells whether the
+  client's SETTINGS came, which grpc-go's handshake waits for.
+- Tests: xray-grpc `vendor_patches::ping_observer_skips_acks_and_sees_every_batched_ping`,
+  `ping_observer_says_whether_data_or_headers_went_out_since_the_last_ping`,
+  `a_first_frame_other_than_settings_is_a_protocol_error`,
+  `outbound::tests::wire_too_many_pings_adapts_next_transport_before_current_drains`,
+  `control::tests` (keepalive on `last_frame_received`).
 
 ## 2. Protocol-active stream counts
 
@@ -382,30 +408,6 @@ does the same, so it must tell its probes apart and drop a lost one.
   able to cancel the stream.
 - Test: `xray_grpc::stream` server head tests.
 
-## 18. Stream window growth from a shared pool (gRPC client on iOS)
-
-- `client.rs` (`Connection::set_stream_window_growth`),
-  `proto/streams/streams.rs` (`set_stream_window_growth`),
-  `proto/streams/stream.rs` (`recv_growth`),
-  `proto/streams/recv.rs` (`window_growth`, `resize_window` called from
-  `release_capacity`, the return in `clear_recv_buffer`).
-- What: once set on a connection, a stream's window can grow above the
-  initial window only by WINDOW_UPDATE credit taken from a byte pool
-  (`&'static AtomicUsize`) shared with other connections, up to
-  `max_window`. On each release of n bytes a stream borrows up to n more,
-  unless more than half of its window (initial + growth) is still unread
-  after the release (a slow or parked reader): then it withholds up to n bytes of its growth from the
-  WINDOW_UPDATE and returns them to the pool. Dropping the
-  receiver (or the last stream ref) returns the rest. Opening a stream never
-  touches the pool. Not set: no change.
-- Why: the iOS Network Extension is killed at about 50 MB. With BDP raising
-  every stream's window by SETTINGS, parked gRPC readers held up to 18.7 MiB
-  of unread DATA. With the pool, unread DATA stays below the initial window
-  per stream plus the pool. `xray_grpc` sets it on iOS only, and there
-  announces no `INITIAL_WINDOW_SIZE` (docs/deviations.md).
-- Tests: xray-grpc `stream_window_pool` (h2 level) and
-  `outbound::tests::an_empty_window_pool_never_delays_opens_and_lent_growth_returns`.
-
 ## 19. The client preface shares its write with SETTINGS
 
 - `client.rs` (`handshake2`, `PREFACE`; upstream's `bind_connection` is
@@ -515,6 +517,66 @@ does the same, so it must tell its probes apart and drop a lost one.
   `proto::streams::flow_control::browser_tests` (each threshold at its
   edge, due credit kept until it goes, upstream's and x/net's rules
   unchanged).
+
+## 24. Receive window autotune (gRPC, replaces section 18)
+
+- `lib.rs` (`ReceiveAutotune`, `GrowthBudget`, `with_receive_autotune` for
+  hyper), `client.rs`/`server.rs` (`Builder::receive_autotune`),
+  `proto/streams/autotune.rs` (new), `proto/streams/recv.rs`
+  (`tune_stream_window`, `grow_connection_window`, the return in
+  `clear_recv_buffer`), `proto/streams/stream.rs` (`recv_growth`,
+  `recv_shrink`, `recv_epoch`), `proto/ping_pong.rs` (`send_rtt_probe`),
+  `proto/settings.rs` and `proto/connection.rs` (the RTT samples).
+- What: each stream's receive window starts at the initial window (65,535
+  unless SETTINGS say otherwise) and only a WINDOW_UPDATE on that stream
+  ever grows it; SETTINGS never change. Per stream, an epoch starts at its
+  first DATA; once the reader released a whole window, if that took no
+  more than two minimum round trips the window doubles (up to
+  `max_window`), the growth taken from the budget. If an epoch runs past
+  eight round trips without a whole window read (the reader is slow or
+  stopped, or the sender idles), half the growth is withheld from the next
+  credit the reader releases and goes back to the budget; withholding is
+  the only way to take a window back. Closed receive halves and dropped
+  readers return the rest, and a dropped connection returns what its
+  streams held. The connection window doubles on the same rule, up to
+  `max_window` plus the budget's size; it costs nothing with section 14,
+  and without it the connection's credit stays below that.
+- RTT: the minimum over two 150 s buckets (150-300 s of history, Linux's
+  `tcp_min_rtt_wlen` is 300 s), at least 1 ms. Samples: the ACK of our
+  SETTINGS (timed from the handshake's write) and a PING with grpc-go's
+  BDP payload (`2 4 16 16 9 14 7 7`), sent at most once a second and only
+  after DATA arrived since the last probe's ACK, so a grpc-go server, whose
+  own DATA resets its strikes, never counts it toward `too_many_pings`.
+  Until a sample exists nothing grows. The eight round trips of the idle
+  rule use the latest sample when it is longer, so a queue the stream does
+  not cause does not take its window.
+- Budget: `GrowthBudget::new(bytes)`, an `Arc`; one per connection, or one
+  clone shared by many connections for a limit across a process (iOS).
+  Unread data on a connection stays below (open streams x initial window)
+  + budget.
+- Why: grpc-go's BDP estimator, which the gRPC transport copied, raises
+  every stream's window by SETTINGS INITIAL_WINDOW_SIZE from one connection
+  estimate, so stalled streams got up to 16 MiB each and a server held
+  streams x 16 MiB for a client with slow targets; its RTT is a smoothed
+  PING time that grows with the queue it measures, so windows grew with the
+  queue, up to 16 MiB. Section 18 bounded growth by a pool on iOS only, and
+  grew any reader that released credit, a slow one too. Here a window grows
+  only while its own stream reads a whole window per two least round trips,
+  which stops at two to four times the path's bandwidth-delay product (Linux
+  DRS and Chromium QUIC grow on the same two-RTT rule).
+- Measured (`autotune_tests`, simulated 64 KiB/ms link, 20 ms RTT, paused
+  time): one download reaches 32 MiB in 597 ms against 512 ms of link time,
+  its window 4.2 MB (3.2 x BDP), a PING behind it takes 42 ms (grpc-go's
+  16 MiB window would queue 256 ms); eight parallel downloads fill the link;
+  a stalled and a slow reader take nothing from the budget; 40 server
+  streams, 4 of which read 4 MiB first, hold no more than 40 initial
+  windows plus a 1 MiB budget.
+- Tests: `proto::streams::autotune::tests` (the rules at their edges),
+  `autotune_tests` (the above, shared budgets returned on drop, no
+  SETTINGS, PING rate), xray-grpc `receive_autotune` (64 stalled tunnels
+  on the gRPC server hold at most 64 initial windows and the 16 MiB budget),
+  `round2_runtime::default_windows_grow_by_stream_window_updates_never_by_settings`,
+  `outbound::tests::spent_shared_growth_never_delays_opens_and_lent_growth_returns`.
 
 ## Build manifest
 

@@ -59,6 +59,8 @@ pub(super) struct Prioritize {
 
     /// XRAY PATCH: DATA frames up to the peer's limit, not a TLS record.
     peer_sized_data_frames: bool,
+
+    pub(super) wrote_data_or_headers: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -105,6 +107,7 @@ impl Prioritize {
             in_flight_data_frame: InFlightData::Nothing,
             max_buffer_size: config.local_max_buffer_size,
             peer_sized_data_frames: config.peer_sized_data_frames,
+            wrote_data_or_headers: false,
         }
     }
 
@@ -550,8 +553,14 @@ impl Prioritize {
                     tracing::trace!(?frame, "writing");
 
                     debug_assert_eq!(self.in_flight_data_frame, InFlightData::Nothing);
-                    if let Frame::Data(ref frame) = frame {
-                        self.in_flight_data_frame = InFlightData::DataFrame(frame.payload().stream);
+                    match frame {
+                        Frame::Data(ref frame) => {
+                            self.in_flight_data_frame =
+                                InFlightData::DataFrame(frame.payload().stream);
+                            self.wrote_data_or_headers = true;
+                        }
+                        Frame::Headers(_) => self.wrote_data_or_headers = true,
+                        _ => {}
                     }
                     dst.buffer(frame).expect("invalid frame");
 

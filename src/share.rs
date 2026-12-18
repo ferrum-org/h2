@@ -560,6 +560,12 @@ impl PingPong {
         })
     }
 
+    /// XRAY PATCH: when the connection last read a frame of any kind (or
+    /// when this handle was taken, before the first).
+    pub fn last_frame_received(&self) -> tokio::time::Instant {
+        self.inner.last_frame_received()
+    }
+
     /// Forget a pending user probe. Late ACKs must use a different payload
     /// than any replacement probe and will be ignored.
     pub fn cancel_ping(&mut self) {

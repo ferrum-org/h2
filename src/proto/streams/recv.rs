@@ -1,3 +1,4 @@
+use super::autotune::{Autotune, Verdict};
 use super::*;
 use crate::codec::UserError;
 use crate::frame::{PushPromiseHeaderError, Reason, DEFAULT_INITIAL_WINDOW_SIZE};
@@ -7,7 +8,6 @@ use http::{HeaderMap, Request, Response};
 
 use std::cmp::Ordering;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
@@ -67,9 +67,7 @@ pub(super) struct Recv {
     /// XRAY PATCH (§14): what the streams hold unread.
     unread: u64,
 
-    /// XRAY PATCH (§18): the shared pool of window growth and the window a
-    /// stream may grow to. `None`: windows stay at the initial size.
-    pub(super) window_growth: Option<(&'static AtomicUsize, WindowSize)>,
+    autotune: Option<Autotune>,
 
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     stream_boost: WindowSize,
@@ -134,8 +132,14 @@ impl Recv {
             window_updates: config.window_updates,
             connection_window_on_receive: config.connection_window_on_receive,
             unread: 0,
-            window_growth: None,
+            autotune: config.receive_autotune.as_ref().map(Autotune::new),
             stream_boost: config.stream_boost,
+        }
+    }
+
+    pub fn rtt_sample(&mut self, rtt: std::time::Duration) {
+        if let Some(autotune) = &mut self.autotune {
+            autotune.rtt_sample(rtt, tokio::time::Instant::now());
         }
     }
 
@@ -485,6 +489,7 @@ impl Recv {
         // TODO: proper error handling
         let _res = self.flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
+        self.grow_connection_window(capacity, task);
         self.flow.check_due(
             self.window_updates,
             self.in_flight_data,
@@ -540,7 +545,7 @@ impl Recv {
 
         // Assign capacity to stream
         // TODO: proper error handling
-        let capacity = self.resize_window(capacity, stream);
+        let capacity = self.tune_stream_window(capacity, stream);
         let _res = stream.recv_flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
         let in_flight = stream.in_flight_recv_data;
@@ -569,30 +574,54 @@ impl Recv {
         Ok(())
     }
 
-    /// XRAY PATCH (§18): returns the credit to hand back for `released` bytes.
-    /// A reader that keeps up borrows as much again from the pool, up to the
-    /// maximum window; one that still has more than half its window unread
-    /// (a slow or parked reader) hands that much of its growth back instead.
-    fn resize_window(&self, released: WindowSize, stream: &mut Stream) -> WindowSize {
-        let Some((pool, max_window)) = self.window_growth else {
+    fn tune_stream_window(&mut self, released: WindowSize, stream: &mut Stream) -> WindowSize {
+        let Some(autotune) = &mut self.autotune else {
             return released;
         };
         if !stream.state.is_recv_streaming() {
-            return released;
-        }
-        if stream.in_flight_recv_data > (self.init_window_sz + stream.recv_growth) / 2 {
             let back = released.min(stream.recv_growth);
             stream.recv_growth -= back;
-            pool.fetch_add(back as usize, Relaxed);
-            return released - back;
+            autotune.give_back(back);
+            return released;
         }
-        let room = max_window.saturating_sub(self.init_window_sz + stream.recv_growth);
-        let want = released.min(room) as usize;
-        let got = pool
-            .try_update(Relaxed, Relaxed, |free| Some(free - free.min(want)))
-            .map_or(0, |free| free.min(want)) as WindowSize;
-        stream.recv_growth += got;
-        released + got
+        let window = self.init_window_sz + stream.recv_growth;
+        let now = tokio::time::Instant::now();
+        match autotune.judge(&mut stream.recv_epoch, window, released, now) {
+            Verdict::Grow => {
+                stream.recv_shrink = 0;
+                let got = autotune.grow(window);
+                stream.recv_growth += got;
+                return released + got;
+            }
+            Verdict::Shrink => stream.recv_shrink = stream.recv_growth - stream.recv_growth / 2,
+            Verdict::Keep => {}
+        }
+        let back = released.min(stream.recv_shrink);
+        stream.recv_shrink -= back;
+        stream.recv_growth -= back;
+        autotune.give_back(back);
+        released - back
+    }
+
+    fn grow_connection_window(&mut self, credited: WindowSize, task: &mut Option<Waker>) {
+        let Some(autotune) = &mut self.autotune else {
+            return;
+        };
+        let Ok(target) = self.flow.available().add(self.in_flight_data) else {
+            return;
+        };
+        let target = target.as_size();
+        let now = tokio::time::Instant::now();
+        if autotune.judge_connection(target, credited, now) != Verdict::Grow {
+            return;
+        }
+        let raised = target
+            .saturating_add(target)
+            .min(autotune.connection_limit());
+        if raised > target {
+            let _res = self.set_target_connection_window(raised, task);
+            debug_assert!(_res.is_ok());
+        }
     }
 
     /// Release any unclaimed capacity for a closed stream.
@@ -853,6 +882,9 @@ impl Recv {
 
         // Track the data as in-flight
         stream.in_flight_recv_data += sz;
+        if self.autotune.is_some() {
+            stream.recv_epoch.begin(tokio::time::Instant::now());
+        }
         self.unread += sz as u64;
         if self.unread <= self.connection_window_on_receive {
             self.release_connection_capacity(sz, &mut None);
@@ -1086,9 +1118,9 @@ impl Recv {
                     .min(stream.in_flight_recv_data);
             }
         }
-        // XRAY PATCH (§18): the receiver is gone; later DATA is discarded.
-        if let Some((pool, _)) = self.window_growth {
-            pool.fetch_add(std::mem::take(&mut stream.recv_growth) as usize, Relaxed);
+        if let Some(autotune) = &mut self.autotune {
+            autotune.give_back(std::mem::take(&mut stream.recv_growth));
+            stream.recv_shrink = 0;
         }
         // Release flow control capacity. Cases:
         // * User read data but hasn't released: buf=0, in_flight>0 -> release 0
@@ -1437,6 +1469,7 @@ mod tests {
             connection_window_on_receive: 0,
             stream_boost: 0,
             peer_sized_data_frames: false,
+            receive_autotune: None,
         };
         let mut recv = Recv::new(peer::Dyn::Server, &config);
         let mut store = Store::new();

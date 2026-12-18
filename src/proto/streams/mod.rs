@@ -1,3 +1,4 @@
+mod autotune;
 mod buffer;
 mod counts;
 mod flow_control;
@@ -96,6 +97,8 @@ pub struct Config {
     /// XRAY PATCH: DATA frames up to the peer's `SETTINGS_MAX_FRAME_SIZE`
     /// instead of one TLS record (§8).
     pub peer_sized_data_frames: bool,
+
+    pub receive_autotune: Option<crate::ReceiveAutotune>,
 }
 
 trait DebugStructExt<'a, 'b> {
