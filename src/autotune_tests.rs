@@ -74,6 +74,10 @@ struct Link {
 }
 
 fn link(bytes_per_ms: usize, one_way: Duration) -> Link {
+    asymmetric_link(bytes_per_ms, bytes_per_ms, one_way)
+}
+
+fn asymmetric_link(down_per_ms: usize, up_per_ms: usize, one_way: Duration) -> Link {
     let (client, client_relay) = tokio::io::duplex(CHUNK);
     let (server, server_relay) = tokio::io::duplex(CHUNK);
     let (client_read, client_write) = tokio::io::split(client_relay);
@@ -83,14 +87,14 @@ fn link(bytes_per_ms: usize, one_way: Duration) -> Link {
     direction(
         client_read,
         server_write,
-        bytes_per_ms,
+        up_per_ms,
         one_way,
         from_client.clone(),
     );
     direction(
         server_read,
         client_write,
-        bytes_per_ms,
+        down_per_ms,
         one_way,
         from_server.clone(),
     );
@@ -200,8 +204,13 @@ async fn a_download_grows_its_window_to_carry_the_link_and_no_further() {
     assert!(growth + INITIAL >= BDP, "{growth} bytes of growth");
     assert!(growth + INITIAL <= 4 * BDP, "{growth} bytes of growth");
     let rtt = ping_rtt(&mut ping).await;
-    assert!(rtt <= ONE_WAY * 2 * 3, "{rtt:?} with the download running");
+    assert!(rtt <= ONE_WAY * 2 * 2, "{rtt:?} with the download running");
     read(&mut body, BODY - first).await;
+    let settled = 16 * MIB - budget.available();
+    assert!(
+        settled + INITIAL <= 2 * BDP,
+        "{settled} bytes of growth at the end"
+    );
 
     let frames = link.from_client.lock().unwrap();
     let settings: Vec<_> = frames.iter().filter(|f| f.0 == 4 && f.1 == 0).collect();
@@ -391,4 +400,176 @@ async fn the_rtt_ping_carries_its_payload_and_waits_for_its_gate() {
     assert!(sent.len() >= 3, "{} PINGs", sent.len());
     assert!(sent.len() <= 6, "{} PINGs", sent.len());
     assert!(sent.iter().all(|payload| payload[..] == PAYLOAD));
+}
+
+const FLOOR: u32 = 256 * 1024;
+
+fn serve_capped_downloads(io: DuplexStream, body: usize) {
+    tokio::spawn(async move {
+        let mut server = server::Builder::new()
+            .send_cap(FLOOR)
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        while let Some(Ok((_, mut respond))) = server.accept().await {
+            let send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            tokio::spawn(send_body(send, body));
+        }
+    });
+}
+
+async fn xnet_client(io: DuplexStream) -> client::SendRequest<Bytes> {
+    let (sender, connection) = client::Builder::new()
+        .initial_window_size(4 * MIB as u32)
+        .initial_connection_window_size(64 * MIB as u32)
+        .eager_window_updates(true)
+        .handshake::<_, Bytes>(io)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    sender
+}
+
+#[tokio::test(start_paused = true)]
+async fn capped_downloads_whose_readers_stop_or_crawl_hold_the_floor() {
+    let link = link(64 * 1024, Duration::from_millis(10));
+    serve_capped_downloads(link.server, 64 * MIB);
+    let sender = xnet_client(link.client).await;
+    let mut stopped = Vec::new();
+    for _ in 0..8 {
+        stopped.push(open(&sender).await);
+    }
+    let mut slow = open(&sender).await;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        read(&mut slow, 1).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    for body in &mut stopped {
+        assert_eq!(body.flow_control().used_capacity(), FLOOR as usize);
+    }
+    assert!(slow.flow_control().used_capacity() <= FLOOR as usize);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_capped_download_grows_its_cap_to_fill_the_link() {
+    const RATE: usize = 64 * 1024;
+    const BODY: usize = 32 * MIB;
+    let link = link(RATE, Duration::from_millis(10));
+    serve_capped_downloads(link.server, BODY);
+    let sender = xnet_client(link.client).await;
+    let mut body = open(&sender).await;
+    let start = Instant::now();
+    read(&mut body, BODY).await;
+    let ideal = Duration::from_millis((BODY / RATE) as u64);
+    assert!(start.elapsed() < ideal * 5 / 4, "{:?}", start.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_autotuned_reader_that_withholds_credit_never_stalls_a_capped_download() {
+    let link = link(64 * 1024, Duration::from_millis(10));
+    serve_capped_downloads(link.server, 64 * MIB);
+    let autotune = ReceiveAutotune::new(16 * MIB as u32, GrowthBudget::new(16 * MIB));
+    let (sender, _ping) = autotuned_client(link.client, autotune).await;
+    let mut body = open(&sender).await;
+    for _ in 0..3 {
+        read(&mut body, 8 * MIB).await;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            read(&mut body, 1).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    read(&mut body, 8 * MIB).await;
+}
+
+async fn browser_client(io: DuplexStream, header_table: Option<u32>) -> client::SendRequest<Bytes> {
+    let browser = crate::BrowserReceive {
+        credit: crate::BrowserCredit::Chrome,
+        stream_boost: 0,
+        header_list: Some(256 << 10),
+    };
+    let mut builder = crate::with_browser_receive(browser, client::Builder::new);
+    builder
+        .initial_window_size(6 * MIB as u32)
+        .initial_connection_window_size(15 * MIB as u32);
+    if let Some(size) = header_table {
+        builder.header_table_size(size);
+    }
+    let (sender, connection) = builder.handshake::<_, Bytes>(io).await.unwrap();
+    tokio::spawn(connection);
+    sender
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_crediting_at_half_its_window_is_not_capped_when_its_settings_say_a_header_table()
+{
+    let link = link(64 * 1024, Duration::from_millis(10));
+    serve_capped_downloads(link.server, 64 * MIB);
+    let sender = browser_client(link.client, Some(65536)).await;
+    let mut body = open(&sender).await;
+    read(&mut body, 16 * MIB).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cap_stalls_a_reader_crediting_at_half_its_window_that_says_no_header_table() {
+    let link = link(64 * 1024, Duration::from_millis(10));
+    serve_capped_downloads(link.server, 64 * MIB);
+    let sender = browser_client(link.client, None).await;
+    let mut body = open(&sender).await;
+    let mut read = 0;
+    while let Ok(chunk) = tokio::time::timeout(Duration::from_secs(60), body.data()).await {
+        let chunk = chunk.unwrap().unwrap();
+        body.flow_control().release_capacity(chunk.len()).unwrap();
+        read += chunk.len();
+    }
+    assert_eq!(read, FLOOR as usize);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_capped_download_whose_credit_queues_behind_an_upload_still_grows_its_cap() {
+    const BODY: usize = 8 * MIB;
+    let link = asymmetric_link(16 * 1024, 2560, Duration::from_millis(10));
+    let io = link.server;
+    tokio::spawn(async move {
+        let mut server = server::Builder::new()
+            .send_cap(FLOOR)
+            .initial_window_size(256 * 1024)
+            .initial_connection_window_size(MIB as u32)
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        while let Some(Ok((request, mut respond))) = server.accept().await {
+            let mut body = request.into_body();
+            tokio::spawn(async move {
+                while let Some(Ok(chunk)) = body.data().await {
+                    body.flow_control().release_capacity(chunk.len()).unwrap();
+                }
+            });
+            let send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            tokio::spawn(send_body(send, BODY));
+        }
+    });
+    let sender = xnet_client(link.client).await;
+    let mut download = open(&sender).await;
+    let (_, upload) = sender
+        .clone()
+        .ready()
+        .await
+        .unwrap()
+        .send_request(request(), false)
+        .unwrap();
+    tokio::spawn(send_body(upload, usize::MAX));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let start = Instant::now();
+    read(&mut download, BODY).await;
+    assert!(
+        start.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        start.elapsed()
+    );
 }

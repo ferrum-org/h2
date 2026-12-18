@@ -278,6 +278,8 @@ pub struct Builder {
 
     receive_autotune: Option<crate::ReceiveAutotune>,
 
+    send_cap: Option<u32>,
+
     unadvertised_header_list_size: Option<u32>,
 }
 
@@ -736,6 +738,7 @@ impl Builder {
             connection_window_on_receive: 0,
             peer_sized_data_frames: false,
             receive_autotune: crate::receive_autotune_default(),
+            send_cap: None,
             unadvertised_header_list_size: None,
         }
     }
@@ -1158,14 +1161,20 @@ impl Builder {
     }
 
     /// XRAY PATCH (section 24): each stream's receive window starts at the
-    /// initial window and doubles, by stream WINDOW_UPDATE only, when the
-    /// stream read a whole window within two round trips (the least PING
-    /// RTT this connection measured); growth comes from the autotune's
-    /// budget and goes back as the stream stops using it or closes. The
-    /// connection window doubles on the same rule. Defaults to
-    /// [`crate::with_receive_autotune`].
+    /// initial window and follows, by stream WINDOW_UPDATE only, what the
+    /// stream reads per least round trip; growth comes from the autotune's
+    /// budget and goes back as the stream stops using it or closes.
+    /// Defaults to [`crate::with_receive_autotune`].
     pub fn receive_autotune(&mut self, autotune: crate::ReceiveAutotune) -> &mut Self {
         self.receive_autotune = Some(autotune);
+        self
+    }
+
+    /// XRAY PATCH (section 25): a stream sends no more than `floor` bytes
+    /// the client has not credited, or more as the client credits faster;
+    /// off for a client whose SETTINGS carry a header table size.
+    pub fn send_cap(&mut self, floor: u32) -> &mut Self {
+        self.send_cap = Some(floor);
         self
     }
 
@@ -1685,6 +1694,7 @@ where
                             stream_boost: 0,
                             peer_sized_data_frames: self.builder.peer_sized_data_frames,
                             receive_autotune: self.builder.receive_autotune.clone(),
+                            send_cap: self.builder.send_cap,
                             settings_sent: self.settings_sent,
                         },
                     );

@@ -1,3 +1,4 @@
+use super::autotune::SendCap;
 use super::store::Resolve;
 use super::*;
 
@@ -61,6 +62,8 @@ pub(super) struct Prioritize {
     peer_sized_data_frames: bool,
 
     pub(super) wrote_data_or_headers: bool,
+
+    send_cap: Option<SendCap>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -108,7 +111,27 @@ impl Prioritize {
             max_buffer_size: config.local_max_buffer_size,
             peer_sized_data_frames: config.peer_sized_data_frames,
             wrote_data_or_headers: false,
+            send_cap: config.send_cap.map(SendCap::new),
         }
+    }
+
+    pub fn rtt_sample(&mut self, rtt: std::time::Duration) {
+        if let Some(cap) = &mut self.send_cap {
+            cap.rtt_sample(rtt, tokio::time::Instant::now());
+        }
+    }
+
+    pub fn drop_send_cap(&mut self, store: &mut Store) {
+        if self.send_cap.take().is_none() {
+            return;
+        }
+        store.for_each(|mut stream| self.try_assign_capacity(&mut stream));
+    }
+
+    fn cap_room(&self, stream: &store::Ptr) -> WindowSize {
+        self.send_cap
+            .as_ref()
+            .map_or(WindowSize::MAX, |cap| cap.room(stream))
     }
 
     pub(crate) fn max_buffer_size(&self) -> usize {
@@ -311,6 +334,9 @@ impl Prioritize {
 
         // Update the stream level flow control.
         stream.send_flow.inc_window(inc)?;
+        if let Some(cap) = &self.send_cap {
+            cap.credited(stream, inc, tokio::time::Instant::now());
+        }
 
         // If the stream is waiting on additional capacity, then this will
         // assign it (if available on the connection) and notify the producer
@@ -434,6 +460,11 @@ impl Prioritize {
             // Can't assign more than what is available
             stream.send_flow.window_size() - stream.send_flow.available().as_size(),
         );
+        let room = self.cap_room(stream);
+        if room < additional {
+            stream.send_limited = true;
+        }
+        let additional = additional.min(room);
         let span = tracing::trace_span!("try_assign_capacity", ?stream.id);
         let _e = span.enter();
         tracing::trace!(
@@ -483,6 +514,7 @@ impl Prioritize {
 
         if stream.send_flow.available() < stream.requested_send_capacity as usize
             && stream.send_flow.has_unavailable()
+            && self.cap_room(stream) > 0
         {
             // The stream requires additional capacity and the stream's
             // window has available capacity, but the connection window
@@ -822,6 +854,9 @@ impl Prioritize {
                     tracing::trace!(len, "sending data frame");
 
                     // Update the flow control
+                    if let Some(cap) = &self.send_cap {
+                        cap.sent(&mut stream, len, tokio::time::Instant::now());
+                    }
                     tracing::trace_span!("updating stream flow").in_scope(|| {
                         stream.send_data(len, self.max_buffer_size);
 

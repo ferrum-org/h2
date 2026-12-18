@@ -99,6 +99,8 @@ pub struct Config {
     pub peer_sized_data_frames: bool,
 
     pub receive_autotune: Option<crate::ReceiveAutotune>,
+
+    pub send_cap: Option<WindowSize>,
 }
 
 trait DebugStructExt<'a, 'b> {

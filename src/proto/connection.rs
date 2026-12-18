@@ -95,6 +95,7 @@ pub(crate) struct Config {
     pub stream_boost: WindowSize,
     pub peer_sized_data_frames: bool,
     pub receive_autotune: Option<crate::ReceiveAutotune>,
+    pub send_cap: Option<WindowSize>,
     pub settings_sent: tokio::time::Instant,
 }
 
@@ -166,6 +167,7 @@ where
                 stream_boost: config.stream_boost,
                 peer_sized_data_frames: config.peer_sized_data_frames,
                 receive_autotune: config.receive_autotune.clone(),
+                send_cap: config.send_cap,
             }
         }
         let streams = Streams::new(streams_config(&config));

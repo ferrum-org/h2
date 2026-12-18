@@ -628,6 +628,10 @@ impl Send {
             self.is_push_enabled = val
         }
 
+        if settings.header_table_size().is_some() {
+            self.prioritize.drop_send_cap(store);
+        }
+
         Ok(())
     }
 

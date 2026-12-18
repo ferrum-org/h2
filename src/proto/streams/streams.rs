@@ -145,7 +145,9 @@ where
     }
 
     pub fn rtt_sample(&mut self, rtt: std::time::Duration) {
-        self.inner.lock().unwrap().actions.recv.rtt_sample(rtt);
+        let mut me = self.inner.lock().unwrap();
+        me.actions.recv.rtt_sample(rtt);
+        me.actions.send.prioritize.rtt_sample(rtt);
     }
 
     pub fn next_incoming(&mut self) -> Option<StreamRef<B>> {
@@ -433,7 +435,9 @@ impl<B> DynStreams<'_, B> {
     }
 
     pub(crate) fn rtt_sample(&mut self, rtt: std::time::Duration) {
-        self.inner.lock().unwrap().actions.recv.rtt_sample(rtt);
+        let mut me = self.inner.lock().unwrap();
+        me.actions.recv.rtt_sample(rtt);
+        me.actions.send.prioritize.rtt_sample(rtt);
     }
 
     pub fn is_buffer_empty(&self) -> bool {

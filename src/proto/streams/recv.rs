@@ -1,4 +1,4 @@
-use super::autotune::{Autotune, Verdict};
+use super::autotune::Autotune;
 use super::*;
 use crate::codec::UserError;
 use crate::frame::{PushPromiseHeaderError, Reason, DEFAULT_INITIAL_WINDOW_SIZE};
@@ -584,17 +584,19 @@ impl Recv {
             autotune.give_back(back);
             return released;
         }
-        let window = self.init_window_sz + stream.recv_growth;
         let now = tokio::time::Instant::now();
-        match autotune.judge(&mut stream.recv_epoch, window, released, now) {
-            Verdict::Grow => {
+        let available = stream.recv_flow.available().as_size();
+        let unclaimed = available.saturating_sub(stream.recv_flow.window_size());
+        let read = (released, unclaimed + released);
+        let model = &mut stream.recv_model;
+        if let Some(wanted) = autotune.stream_growth(model, self.init_window_sz, read, now) {
+            if wanted > stream.recv_growth {
                 stream.recv_shrink = 0;
-                let got = autotune.grow(window);
+                let got = autotune.grow(wanted - stream.recv_growth);
                 stream.recv_growth += got;
                 return released + got;
             }
-            Verdict::Shrink => stream.recv_shrink = stream.recv_growth - stream.recv_growth / 2,
-            Verdict::Keep => {}
+            stream.recv_shrink = stream.recv_growth - wanted;
         }
         let back = released.min(stream.recv_shrink);
         stream.recv_shrink -= back;
@@ -607,18 +609,14 @@ impl Recv {
         let Some(autotune) = &mut self.autotune else {
             return;
         };
-        let Ok(target) = self.flow.available().add(self.in_flight_data) else {
+        let Ok(window) = self.flow.available().add(self.in_flight_data) else {
             return;
         };
-        let target = target.as_size();
         let now = tokio::time::Instant::now();
-        if autotune.judge_connection(target, credited, now) != Verdict::Grow {
+        let Some(raised) = autotune.connection_window(credited, now) else {
             return;
-        }
-        let raised = target
-            .saturating_add(target)
-            .min(autotune.connection_limit());
-        if raised > target {
+        };
+        if raised > window.as_size() {
             let _res = self.set_target_connection_window(raised, task);
             debug_assert!(_res.is_ok());
         }
@@ -883,7 +881,7 @@ impl Recv {
         // Track the data as in-flight
         stream.in_flight_recv_data += sz;
         if self.autotune.is_some() {
-            stream.recv_epoch.begin(tokio::time::Instant::now());
+            stream.recv_model.begin(tokio::time::Instant::now());
         }
         self.unread += sz as u64;
         if self.unread <= self.connection_window_on_receive {
@@ -1470,6 +1468,7 @@ mod tests {
             stream_boost: 0,
             peer_sized_data_frames: false,
             receive_autotune: None,
+            send_cap: None,
         };
         let mut recv = Recv::new(peer::Dyn::Server, &config);
         let mut store = Store::new();

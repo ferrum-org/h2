@@ -97,7 +97,17 @@ pub(super) struct Stream {
 
     pub recv_shrink: WindowSize,
 
-    pub recv_epoch: super::autotune::Epoch,
+    pub recv_model: super::autotune::PathModel,
+
+    pub send_unacked: i64,
+
+    pub send_cap: WindowSize,
+
+    pub send_model: super::autotune::PathModel,
+
+    pub send_paid: u64,
+
+    pub send_limited: bool,
 
     /// Next node in the linked list of streams waiting to send window updates.
     pub next_window_update: Option<store::Key>,
@@ -203,7 +213,12 @@ impl Stream {
             conn_owed: 0,
             recv_growth: 0,
             recv_shrink: 0,
-            recv_epoch: Default::default(),
+            recv_model: Default::default(),
+            send_unacked: 0,
+            send_cap: 0,
+            send_model: Default::default(),
+            send_paid: 0,
+            send_limited: false,
             next_window_update: None,
             is_pending_window_update: false,
             reset_at: None,

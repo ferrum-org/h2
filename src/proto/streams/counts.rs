@@ -406,6 +406,7 @@ mod tests {
             stream_boost: 0,
             peer_sized_data_frames: false,
             receive_autotune: None,
+            send_cap: None,
         }
     }
 
