@@ -221,6 +221,16 @@ watch, so nothing parses the byte stream a second time.
     - packet-up: `writev` 23.8k -> 31.6k, user instructions 1.34 -> 1.47 G,
       kernel instructions 1.40 -> 1.79 G;
     - stream-one: `writev` 34.8k -> 49.0k.
+  - The stage now holds two records (it held four) and starts only once
+    the stream under it sent all it took (`poll_flush` ready), so frames
+    wait in h2's per-stream queues, sent in turn, instead of in a FIFO
+    above the socket: the four-record stage, the plain-TLS credit
+    rewriter's write and TLS's three-record write kept up to about 200 KB of
+    a bulk download ahead of a small stream's frame. A Go client's echo
+    beside a download, download half: 131 -> 88 ms at 20 Mbit/s and 80 ms,
+    234 -> 144 ms at 10 Mbit/s and 100 ms (2026-12-18, with
+    `TCP_NOTSENT_LOWAT` 16 KiB on both); loopback downloads kept their rate
+    and CPU within the noise.
 
 ## 10. Coalesced WINDOW_UPDATE frames
 
