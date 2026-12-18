@@ -5,7 +5,7 @@ use crate::proto::{self, PingPayload};
 use atomic_waker::AtomicWaker;
 use bytes::Buf;
 use std::io;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::task::{Context, Poll};
@@ -13,7 +13,6 @@ use std::time::Duration;
 use tokio::io::AsyncWrite;
 use tokio::time::Instant;
 
-const RTT_PROBE: PingPayload = [2, 4, 16, 16, 9, 14, 7, 7];
 const RTT_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Acknowledges ping requests from the remote.
@@ -28,8 +27,10 @@ pub(crate) struct PingPong {
     frame_received: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct RttProbe {
+    payload: PingPayload,
+    gate: Option<Arc<AtomicBool>>,
     sent: Option<Instant>,
     last: Option<Instant>,
     data: bool,
@@ -106,8 +107,14 @@ impl PingPong {
         }
     }
 
-    pub(crate) fn enable_rtt_probe(&mut self) {
-        self.rtt_probe = Some(RttProbe::default());
+    pub(crate) fn enable_rtt_probe(&mut self, payload: PingPayload, gate: Option<Arc<AtomicBool>>) {
+        self.rtt_probe = Some(RttProbe {
+            payload,
+            gate,
+            sent: None,
+            last: None,
+            data: false,
+        });
     }
 
     pub(crate) fn data_received(&mut self) {
@@ -150,6 +157,11 @@ impl PingPong {
         if probe.sent.is_some() || !probe.data {
             return Poll::Ready(Ok(()));
         }
+        if let Some(gate) = &probe.gate {
+            if !gate.load(Ordering::Relaxed) {
+                return Poll::Ready(Ok(()));
+            }
+        }
         let now = Instant::now();
         if let Some(last) = probe.last {
             if now.saturating_duration_since(last) < RTT_PROBE_INTERVAL {
@@ -159,7 +171,7 @@ impl PingPong {
         if !dst.poll_ready(cx)?.is_ready() {
             return Poll::Pending;
         }
-        dst.buffer(Ping::new(RTT_PROBE).into())
+        dst.buffer(Ping::new(probe.payload).into())
             .expect("invalid ping frame");
         probe.sent = Some(now);
         probe.last = Some(now);
@@ -216,7 +228,7 @@ impl PingPong {
             }
 
             if let Some(probe) = &mut self.rtt_probe {
-                if ping.payload() == &RTT_PROBE {
+                if ping.payload() == &probe.payload {
                     if let Some(sent) = probe.sent.take() {
                         probe.data = false;
                         return ReceivedPing::Rtt(Instant::now().saturating_duration_since(sent));

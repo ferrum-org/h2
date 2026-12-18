@@ -26,6 +26,7 @@ use bytes::Buf;
 use tokio::io::AsyncWrite;
 
 pub type PingPayload = [u8; 8];
+pub const GRPC_BDP_PING: PingPayload = [2, 4, 16, 16, 9, 14, 7, 7];
 
 pub type WindowSize = u32;
 

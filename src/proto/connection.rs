@@ -170,8 +170,8 @@ where
         }
         let streams = Streams::new(streams_config(&config));
         let mut ping_pong = PingPong::new();
-        if config.receive_autotune.is_some() {
-            ping_pong.enable_rtt_probe();
+        if let Some(autotune) = &config.receive_autotune {
+            ping_pong.enable_rtt_probe(autotune.ping_payload(), autotune.ping_gate());
         }
         let span = tracing::debug_span!(parent: None, "Connection", peer = %P::NAME);
         span.follows_from(tracing::Span::current());

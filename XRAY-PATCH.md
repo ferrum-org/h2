@@ -109,7 +109,7 @@ watch, so nothing parses the byte stream a second time.
   streaming; otherwise the queued flag outlived queue cleanup and kept a
   closed slab entry alive. Upstream's Store cleanup assertion is unchanged.
 
-## 6. Eager receive credit (XHTTP flow governor)
+## 6. Eager receive credit (XHTTP, x/net's)
 
 - `proto/streams/flow_control.rs` (`unclaimed_capacity`, its `Refresh::Eager`
   since §20),
@@ -119,9 +119,9 @@ watch, so nothing parses the byte stream a second time.
   thread-local default for stacks such as hyper that build h2 themselves).
 - With it, WINDOW_UPDATE is sent once 4 KiB (x/net's `inflowMinRefresh`) or
   the rest of the window is unclaimed, like Go's x/net `inflow.add`, instead
-  of at half the window. The XHTTP flow governor shows the peer a smaller
-  window and forwards credit as the reader consumes, so half-window batching
-  stalls a governed upload. Off by default.
+  of at half the window. Off by default; the XHTTP server and the XHTTP
+  client without a browser's receive rules (section 23) turn it on, as the
+  x/net server and client they stand in for credit.
 
 ## 7. Receive-buffer arenas (`receive_buffer_idle_timeout`)
 
@@ -319,8 +319,9 @@ watch, so nothing parses the byte stream a second time.
   would never go. That holds past the limit and after it too, as streams
   that went free the unread count but not what the others owe.
   Off by default; `xray_grpc` enables it (no limit) on its
-  client and server, the XHTTP client without `h2Flow` with its connection
-  window as the limit, browser receive rules or not.
+  client and server, the XHTTP server with `h2Flow` (no limit, beside
+  section 24), the XHTTP client with its connection window as the limit
+  (with `h2Flow`, section 24's budget), browser receive rules or not.
 - Why: upstream returns connection credit only when the application reads,
   and gRPC's connection window equals its stream window. One tunnel whose
   reader stalls (a frozen Android app, a paused player, a slow upload
@@ -518,7 +519,7 @@ watch, so nothing parses the byte stream a second time.
   edge, due credit kept until it goes, upstream's and x/net's rules
   unchanged).
 
-## 24. Receive window autotune (gRPC, replaces section 18)
+## 24. Receive window autotune (gRPC, XHTTP `h2Flow`; replaces section 18)
 
 - `lib.rs` (`ReceiveAutotune`, `GrowthBudget`, `with_receive_autotune` for
   hyper), `client.rs`/`server.rs` (`Builder::receive_autotune`),
@@ -550,6 +551,13 @@ watch, so nothing parses the byte stream a second time.
   Until a sample exists nothing grows. The eight round trips of the idle
   rule use the latest sample when it is longer, so a queue the stream does
   not cause does not take its window.
+- PING payload and gate: `ReceiveAutotune::rtt_ping_payload` sends another
+  payload than grpc-go's, `ReceiveAutotune::rtt_ping_after` sends none
+  while its flag is false. XHTTP with `h2Flow` gives each connection a
+  random payload (grpc-go's would mark an XHTTP peer as gRPC), and its
+  server sends none before a request passed the XHTTP handler's checks, so
+  a client that never gets that far (a prober over plain TLS) sees no PING
+  from it.
 - Budget: `GrowthBudget::new(bytes)`, an `Arc`; one per connection, or one
   clone shared by many connections for a limit across a process (iOS).
   Unread data on a connection stays below (open streams x initial window)
@@ -573,7 +581,9 @@ watch, so nothing parses the byte stream a second time.
   windows plus a 1 MiB budget.
 - Tests: `proto::streams::autotune::tests` (the rules at their edges),
   `autotune_tests` (the above, shared budgets returned on drop, no
-  SETTINGS, PING rate), xray-grpc `receive_autotune` (64 stalled tunnels
+  SETTINGS, PING rate, the PING's payload and gate), xray-xhttp
+  `listener::tests::an_h2_flow_server_pings_only_after_an_accepted_request`,
+  xray-grpc `receive_autotune` (64 stalled tunnels
   on the gRPC server hold at most 64 initial windows and the 16 MiB budget),
   `round2_runtime::default_windows_grow_by_stream_window_updates_never_by_settings`,
   `outbound::tests::spent_shared_growth_never_delays_opens_and_lent_growth_returns`.

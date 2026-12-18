@@ -194,6 +194,8 @@ pub struct BrowserReceive {
 pub struct ReceiveAutotune {
     max_window: u32,
     budget: GrowthBudget,
+    ping_payload: [u8; 8],
+    ping_gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl ReceiveAutotune {
@@ -201,7 +203,24 @@ impl ReceiveAutotune {
     /// initial window taken from `budget`.
     pub fn new(max_window: u32, budget: GrowthBudget) -> Self {
         assert!(max_window <= proto::MAX_WINDOW_SIZE);
-        ReceiveAutotune { max_window, budget }
+        ReceiveAutotune {
+            max_window,
+            budget,
+            ping_payload: proto::GRPC_BDP_PING,
+            ping_gate: None,
+        }
+    }
+
+    /// The RTT PING carries `payload` instead of grpc-go's BDP payload.
+    pub fn rtt_ping_payload(mut self, payload: [u8; 8]) -> Self {
+        self.ping_payload = payload;
+        self
+    }
+
+    /// No RTT PING goes out until `gate` is true.
+    pub fn rtt_ping_after(mut self, gate: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.ping_gate = Some(gate);
+        self
     }
 
     pub(crate) fn max_window(&self) -> u32 {
@@ -210,6 +229,14 @@ impl ReceiveAutotune {
 
     pub(crate) fn budget(&self) -> &GrowthBudget {
         &self.budget
+    }
+
+    pub(crate) fn ping_payload(&self) -> [u8; 8] {
+        self.ping_payload
+    }
+
+    pub(crate) fn ping_gate(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.ping_gate.clone()
     }
 }
 

@@ -1,6 +1,7 @@
 use crate::{client, server, GrowthBudget, ReceiveAutotune, RecvStream};
 
 use bytes::Bytes;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
@@ -69,6 +70,7 @@ struct Link {
     client: DuplexStream,
     server: DuplexStream,
     from_client: Frames,
+    from_server: Frames,
 }
 
 fn link(bytes_per_ms: usize, one_way: Duration) -> Link {
@@ -77,6 +79,7 @@ fn link(bytes_per_ms: usize, one_way: Duration) -> Link {
     let (client_read, client_write) = tokio::io::split(client_relay);
     let (server_read, server_write) = tokio::io::split(server_relay);
     let from_client = Frames::default();
+    let from_server = Frames::default();
     direction(
         client_read,
         server_write,
@@ -89,12 +92,13 @@ fn link(bytes_per_ms: usize, one_way: Duration) -> Link {
         client_write,
         bytes_per_ms,
         one_way,
-        Frames::default(),
+        from_server.clone(),
     );
     Link {
         client,
         server,
         from_client,
+        from_server,
     }
 }
 
@@ -334,4 +338,57 @@ async fn connections_sharing_a_budget_grow_within_it_and_return_it() {
     drop(held);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(budget.available(), SHARED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_rtt_ping_carries_its_payload_and_waits_for_its_gate() {
+    const PAYLOAD: [u8; 8] = [9, 8, 7, 6, 5, 4, 3, 2];
+    let link = link(64 * 1024, Duration::from_millis(10));
+    let gate = Arc::new(AtomicBool::new(false));
+    let autotune = ReceiveAutotune::new(16 * MIB as u32, GrowthBudget::new(MIB))
+        .rtt_ping_payload(PAYLOAD)
+        .rtt_ping_after(gate.clone());
+    let io = link.server;
+    tokio::spawn(async move {
+        let mut server = server::Builder::new()
+            .receive_autotune(autotune)
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        let mut held = Vec::new();
+        while let Some(Ok((request, respond))) = server.accept().await {
+            let mut body = request.into_body();
+            tokio::spawn(async move {
+                while let Some(Ok(chunk)) = body.data().await {
+                    body.flow_control().release_capacity(chunk.len()).unwrap();
+                }
+            });
+            held.push(respond);
+        }
+    });
+    let (sender, connection) = client::handshake(link.client).await.unwrap();
+    tokio::spawn(connection);
+    let (_, send) = sender
+        .ready()
+        .await
+        .unwrap()
+        .send_request(request(), false)
+        .unwrap();
+    tokio::spawn(send_body(send, usize::MAX));
+    let pings = |frames: &Frames| -> Vec<Vec<u8>> {
+        let frames = frames.lock().unwrap();
+        frames
+            .iter()
+            .filter(|f| f.0 == 6 && f.1 & 1 == 0)
+            .map(|f| f.3.clone())
+            .collect()
+    };
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(pings(&link.from_server).is_empty());
+    gate.store(true, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let sent = pings(&link.from_server);
+    assert!(sent.len() >= 3, "{} PINGs", sent.len());
+    assert!(sent.len() <= 6, "{} PINGs", sent.len());
+    assert!(sent.iter().all(|payload| payload[..] == PAYLOAD));
 }
