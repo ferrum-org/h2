@@ -686,6 +686,20 @@ watch, so nothing parses the byte stream a second time.
   `listener::tests::an_h2_flow_server_behind_reality_caps_what_stopped_downloads_hold`
   and `a_client_crediting_at_half_its_window_downloads_from_a_capped_server`.
 
+## 26. A PRIORITY block on request HEADERS (Chrome)
+
+- `client.rs` (`Builder::headers_priority(exclusive, dependency, weight)`),
+  `codec/mod.rs` and `codec/framed_write.rs` (`set_headers_priority`),
+  `hpack/encoder.rs` (`headers_priority`), `frame/headers.rs`
+  (`Headers::encode`): with it, every HEADERS frame carrying a request
+  (`:method` set; not trailers, not responses) gets the PRIORITY flag and
+  the 5-byte stream dependency (RFC 9113 6.2). Off by default. The decoder
+  already accepted the flag.
+- Why: Chrome 157 still sends `flags 0x25` (END_STREAM | END_HEADERS |
+  PRIORITY) with an exclusive dependency on stream 0 and weight 256 on its
+  request HEADERS; a client without it does not look like Chrome. Go's
+  x/net never sends it.
+
 ## Build manifest
 
 `Cargo.toml` adds tokio's `time` feature (section 7) and tokio's `test-util`

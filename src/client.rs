@@ -368,6 +368,9 @@ pub struct Builder {
 
     /// XRAY PATCH: the request pseudo-header order.
     pseudo_header_order: PseudoHeaderOrder,
+
+    /// XRAY PATCH: the priority block of each request HEADERS frame.
+    headers_priority: Option<[u8; 5]>,
 }
 
 #[derive(Debug)]
@@ -701,6 +704,7 @@ impl Builder {
             peer_sized_data_frames: false,
             receive_autotune: crate::receive_autotune_default(),
             pseudo_header_order: Default::default(),
+            headers_priority: None,
         }
     }
 
@@ -1249,6 +1253,22 @@ impl Builder {
         self
     }
 
+    /// XRAY PATCH: every request HEADERS frame gets the PRIORITY flag and
+    /// this stream dependency (RFC 9113 6.2; `weight` 1..=256), as browsers
+    /// send. None by default.
+    ///
+    /// # Panics
+    ///
+    /// If `dependency` is not a 31-bit stream id or `weight` is not 1..=256.
+    pub fn headers_priority(&mut self, exclusive: bool, dependency: u32, weight: u16) -> &mut Self {
+        assert!(dependency < 1 << 31 && (1..=256).contains(&weight));
+        let mut block = [0; 5];
+        block[..4].copy_from_slice(&(dependency | u32::from(exclusive) << 31).to_be_bytes());
+        block[4] = (weight - 1) as u8;
+        self.headers_priority = Some(block);
+        self
+    }
+
     /// Sets a connection-level budget for limiting memory overhead from
     /// received small DATA frames.
     ///
@@ -1428,6 +1448,7 @@ where
         codec.buffer_preface(PREFACE);
         codec.set_receive_buffer_idle_timeout(builder.receive_buffer_idle_timeout);
         codec.set_pseudo_header_order(builder.pseudo_header_order);
+        codec.set_headers_priority(builder.headers_priority);
 
         if let Some(max) = builder.settings.max_frame_size() {
             codec.set_max_recv_frame_size(max as usize);
