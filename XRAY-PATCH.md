@@ -537,8 +537,10 @@ watch, so nothing parses the byte stream a second time.
   `proto/streams/autotune.rs` (new), `proto/streams/recv.rs`
   (`tune_stream_window`, `grow_connection_window`, the return in
   `clear_recv_buffer`), `proto/streams/stream.rs` (`recv_growth`,
-  `recv_shrink`, `recv_model`), `proto/ping_pong.rs` (`send_rtt_probe`),
-  `proto/settings.rs` and `proto/connection.rs` (the RTT samples).
+  `recv_shrink`, `recv_model`), `proto/ping_pong.rs` (`send_rtt_probe`,
+  the drain probe), `proto/settings.rs` and `proto/connection.rs` (the RTT
+  samples), `recv.rs` and `prioritize.rs` (credit and the send cap held
+  for the drain probe).
 - What: each stream's receive window starts at the initial window (65,535
   unless SETTINGS say otherwise) and only a WINDOW_UPDATE on that stream
   ever changes it; SETTINGS never change. Per stream, from its first DATA,
@@ -559,13 +561,29 @@ watch, so nothing parses the byte stream a second time.
   connection's rate (credit as it arrives with section 14) times the
   minimum round trip, only ever raised, up to `max_window` plus the
   budget's size.
-- RTT: the minimum over two 150 s buckets (150-300 s of history, Linux's
-  `tcp_min_rtt_wlen` is 300 s), at least 1 ms. Samples: the ACK of our
-  SETTINGS (timed from the handshake's write) and a PING with grpc-go's
-  BDP payload (`2 4 16 16 9 14 7 7`), sent at most once a second and only
-  after DATA arrived since the last probe's ACK, so a grpc-go server, whose
-  own DATA resets its strikes, never counts it toward `too_many_pings`.
-  Until a sample exists nothing grows.
+- RTT: the least sample, at least 1 ms; it falls with any lower sample and
+  rises only by a drain probe. Samples: the ACK of our SETTINGS (timed from
+  the handshake's write) and a PING with grpc-go's BDP payload
+  (`2 4 16 16 9 14 7 7`), sent at most once a second and only after DATA
+  arrived (or, with section 25's cap, went out) since the last probe's ACK,
+  so a grpc-go server, whose own DATA resets its strikes, never counts it
+  toward `too_many_pings`. Until a sample exists nothing grows.
+- Drain probe (BBR's ProbeRTT): once no sample came within an eighth of the
+  least for 10 s, the next probe PING holds every WINDOW_UPDATE (and
+  section 25's sends) until its ACK, then sends a second PING at once and
+  holds until that one's ACK. By the first ACK the peer has sent what it
+  was credited, so nothing of this connection's queues ahead of the second,
+  whose time replaces the least sample. A path whose round trip rose (a
+  route change, a handover) is followed within about 10 s; before, the
+  least sample stood, the windows sized for it shrank the rate they were
+  measured from round by round, and a download on a 20 ms path that went
+  to 100 ms ran at 28 % of the link, the cap's at 41 %. A bulk transfer's
+  samples carry the queue its own windows allow, so a minimum that expires
+  on a timer instead takes that queue in at every expiry: with 150 s
+  buckets a 20 min download at 8 Mbit/s and 200 ms stood behind 900 ms of
+  queue, here 81 ms. The probe stalls the connection for about two round
+  trips each 10 s of bulk transfer (1024 bytes/ms at 200 ms: 96 % of the
+  link).
 - PING payload and gate: `ReceiveAutotune::rtt_ping_payload` sends another
   payload than grpc-go's, `ReceiveAutotune::rtt_ping_after` sends none
   while its flag is false. XHTTP with `h2Flow` gives each connection a
@@ -600,10 +618,14 @@ watch, so nothing parses the byte stream a second time.
   product at the end and a PING behind it under two round trips; eight
   parallel downloads fill the link; a stalled and a slow reader take
   nothing from the budget; 40 server streams, 4 of which read 4 MiB first,
-  hold no more than 40 initial windows plus a 1 MiB budget.
+  hold no more than 40 initial windows plus a 1 MiB budget; a download at
+  16 KiB/ms whose round trip goes from 20 to 100 ms carries the link again
+  within 15 s; a 20 min download at 1 KiB/ms and 200 ms keeps its queue
+  under half a round trip and 90 % of the link.
 - Tests: `proto::streams::autotune::tests` (the rules at their edges),
   `autotune_tests` (the above, shared budgets returned on drop, no
-  SETTINGS, PING rate, the PING's payload and gate), xray-xhttp
+  SETTINGS, PING rate, the PING's payload and gate, the round trip step,
+  the long download), xray-xhttp
   `listener::tests::an_h2_flow_server_pings_only_after_an_accepted_request`,
   xray-grpc `receive_autotune` (64 stalled tunnels
   on the gRPC server hold at most 64 initial windows and the 16 MiB budget),
@@ -614,7 +636,7 @@ watch, so nothing parses the byte stream a second time.
 
 - `server.rs` (`Builder::send_cap`), `proto/streams/autotune.rs`
   (`SendCap`), `proto/streams/prioritize.rs` (`try_assign_capacity`,
-  `pop_frame`, `recv_stream_window_update`, `drop_send_cap`),
+  `pop_frame`, `recv_stream_window_update`, `drop_send_cap`, `rtt_probed`),
   `proto/streams/send.rs` (`apply_remote_settings`),
   `proto/streams/stream.rs` (`send_unacked`, `send_cap`, `send_model`,
   `send_paid`, `send_limited`).
@@ -623,7 +645,10 @@ watch, so nothing parses the byte stream a second time.
   client grew, lets as much more go) stays within the stream's cap as well
   as the client's window. The cap starts at `floor` and follows section
   24's model on the sending side: rounds of at least a minimum round trip
-  (section 24's samples) measure the stream's own credit, and the cap is
+  (section 24's samples and drain probe; its RTT PING goes out after DATA
+  was sent too, so a download-only connection is sampled, and a cap without
+  `receive_autotune` sends it with grpc-go's payload) measure the stream's
+  own credit, and the cap is
   twice the highest of the last six rounds' rates times the round trip
   (BBR's congestion window gain), never below `floor`. Where the credit
   comes back later than that explains (a client whose WINDOW_UPDATEs
@@ -655,7 +680,9 @@ watch, so nothing parses the byte stream a second time.
   behind an upload takes 1.25 s for 8 MiB of 0.5 s link time (2.3 s at the
   floor), an autotuned reader that
   withholds credit never stalls, a Chromium-crediting client with a header
-  table completes and one without stalls at the floor), xray-xhttp
+  table completes and one without stalls at the floor, a capped download
+  carries the link again within 15 s of its round trip going from 20 to
+  100 ms), xray-xhttp
   `listener::tests::an_h2_flow_server_behind_reality_caps_what_stopped_downloads_hold`
   and `a_client_crediting_at_half_its_window_downloads_from_a_capped_server`.
 

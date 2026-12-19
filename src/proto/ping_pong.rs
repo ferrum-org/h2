@@ -34,6 +34,15 @@ struct RttProbe {
     sent: Option<Instant>,
     last: Option<Instant>,
     data: bool,
+    drain: Drain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Drain {
+    Off,
+    Emptying,
+    Empty,
+    Measuring,
 }
 
 #[derive(Debug)]
@@ -67,6 +76,7 @@ pub(crate) enum ReceivedPing {
     Unknown,
     Shutdown,
     Rtt(Duration),
+    RttProbed(Duration),
 }
 
 /// No user ping pending.
@@ -114,10 +124,11 @@ impl PingPong {
             sent: None,
             last: None,
             data: false,
+            drain: Drain::Off,
         });
     }
 
-    pub(crate) fn data_received(&mut self) {
+    pub(crate) fn data_moved(&mut self) {
         if let Some(probe) = &mut self.rtt_probe {
             probe.data = true;
         }
@@ -146,26 +157,32 @@ impl PingPong {
         &mut self,
         cx: &mut Context,
         dst: &mut Codec<T, B>,
-    ) -> Poll<io::Result<()>>
+        drain_due: bool,
+    ) -> Poll<io::Result<bool>>
     where
         T: AsyncWrite + Unpin,
         B: Buf,
     {
         let Some(probe) = &mut self.rtt_probe else {
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(false));
         };
-        if probe.sent.is_some() || !probe.data {
-            return Poll::Ready(Ok(()));
-        }
-        if let Some(gate) = &probe.gate {
-            if !gate.load(Ordering::Relaxed) {
-                return Poll::Ready(Ok(()));
-            }
+        if probe.sent.is_some() {
+            return Poll::Ready(Ok(false));
         }
         let now = Instant::now();
-        if let Some(last) = probe.last {
-            if now.saturating_duration_since(last) < RTT_PROBE_INTERVAL {
-                return Poll::Ready(Ok(()));
+        if probe.drain != Drain::Empty {
+            if !probe.data {
+                return Poll::Ready(Ok(false));
+            }
+            if let Some(gate) = &probe.gate {
+                if !gate.load(Ordering::Relaxed) {
+                    return Poll::Ready(Ok(false));
+                }
+            }
+            if let Some(last) = probe.last {
+                if now.saturating_duration_since(last) < RTT_PROBE_INTERVAL {
+                    return Poll::Ready(Ok(false));
+                }
             }
         }
         if !dst.poll_ready(cx)?.is_ready() {
@@ -175,7 +192,13 @@ impl PingPong {
             .expect("invalid ping frame");
         probe.sent = Some(now);
         probe.last = Some(now);
-        Poll::Ready(Ok(()))
+        let drain = match probe.drain {
+            Drain::Empty => Drain::Measuring,
+            _ if drain_due => Drain::Emptying,
+            _ => Drain::Off,
+        };
+        probe.drain = drain;
+        Poll::Ready(Ok(drain == Drain::Emptying))
     }
 
     /// Can only be called once. If called a second time, returns `None`.
@@ -231,7 +254,18 @@ impl PingPong {
                 if ping.payload() == &probe.payload {
                     if let Some(sent) = probe.sent.take() {
                         probe.data = false;
-                        return ReceivedPing::Rtt(Instant::now().saturating_duration_since(sent));
+                        let rtt = Instant::now().saturating_duration_since(sent);
+                        return match probe.drain {
+                            Drain::Emptying => {
+                                probe.drain = Drain::Empty;
+                                ReceivedPing::Rtt(rtt)
+                            }
+                            Drain::Measuring => {
+                                probe.drain = Drain::Off;
+                                ReceivedPing::RttProbed(rtt)
+                            }
+                            Drain::Off | Drain::Empty => ReceivedPing::Rtt(rtt),
+                        };
                     }
                 }
             }

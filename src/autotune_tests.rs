@@ -1,7 +1,7 @@
 use crate::{client, server, GrowthBudget, ReceiveAutotune, RecvStream};
 
 use bytes::Bytes;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
@@ -14,7 +14,24 @@ const MIB: usize = 1 << 20;
 
 type Frames = Arc<Mutex<Vec<(u8, u8, u32, Vec<u8>)>>>;
 
-fn direction<R, W>(mut from: R, mut to: W, bytes_per_ms: usize, delay: Duration, tap: Frames)
+#[derive(Clone)]
+struct OneWay(Arc<AtomicU64>);
+
+impl OneWay {
+    fn new(delay: Duration) -> Self {
+        OneWay(Arc::new(AtomicU64::new(delay.as_micros() as u64)))
+    }
+
+    fn get(&self) -> Duration {
+        Duration::from_micros(self.0.load(Ordering::Relaxed))
+    }
+
+    fn set(&self, delay: Duration) {
+        self.0.store(delay.as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
+fn direction<R, W>(mut from: R, mut to: W, bytes_per_ms: usize, delay: OneWay, tap: Frames)
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -34,7 +51,7 @@ where
             parse_frames(&mut parse, &tap);
             let wire = Duration::from_micros((n * 1000 / bytes_per_ms) as u64);
             free_at = free_at.max(Instant::now()) + wire;
-            if tx.send((free_at + delay, buf)).is_err() {
+            if tx.send((free_at + delay.get(), buf)).is_err() {
                 return;
             }
         }
@@ -71,6 +88,7 @@ struct Link {
     server: DuplexStream,
     from_client: Frames,
     from_server: Frames,
+    one_way: OneWay,
 }
 
 fn link(bytes_per_ms: usize, one_way: Duration) -> Link {
@@ -84,18 +102,19 @@ fn asymmetric_link(down_per_ms: usize, up_per_ms: usize, one_way: Duration) -> L
     let (server_read, server_write) = tokio::io::split(server_relay);
     let from_client = Frames::default();
     let from_server = Frames::default();
+    let one_way = OneWay::new(one_way);
     direction(
         client_read,
         server_write,
         up_per_ms,
-        one_way,
+        one_way.clone(),
         from_client.clone(),
     );
     direction(
         server_read,
         client_write,
         down_per_ms,
-        one_way,
+        one_way.clone(),
         from_server.clone(),
     );
     Link {
@@ -103,6 +122,7 @@ fn asymmetric_link(down_per_ms: usize, up_per_ms: usize, one_way: Duration) -> L
         server,
         from_client,
         from_server,
+        one_way,
     }
 }
 
@@ -572,4 +592,87 @@ async fn a_capped_download_whose_credit_queues_behind_an_upload_still_grows_its_
         "{:?}",
         start.elapsed()
     );
+}
+
+async fn read_for(body: &mut RecvStream, period: Duration) -> usize {
+    let start = Instant::now();
+    let mut read = 0;
+    while start.elapsed() < period {
+        let next = tokio::time::timeout(Duration::from_secs(30), body.data());
+        let chunk = next.await.expect("DATA stalled").unwrap().unwrap();
+        body.flow_control().release_capacity(chunk.len()).unwrap();
+        read += chunk.len();
+    }
+    read
+}
+
+const STEP_RATE: usize = 16 * 1024;
+const STEP_FROM: Duration = Duration::from_millis(10);
+const STEP_TO: Duration = Duration::from_millis(50);
+
+async fn rate_after_the_round_trip_rises(one_way: &OneWay, body: &mut RecvStream) -> usize {
+    read(body, 16 * MIB).await;
+    one_way.set(STEP_TO);
+    read_for(body, Duration::from_secs(15)).await;
+    let period = Duration::from_secs(5);
+    read_for(body, period).await / period.as_millis() as usize
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_autotuned_download_fills_the_link_again_after_its_round_trip_rises() {
+    let link = link(STEP_RATE, STEP_FROM);
+    serve_downloads(link.server, usize::MAX);
+    let autotune = ReceiveAutotune::new(16 * MIB as u32, GrowthBudget::new(16 * MIB));
+    let (sender, _ping) = autotuned_client(link.client, autotune).await;
+    let mut body = open(&sender).await;
+    let rate = rate_after_the_round_trip_rises(&link.one_way, &mut body).await;
+    assert!(rate >= STEP_RATE * 9 / 10, "{rate} bytes/ms of {STEP_RATE}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_capped_download_fills_the_link_again_after_its_round_trip_rises() {
+    let link = link(STEP_RATE, STEP_FROM);
+    let io = link.server;
+    tokio::spawn(async move {
+        let autotune = ReceiveAutotune::new(16 * MIB as u32, GrowthBudget::new(16 * MIB));
+        let mut server = server::Builder::new()
+            .send_cap(FLOOR)
+            .receive_autotune(autotune)
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        while let Some(Ok((_, mut respond))) = server.accept().await {
+            let send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            tokio::spawn(send_body(send, usize::MAX));
+        }
+    });
+    let sender = xnet_client(link.client).await;
+    let mut body = open(&sender).await;
+    let rate = rate_after_the_round_trip_rises(&link.one_way, &mut body).await;
+    assert!(rate >= STEP_RATE * 9 / 10, "{rate} bytes/ms of {STEP_RATE}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_download_keeps_its_queue_within_half_a_round_trip() {
+    const RATE: usize = 1024;
+    const ONE_WAY: Duration = Duration::from_millis(100);
+    const PERIOD: Duration = Duration::from_secs(1200);
+    let link = link(RATE, ONE_WAY);
+    serve_downloads(link.server, usize::MAX);
+    let budget = GrowthBudget::new(16 * MIB);
+    let autotune = ReceiveAutotune::new(16 * MIB as u32, budget.clone());
+    let (sender, mut ping) = autotuned_client(link.client, autotune).await;
+    let mut body = open(&sender).await;
+    let reader = tokio::spawn(async move { read_for(&mut body, PERIOD).await });
+    tokio::time::sleep(PERIOD - Duration::from_secs(10)).await;
+    let rtt = ping_rtt(&mut ping).await;
+    let growth = 16 * MIB - budget.available();
+    assert!(
+        rtt <= ONE_WAY * 2 * 3 / 2,
+        "{rtt:?} with the download running, {growth} bytes of growth"
+    );
+    let rate = reader.await.unwrap() / PERIOD.as_millis() as usize;
+    assert!(rate >= RATE * 9 / 10, "{rate} bytes/ms of {RATE}");
 }

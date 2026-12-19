@@ -174,6 +174,8 @@ where
         let mut ping_pong = PingPong::new();
         if let Some(autotune) = &config.receive_autotune {
             ping_pong.enable_rtt_probe(autotune.ping_payload(), autotune.ping_gate());
+        } else if config.send_cap.is_some() {
+            ping_pong.enable_rtt_probe(GRPC_BDP_PING, None);
         }
         let span = tracing::debug_span!(parent: None, "Connection", peer = %P::NAME);
         span.follows_from(tracing::Span::current());
@@ -260,7 +262,17 @@ where
         // The order of these calls don't really matter too much
         ready!(self.inner.ping_pong.send_pending_pong(cx, &mut self.codec))?;
         ready!(self.inner.ping_pong.send_pending_ping(cx, &mut self.codec))?;
-        ready!(self.inner.ping_pong.send_rtt_probe(cx, &mut self.codec))?;
+        let (due, capped_data_sent) = self.inner.streams.rtt_probe_state();
+        if capped_data_sent {
+            self.inner.ping_pong.data_moved();
+        }
+        if ready!(self
+            .inner
+            .ping_pong
+            .send_rtt_probe(cx, &mut self.codec, due))?
+        {
+            self.inner.streams.hold_for_rtt_probe();
+        }
         ready!(self
             .inner
             .settings
@@ -619,7 +631,7 @@ where
             }
             Some(Data(frame)) => {
                 tracing::trace!(?frame, "recv DATA");
-                self.ping_pong.data_received();
+                self.ping_pong.data_moved();
                 self.streams.recv_data(frame)?;
             }
             Some(Reset(frame)) => {
@@ -662,6 +674,8 @@ where
                 let status = self.ping_pong.recv_ping(frame);
                 if let ReceivedPing::Rtt(rtt) = status {
                     self.streams.rtt_sample(rtt);
+                } else if let ReceivedPing::RttProbed(rtt) = status {
+                    self.streams.rtt_probed(rtt);
                 } else if status.is_shutdown() {
                     assert!(
                         self.go_away.is_going_away(),

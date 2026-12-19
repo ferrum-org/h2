@@ -145,9 +145,25 @@ where
     }
 
     pub fn rtt_sample(&mut self, rtt: std::time::Duration) {
+        let now = tokio::time::Instant::now();
         let mut me = self.inner.lock().unwrap();
-        me.actions.recv.rtt_sample(rtt);
-        me.actions.send.prioritize.rtt_sample(rtt);
+        me.actions.recv.rtt_sample(rtt, now);
+        me.actions.send.prioritize.rtt_sample(rtt, now);
+    }
+
+    pub fn rtt_probe_state(&mut self) -> (bool, bool) {
+        let now = tokio::time::Instant::now();
+        let mut me = self.inner.lock().unwrap();
+        let prioritize = &mut me.actions.send.prioritize;
+        let due = prioritize.rtt_probe_due(now);
+        let sent = prioritize.take_capped_data_sent();
+        (due || me.actions.recv.rtt_probe_due(now), sent)
+    }
+
+    pub fn hold_for_rtt_probe(&mut self) {
+        let mut me = self.inner.lock().unwrap();
+        me.actions.recv.hold_credit();
+        me.actions.send.prioritize.hold_cap();
     }
 
     pub fn next_incoming(&mut self) -> Option<StreamRef<B>> {
@@ -435,9 +451,21 @@ impl<B> DynStreams<'_, B> {
     }
 
     pub(crate) fn rtt_sample(&mut self, rtt: std::time::Duration) {
+        let now = tokio::time::Instant::now();
         let mut me = self.inner.lock().unwrap();
-        me.actions.recv.rtt_sample(rtt);
-        me.actions.send.prioritize.rtt_sample(rtt);
+        me.actions.recv.rtt_sample(rtt, now);
+        me.actions.send.prioritize.rtt_sample(rtt, now);
+    }
+
+    pub(crate) fn rtt_probed(&mut self, rtt: std::time::Duration) {
+        let now = tokio::time::Instant::now();
+        let mut me = self.inner.lock().unwrap();
+        let me = &mut *me;
+        me.actions.recv.rtt_probed(rtt, now);
+        me.actions
+            .send
+            .prioritize
+            .rtt_probed(rtt, now, &mut me.store);
     }
 
     pub fn is_buffer_empty(&self) -> bool {

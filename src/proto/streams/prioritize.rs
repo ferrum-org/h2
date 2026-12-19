@@ -64,6 +64,10 @@ pub(super) struct Prioritize {
     pub(super) wrote_data_or_headers: bool,
 
     send_cap: Option<SendCap>,
+
+    capped_data_sent: bool,
+
+    cap_held: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -112,12 +116,42 @@ impl Prioritize {
             peer_sized_data_frames: config.peer_sized_data_frames,
             wrote_data_or_headers: false,
             send_cap: config.send_cap.map(SendCap::new),
+            capped_data_sent: false,
+            cap_held: false,
         }
     }
 
-    pub fn rtt_sample(&mut self, rtt: std::time::Duration) {
+    pub fn rtt_sample(&mut self, rtt: std::time::Duration, now: tokio::time::Instant) {
         if let Some(cap) = &mut self.send_cap {
-            cap.rtt_sample(rtt, tokio::time::Instant::now());
+            cap.rtt_sample(rtt, now);
+        }
+    }
+
+    pub fn rtt_probe_due(&self, now: tokio::time::Instant) -> bool {
+        self.send_cap
+            .as_ref()
+            .map_or(false, |cap| cap.rtt_probe_due(now))
+    }
+
+    pub fn take_capped_data_sent(&mut self) -> bool {
+        std::mem::take(&mut self.capped_data_sent)
+    }
+
+    pub fn hold_cap(&mut self) {
+        self.cap_held = self.send_cap.is_some();
+    }
+
+    pub fn rtt_probed(
+        &mut self,
+        rtt: std::time::Duration,
+        now: tokio::time::Instant,
+        store: &mut Store,
+    ) {
+        if let Some(cap) = &mut self.send_cap {
+            cap.rtt_probed(rtt, now);
+        }
+        if std::mem::take(&mut self.cap_held) {
+            store.for_each(|mut stream| self.try_assign_capacity(&mut stream));
         }
     }
 
@@ -125,13 +159,16 @@ impl Prioritize {
         if self.send_cap.take().is_none() {
             return;
         }
+        self.cap_held = false;
         store.for_each(|mut stream| self.try_assign_capacity(&mut stream));
     }
 
     fn cap_room(&self, stream: &store::Ptr) -> WindowSize {
-        self.send_cap
-            .as_ref()
-            .map_or(WindowSize::MAX, |cap| cap.room(stream))
+        match &self.send_cap {
+            None => WindowSize::MAX,
+            Some(_) if self.cap_held => 0,
+            Some(cap) => cap.room(stream),
+        }
     }
 
     pub(crate) fn max_buffer_size(&self) -> usize {
@@ -461,7 +498,7 @@ impl Prioritize {
             stream.send_flow.window_size() - stream.send_flow.available().as_size(),
         );
         let room = self.cap_room(stream);
-        if room < additional {
+        if room < additional && !self.cap_held {
             stream.send_limited = true;
         }
         let additional = additional.min(room);
@@ -856,6 +893,7 @@ impl Prioritize {
                     // Update the flow control
                     if let Some(cap) = &self.send_cap {
                         cap.sent(&mut stream, len, tokio::time::Instant::now());
+                        self.capped_data_sent = true;
                     }
                     tracing::trace_span!("updating stream flow").in_scope(|| {
                         stream.send_data(len, self.max_buffer_size);

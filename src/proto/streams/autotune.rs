@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 const RTT_FLOOR: Duration = Duration::from_millis(1);
-const RTT_BUCKET: Duration = Duration::from_secs(150);
+const RTT_PROBE_AFTER: Duration = Duration::from_secs(10);
 const RATE_ROUNDS: usize = 6;
 const FLAT_ROUNDS: u8 = 3;
 
@@ -89,34 +89,32 @@ fn window_for(rate: u64, rtt: Duration, Gain(num, den): Gain) -> WindowSize {
 
 #[derive(Debug, Default)]
 pub(super) struct MinRtt {
-    current: Option<Duration>,
-    previous: Option<Duration>,
-    bucket: Option<Instant>,
+    min: Option<Duration>,
+    confirmed: Option<Instant>,
 }
 
 impl MinRtt {
     pub(super) fn sample(&mut self, rtt: Duration, now: Instant) {
-        let age = self
-            .bucket
-            .map_or(RTT_BUCKET * 2, |at| now.saturating_duration_since(at));
-        if age >= RTT_BUCKET * 2 {
-            self.previous = None;
-            self.current = None;
-        } else if age >= RTT_BUCKET {
-            self.previous = self.current.take();
+        let min = self.min.map_or(rtt, |min| min.min(rtt));
+        if rtt <= min + min / 8 {
+            self.confirmed = Some(now);
         }
-        if self.current.is_none() {
-            self.bucket = Some(now);
-        }
-        self.current = Some(self.current.map_or(rtt, |min| min.min(rtt)));
+        self.min = Some(min);
+    }
+
+    pub(super) fn probed(&mut self, rtt: Duration, now: Instant) {
+        self.min = Some(rtt);
+        self.confirmed = Some(now);
+    }
+
+    pub(super) fn probe_due(&self, now: Instant) -> bool {
+        self.confirmed.map_or(false, |at| {
+            now.saturating_duration_since(at) >= RTT_PROBE_AFTER
+        })
     }
 
     fn min(&self) -> Option<Duration> {
-        let min = match (self.current, self.previous) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        min.map(|rtt| rtt.max(RTT_FLOOR))
+        self.min.map(|rtt| rtt.max(RTT_FLOOR))
     }
 }
 
@@ -142,6 +140,14 @@ impl Autotune {
 
     pub(super) fn rtt_sample(&mut self, rtt: Duration, now: Instant) {
         self.rtt.sample(rtt, now);
+    }
+
+    pub(super) fn rtt_probed(&mut self, rtt: Duration, now: Instant) {
+        self.rtt.probed(rtt, now);
+    }
+
+    pub(super) fn rtt_probe_due(&self, now: Instant) -> bool {
+        self.rtt.probe_due(now)
     }
 
     pub(super) fn stream_growth(
@@ -207,6 +213,14 @@ impl SendCap {
 
     pub(super) fn rtt_sample(&mut self, rtt: Duration, now: Instant) {
         self.rtt.sample(rtt, now);
+    }
+
+    pub(super) fn rtt_probed(&mut self, rtt: Duration, now: Instant) {
+        self.rtt.probed(rtt, now);
+    }
+
+    pub(super) fn rtt_probe_due(&self, now: Instant) -> bool {
+        self.rtt.probe_due(now)
     }
 
     pub(super) fn room(&self, stream: &store::Ptr) -> WindowSize {
@@ -381,20 +395,37 @@ mod tests {
     }
 
     #[test]
-    fn the_min_rtt_is_the_least_sample_of_up_to_two_buckets() {
+    fn the_min_rtt_falls_with_any_sample_and_rises_only_by_a_probe() {
+        let mut rtt = MinRtt::default();
+        let start = Instant::now();
+        assert!(!rtt.probe_due(start + RTT_PROBE_AFTER * 10));
+        rtt.sample(RTT * 2, start);
+        rtt.sample(RTT, start + Duration::from_secs(1));
+        assert_eq!(rtt.min(), Some(RTT));
+        rtt.sample(RTT * 6, start + Duration::from_secs(2));
+        assert_eq!(rtt.min(), Some(RTT));
+        rtt.probed(RTT * 6, start + Duration::from_secs(3));
+        assert_eq!(rtt.min(), Some(RTT * 6));
+        rtt.sample(RTT * 3, start + Duration::from_secs(4));
+        assert_eq!(rtt.min(), Some(RTT * 3));
+        rtt.sample(Duration::from_micros(30), start + Duration::from_secs(5));
+        assert_eq!(rtt.min(), Some(RTT_FLOOR));
+    }
+
+    #[test]
+    fn a_probe_is_due_once_no_sample_came_near_the_min_for_a_while() {
         let mut rtt = MinRtt::default();
         let start = Instant::now();
         rtt.sample(RTT, start);
-        rtt.sample(RTT * 3, start + Duration::from_secs(1));
-        assert_eq!(rtt.min(), Some(RTT));
-        rtt.sample(RTT * 2, start + RTT_BUCKET);
-        assert_eq!(rtt.min(), Some(RTT));
-        rtt.sample(RTT * 4, start + RTT_BUCKET * 2);
-        assert_eq!(rtt.min(), Some(RTT * 2));
-        rtt.sample(RTT * 5, start + RTT_BUCKET * 5);
-        assert_eq!(rtt.min(), Some(RTT * 5));
-        rtt.sample(Duration::from_micros(30), start + RTT_BUCKET * 5);
-        assert_eq!(rtt.min(), Some(RTT_FLOOR));
+        rtt.sample(RTT * 9 / 8, start + RTT_PROBE_AFTER / 2);
+        let confirmed = start + RTT_PROBE_AFTER / 2;
+        for i in 1..20 {
+            rtt.sample(RTT * 5 / 4, confirmed + Duration::from_millis(500 * i));
+        }
+        assert!(!rtt.probe_due(confirmed + RTT_PROBE_AFTER - Duration::from_millis(1)));
+        assert!(rtt.probe_due(confirmed + RTT_PROBE_AFTER));
+        rtt.probed(RTT * 5 / 4, confirmed + RTT_PROBE_AFTER);
+        assert!(!rtt.probe_due(confirmed + RTT_PROBE_AFTER * 2 - Duration::from_millis(1)));
     }
 
     #[test]

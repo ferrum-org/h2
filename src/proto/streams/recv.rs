@@ -69,6 +69,8 @@ pub(super) struct Recv {
 
     autotune: Option<Autotune>,
 
+    credit_held: bool,
+
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     stream_boost: WindowSize,
 
@@ -133,14 +135,32 @@ impl Recv {
             connection_window_on_receive: config.connection_window_on_receive,
             unread: 0,
             autotune: config.receive_autotune.as_ref().map(Autotune::new),
+            credit_held: false,
             stream_boost: config.stream_boost,
         }
     }
 
-    pub fn rtt_sample(&mut self, rtt: std::time::Duration) {
+    pub fn rtt_sample(&mut self, rtt: std::time::Duration, now: tokio::time::Instant) {
         if let Some(autotune) = &mut self.autotune {
-            autotune.rtt_sample(rtt, tokio::time::Instant::now());
+            autotune.rtt_sample(rtt, now);
         }
+    }
+
+    pub fn rtt_probe_due(&self, now: tokio::time::Instant) -> bool {
+        self.autotune
+            .as_ref()
+            .map_or(false, |autotune| autotune.rtt_probe_due(now))
+    }
+
+    pub fn hold_credit(&mut self) {
+        self.credit_held = self.autotune.is_some();
+    }
+
+    pub fn rtt_probed(&mut self, rtt: std::time::Duration, now: tokio::time::Instant) {
+        if let Some(autotune) = &mut self.autotune {
+            autotune.rtt_probed(rtt, now);
+        }
+        self.credit_held = false;
     }
 
     /// XRAY PATCH (section 23): what a new local stream's window grows by
@@ -1259,6 +1279,10 @@ impl Recv {
         T: AsyncWrite + Unpin,
         B: Buf,
     {
+        if self.credit_held {
+            return Ok(BufferStatus::Complete);
+        }
+
         // XRAY PATCH (section 23): Firefox writes a stream's credit before
         // the connection's, the two in one flush (`UpdateLocalRwin`).
         if self.window_updates == crate::Refresh::Firefox {
@@ -1294,7 +1318,10 @@ impl Recv {
         T: AsyncWrite + Unpin,
         B: Buf,
     {
-        if let Some(incr) = self.flow.unclaimed_capacity(self.window_updates, self.in_flight_data) {
+        if let Some(incr) = self
+            .flow
+            .unclaimed_capacity(self.window_updates, self.in_flight_data)
+        {
             let frame = frame::WindowUpdate::new(StreamId::zero(), incr);
 
             // Ensure the codec has capacity
