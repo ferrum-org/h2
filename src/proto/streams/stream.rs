@@ -103,6 +103,8 @@ pub(super) struct Stream {
 
     pub send_cap: WindowSize,
 
+    pub send_growth: WindowSize,
+
     pub send_model: super::autotune::PathModel,
 
     pub send_paid: u64,
@@ -216,6 +218,7 @@ impl Stream {
             recv_model: Default::default(),
             send_unacked: 0,
             send_cap: 0,
+            send_growth: 0,
             send_model: Default::default(),
             send_paid: 0,
             send_limited: false,

@@ -200,14 +200,42 @@ impl Drop for Autotune {
 #[derive(Debug)]
 pub(super) struct SendCap {
     floor: WindowSize,
+    budget: Option<GrowthBudget>,
     rtt: MinRtt,
 }
 
 impl SendCap {
-    pub(super) fn new(floor: WindowSize) -> Self {
+    pub(super) fn new(floor: WindowSize, growth: Option<WindowSize>) -> Self {
         SendCap {
             floor,
+            budget: growth.map(|bytes| GrowthBudget::new(bytes as usize)),
             rtt: MinRtt::default(),
+        }
+    }
+
+    fn cap(&self, stream: &store::Ptr) -> WindowSize {
+        match self.budget {
+            Some(_) => self.floor.saturating_add(stream.send_growth),
+            None => self.floor.max(stream.send_cap),
+        }
+    }
+
+    fn fund(&self, stream: &mut store::Ptr) {
+        let Some(budget) = &self.budget else {
+            return;
+        };
+        let want = stream.send_cap.saturating_sub(self.floor);
+        if want > stream.send_growth {
+            stream.send_growth += budget.take((want - stream.send_growth) as usize) as WindowSize;
+        } else {
+            budget.put((stream.send_growth - want) as usize);
+            stream.send_growth = want;
+        }
+    }
+
+    pub(super) fn release(&self, stream: &mut store::Ptr) {
+        if let Some(budget) = &self.budget {
+            budget.put(std::mem::take(&mut stream.send_growth) as usize);
         }
     }
 
@@ -224,7 +252,7 @@ impl SendCap {
     }
 
     pub(super) fn room(&self, stream: &store::Ptr) -> WindowSize {
-        let cap = i64::from(self.floor.max(stream.send_cap));
+        let cap = i64::from(self.cap(stream));
         let assigned = i64::from(stream.send_flow.available().as_size());
         (cap - stream.send_unacked - assigned).clamp(0, i64::from(MAX_WINDOW_SIZE)) as WindowSize
     }
@@ -244,7 +272,7 @@ impl SendCap {
             return;
         };
         let model = window_for(rate, rtt, SEND_GAIN);
-        let cap = self.floor.max(stream.send_cap);
+        let cap = self.cap(stream);
         let limited = std::mem::take(&mut stream.send_limited)
             && !stream.send_model.full
             && model < cap
@@ -259,6 +287,7 @@ impl SendCap {
         } else {
             stream.send_cap = stream.send_cap.max(model);
         }
+        self.fund(stream);
     }
 }
 

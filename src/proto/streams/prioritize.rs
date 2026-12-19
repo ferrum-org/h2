@@ -115,7 +115,9 @@ impl Prioritize {
             max_buffer_size: config.local_max_buffer_size,
             peer_sized_data_frames: config.peer_sized_data_frames,
             wrote_data_or_headers: false,
-            send_cap: config.send_cap.map(SendCap::new),
+            send_cap: config
+                .send_cap
+                .map(|(floor, growth)| SendCap::new(floor, growth)),
             capped_data_sent: false,
             cap_held: false,
         }
@@ -398,6 +400,9 @@ impl Prioritize {
     /// Reclaim all capacity assigned to the stream and re-assign it to the
     /// connection
     pub fn reclaim_all_capacity(&mut self, stream: &mut store::Ptr, counts: &mut Counts) {
+        if let Some(cap) = &self.send_cap {
+            cap.release(stream);
+        }
         let available = stream.send_flow.available().as_size();
         if available > 0 {
             // TODO: proper error handling
@@ -923,6 +928,11 @@ impl Prioritize {
                             }
                             (eos, len)
                         });
+                    if eos {
+                        if let Some(cap) = &self.send_cap {
+                            cap.release(&mut stream);
+                        }
+                    }
 
                     Frame::Data(frame.map(|buf| Prioritized {
                         inner: buf.take(len),

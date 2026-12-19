@@ -95,7 +95,7 @@ pub(crate) struct Config {
     pub stream_boost: WindowSize,
     pub peer_sized_data_frames: bool,
     pub receive_autotune: Option<crate::ReceiveAutotune>,
-    pub send_cap: Option<WindowSize>,
+    pub send_cap: Option<(WindowSize, Option<WindowSize>)>,
     pub settings_sent: tokio::time::Instant,
 }
 

@@ -427,7 +427,7 @@ const FLOOR: u32 = 256 * 1024;
 fn serve_capped_downloads(io: DuplexStream, body: usize) {
     tokio::spawn(async move {
         let mut server = server::Builder::new()
-            .send_cap(FLOOR)
+            .send_cap(FLOOR, None)
             .handshake::<_, Bytes>(io)
             .await
             .unwrap();
@@ -555,7 +555,7 @@ async fn a_capped_download_whose_credit_queues_behind_an_upload_still_grows_its_
     let io = link.server;
     tokio::spawn(async move {
         let mut server = server::Builder::new()
-            .send_cap(FLOOR)
+            .send_cap(FLOOR, None)
             .initial_window_size(256 * 1024)
             .initial_connection_window_size(MIB as u32)
             .handshake::<_, Bytes>(io)
@@ -636,7 +636,7 @@ async fn a_capped_download_fills_the_link_again_after_its_round_trip_rises() {
     tokio::spawn(async move {
         let autotune = ReceiveAutotune::new(16 * MIB as u32, GrowthBudget::new(16 * MIB));
         let mut server = server::Builder::new()
-            .send_cap(FLOOR)
+            .send_cap(FLOOR, None)
             .receive_autotune(autotune)
             .handshake::<_, Bytes>(io)
             .await
@@ -675,4 +675,99 @@ async fn a_long_download_keeps_its_queue_within_half_a_round_trip() {
     );
     let rate = reader.await.unwrap() / PERIOD.as_millis() as usize;
     assert!(rate >= RATE * 9 / 10, "{rate} bytes/ms of {RATE}");
+}
+
+async fn send_whole_body(mut send: crate::SendStream<Bytes>, mut left: usize) {
+    while left > 0 {
+        send.reserve_capacity(left.min(4 * CHUNK));
+        let Some(Ok(capacity)) = std::future::poll_fn(|cx| send.poll_capacity(cx)).await else {
+            return;
+        };
+        let n = capacity.min(left);
+        left -= n;
+        if send.send_data(Bytes::from(vec![7; n]), left == 0).is_err() {
+            return;
+        }
+    }
+}
+
+fn serve_budgeted_downloads(io: DuplexStream, growth: usize, body: usize) {
+    tokio::spawn(async move {
+        let mut server = server::Builder::new()
+            .send_cap(FLOOR, Some(growth as u32))
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        while let Some(Ok((_, mut respond))) = server.accept().await {
+            let send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            tokio::spawn(send_whole_body(send, body));
+        }
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn capped_downloads_that_stop_hold_their_floors_and_the_growth_budget() {
+    const STREAMS: usize = 8;
+    const GROWTH: usize = 256 * 1024;
+    let link = link(64 * 1024, Duration::from_millis(10));
+    serve_budgeted_downloads(link.server, GROWTH, usize::MAX);
+    let sender = xnet_client(link.client).await;
+    let mut readers = Vec::new();
+    for _ in 0..STREAMS {
+        let mut body = open(&sender).await;
+        readers.push(tokio::spawn(async move {
+            read(&mut body, 8 * MIB).await;
+            body
+        }));
+    }
+    let mut stopped = Vec::new();
+    for reader in readers {
+        stopped.push(reader.await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let held: usize = stopped
+        .iter_mut()
+        .map(|body| body.flow_control().used_capacity())
+        .sum();
+    assert!(held >= STREAMS * FLOOR as usize, "{held} bytes held");
+    assert!(
+        held <= STREAMS * FLOOR as usize + GROWTH,
+        "{held} bytes held past {STREAMS} floors and the budget"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_capped_download_that_ended_returns_its_growth_to_the_next() {
+    const RATE: usize = 64 * 1024;
+    const BODY: usize = 32 * MIB;
+    let link = link(RATE, Duration::from_millis(10));
+    serve_budgeted_downloads(link.server, 2 * MIB, BODY);
+    let sender = xnet_client(link.client).await;
+    for _ in 0..3 {
+        let mut body = open(&sender).await;
+        let start = Instant::now();
+        read(&mut body, BODY).await;
+        let ideal = Duration::from_millis((BODY / RATE) as u64);
+        assert!(start.elapsed() < ideal * 5 / 4, "{:?}", start.elapsed());
+        let end = tokio::time::timeout(Duration::from_secs(5), body.data());
+        assert!(end.await.expect("no END_STREAM").is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_capped_download_the_client_cancels_returns_its_growth_to_the_next() {
+    const RATE: usize = 64 * 1024;
+    const BODY: usize = 32 * MIB;
+    let link = link(RATE, Duration::from_millis(10));
+    serve_budgeted_downloads(link.server, 2 * MIB, usize::MAX);
+    let sender = xnet_client(link.client).await;
+    for _ in 0..3 {
+        let mut body = open(&sender).await;
+        let start = Instant::now();
+        read(&mut body, BODY).await;
+        let ideal = Duration::from_millis((BODY / RATE) as u64);
+        assert!(start.elapsed() < ideal * 5 / 4, "{:?}", start.elapsed());
+    }
 }

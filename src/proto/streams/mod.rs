@@ -100,7 +100,7 @@ pub struct Config {
 
     pub receive_autotune: Option<crate::ReceiveAutotune>,
 
-    pub send_cap: Option<WindowSize>,
+    pub send_cap: Option<(WindowSize, Option<WindowSize>)>,
 }
 
 trait DebugStructExt<'a, 'b> {

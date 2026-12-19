@@ -635,11 +635,12 @@ watch, so nothing parses the byte stream a second time.
 ## 25. Send cap per stream (XHTTP `h2Flow` behind REALITY)
 
 - `server.rs` (`Builder::send_cap`), `proto/streams/autotune.rs`
-  (`SendCap`), `proto/streams/prioritize.rs` (`try_assign_capacity`,
-  `pop_frame`, `recv_stream_window_update`, `drop_send_cap`, `rtt_probed`),
+  (`SendCap`, its growth budget), `proto/streams/prioritize.rs` (`try_assign_capacity`,
+  `pop_frame`, `recv_stream_window_update`, `reclaim_all_capacity`,
+  `drop_send_cap`, `rtt_probed`),
   `proto/streams/send.rs` (`apply_remote_settings`),
-  `proto/streams/stream.rs` (`send_unacked`, `send_cap`, `send_model`,
-  `send_paid`, `send_limited`).
+  `proto/streams/stream.rs` (`send_unacked`, `send_cap`, `send_growth`,
+  `send_model`, `send_paid`, `send_limited`).
 - What: a stream's DATA the client has not credited (sent less the stream
   WINDOW_UPDATEs, a signed count: credit past what was sent, a window the
   client grew, lets as much more go) stays within the stream's cap as well
@@ -658,8 +659,17 @@ watch, so nothing parses the byte stream a second time.
   the last doubling, before it has stopped rising for three rounds) and
   the loop is within eight least round trips; the cap falls back to the
   model when the credit rate halves. A stream whose reader stops keeps
-  what it was sent, no more than its cap; nothing is shared between
-  streams.
+  what it was sent, no more than its cap.
+- Growth budget: `send_cap(floor, Some(growth))` takes what each stream's
+  cap grows above `floor` from `growth` bytes per connection (a
+  `GrowthBudget`, as section 24's), and gives it back as the cap falls,
+  when the stream's END_STREAM is written and when it is reset; the
+  streams still open on a connection then hold no more than one `floor`
+  each plus `growth` uncredited, and every stream keeps its floor, so
+  streams whose readers stopped never stall the others. Without it a cap
+  grows as far as its credit rate takes it (8 downloads read at 64 KiB/ms
+  and then stopped held 18 MiB; with a 256 KiB budget 2.25 MiB). XHTTP's
+  `maxConnectionSendWindow` sets it.
 - Off for a client whose SETTINGS carry SETTINGS_HEADER_TABLE_SIZE:
   Chromium and Firefox (and ferrum's client receiving as them, section 23)
   send 65536 and credit a stream only once half its window, or 4 MiB, is
@@ -682,7 +692,9 @@ watch, so nothing parses the byte stream a second time.
   withholds credit never stalls, a Chromium-crediting client with a header
   table completes and one without stalls at the floor, a capped download
   carries the link again within 15 s of its round trip going from 20 to
-  100 ms), xray-xhttp
+  100 ms, stopped downloads hold their floors and the growth budget, and a
+  download that ended or was cancelled gives its growth to the next),
+  xray-xhttp
   `listener::tests::an_h2_flow_server_behind_reality_caps_what_stopped_downloads_hold`
   and `a_client_crediting_at_half_its_window_downloads_from_a_capped_server`.
 
