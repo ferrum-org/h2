@@ -32,7 +32,7 @@ pub(super) struct Send {
     init_window_sz: WindowSize,
 
     /// Prioritization layer
-    prioritize: Prioritize,
+    pub(super) prioritize: Prioritize,
 
     is_push_enabled: bool,
 
@@ -626,6 +626,10 @@ impl Send {
 
         if let Some(val) = settings.is_push_enabled() {
             self.is_push_enabled = val
+        }
+
+        if settings.header_table_size().is_some() {
+            self.prioritize.drop_send_cap(store);
         }
 
         Ok(())

@@ -131,6 +131,9 @@ pub mod ext;
 pub mod server;
 mod share;
 
+#[cfg(test)]
+mod autotune_tests;
+
 #[cfg(fuzzing)]
 #[cfg_attr(feature = "unstable", allow(missing_docs))]
 pub mod fuzz_bridge;
@@ -185,10 +188,134 @@ pub struct BrowserReceive {
     pub header_list: Option<u32>,
 }
 
+/// XRAY PATCH (section 24): receive windows that grow per stream as the
+/// stream earns it, from a [`GrowthBudget`], up to `max_window`.
+#[derive(Clone, Debug)]
+pub struct ReceiveAutotune {
+    max_window: u32,
+    budget: GrowthBudget,
+    ping_payload: [u8; 8],
+    ping_gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl ReceiveAutotune {
+    /// Streams grow up to `max_window` bytes, their growth above the
+    /// initial window taken from `budget`.
+    pub fn new(max_window: u32, budget: GrowthBudget) -> Self {
+        assert!(max_window <= proto::MAX_WINDOW_SIZE);
+        ReceiveAutotune {
+            max_window,
+            budget,
+            ping_payload: proto::GRPC_BDP_PING,
+            ping_gate: None,
+        }
+    }
+
+    /// The RTT PING carries `payload` instead of grpc-go's BDP payload.
+    pub fn rtt_ping_payload(mut self, payload: [u8; 8]) -> Self {
+        self.ping_payload = payload;
+        self
+    }
+
+    /// No RTT PING goes out until `gate` is true.
+    pub fn rtt_ping_after(mut self, gate: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.ping_gate = Some(gate);
+        self
+    }
+
+    pub(crate) fn max_window(&self) -> u32 {
+        self.max_window
+    }
+
+    pub(crate) fn budget(&self) -> &GrowthBudget {
+        &self.budget
+    }
+
+    pub(crate) fn ping_payload(&self) -> [u8; 8] {
+        self.ping_payload
+    }
+
+    pub(crate) fn ping_gate(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.ping_gate.clone()
+    }
+}
+
+/// XRAY PATCH (section 24): bytes of receive window growth, shared by the
+/// connections given clones of it.
+#[derive(Clone, Debug)]
+pub struct GrowthBudget(std::sync::Arc<GrowthPool>);
+
+#[derive(Debug)]
+struct GrowthPool {
+    size: usize,
+    free: std::sync::atomic::AtomicUsize,
+}
+
+impl GrowthBudget {
+    /// A budget of `bytes`.
+    pub fn new(bytes: usize) -> Self {
+        GrowthBudget(std::sync::Arc::new(GrowthPool {
+            size: bytes,
+            free: std::sync::atomic::AtomicUsize::new(bytes),
+        }))
+    }
+
+    /// Bytes not lent to any stream.
+    pub fn available(&self) -> usize {
+        self.0.free.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn size(&self) -> usize {
+        self.0.size
+    }
+
+    pub(crate) fn take(&self, want: usize) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut free = self.0.free.load(Relaxed);
+        loop {
+            let got = free.min(want);
+            match self
+                .0
+                .free
+                .compare_exchange_weak(free, free - got, Relaxed, Relaxed)
+            {
+                Ok(_) => return got,
+                Err(actual) => free = actual,
+            }
+        }
+    }
+
+    pub(crate) fn put(&self, bytes: usize) {
+        self.0
+            .free
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 std::thread_local! {
     static WINDOW_UPDATES: std::cell::Cell<Refresh> = const { std::cell::Cell::new(Refresh::Half) };
     static BROWSER: std::cell::Cell<Option<BrowserReceive>> = const { std::cell::Cell::new(None) };
     static CONN_ON_RECEIVE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static AUTOTUNE: std::cell::RefCell<Option<ReceiveAutotune>> = const { std::cell::RefCell::new(None) };
+}
+
+/// XRAY PATCH (section 24): runs `f` with every `client::Builder` and
+/// `server::Builder` it creates on this thread defaulting to
+/// [`server::Builder::receive_autotune`] `autotune`. For stacks such as
+/// hyper that build h2 themselves.
+pub fn with_receive_autotune<R>(autotune: ReceiveAutotune, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<ReceiveAutotune>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            AUTOTUNE.with(|a| *a.borrow_mut() = self.0.take());
+        }
+    }
+    let _reset = Reset(AUTOTUNE.with(|a| a.borrow_mut().replace(autotune)));
+    f()
+}
+
+pub(crate) fn receive_autotune_default() -> Option<ReceiveAutotune> {
+    AUTOTUNE.with(|a| a.borrow().clone())
 }
 
 fn with_window_updates<R>(refresh: Refresh, f: impl FnOnce() -> R) -> R {

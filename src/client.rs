@@ -147,7 +147,6 @@ use http::{uri, HeaderMap, Method, Request, Response, Version};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::AtomicUsize;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -364,6 +363,8 @@ pub struct Builder {
 
     /// XRAY PATCH: DATA frames sized by the peer's limit, not a TLS record.
     peer_sized_data_frames: bool,
+
+    receive_autotune: Option<crate::ReceiveAutotune>,
 
     /// XRAY PATCH: the request pseudo-header order.
     pseudo_header_order: PseudoHeaderOrder,
@@ -701,6 +702,7 @@ impl Builder {
             connection_window_on_receive: crate::connection_window_on_receive_default(),
             browser: crate::browser_default(),
             peer_sized_data_frames: false,
+            receive_autotune: crate::receive_autotune_default(),
             pseudo_header_order: Default::default(),
             headers_priority: None,
         }
@@ -1226,6 +1228,16 @@ impl Builder {
         self
     }
 
+    /// XRAY PATCH (section 24): each stream's receive window starts at the
+    /// initial window and follows, by stream WINDOW_UPDATE only, what the
+    /// stream reads per least round trip; growth comes from the autotune's
+    /// budget and goes back as the stream stops using it or closes.
+    /// Defaults to [`crate::with_receive_autotune`].
+    pub fn receive_autotune(&mut self, autotune: crate::ReceiveAutotune) -> &mut Self {
+        self.receive_autotune = Some(autotune);
+        self
+    }
+
     /// XRAY PATCH: DATA frames up to the peer's `SETTINGS_MAX_FRAME_SIZE`,
     /// like upstream h2 and Go's x/net, instead of one 16 KiB TLS record
     /// each (XRAY-PATCH §8). Off by default.
@@ -1456,6 +1468,7 @@ where
         codec
             .buffer(settings.into())
             .expect("invalid SETTINGS frame");
+        let settings_sent = tokio::time::Instant::now();
 
         let inner = proto::Connection::new(
             codec,
@@ -1473,6 +1486,9 @@ where
                 connection_window_on_receive: builder.connection_window_on_receive,
                 stream_boost: builder.browser.map_or(0, |b| b.stream_boost),
                 peer_sized_data_frames: builder.peer_sized_data_frames,
+                receive_autotune: builder.receive_autotune.clone(),
+                send_cap: None,
+                settings_sent,
             },
         );
         let send_request = SendRequest {
@@ -1511,16 +1527,6 @@ where
         self.inner.set_target_window_size(size);
     }
 
-    /// XRAY PATCH (§18): grow stream receive windows above the initial
-    /// window, up to `max_window`, only with credit taken from `pool` (bytes,
-    /// shared by every connection given it). A stream whose reader keeps up
-    /// borrows; one that lags or is dropped returns its growth. Calling it
-    /// again changes `max_window` for later growth.
-    pub fn set_stream_window_growth(&mut self, pool: &'static AtomicUsize, max_window: u32) {
-        assert!(max_window <= proto::MAX_WINDOW_SIZE);
-        self.inner.streams().set_stream_window_growth(pool, max_window);
-    }
-
     /// Set a new `INITIAL_WINDOW_SIZE` setting (in octets) for stream-level
     /// flow control for received data.
     ///
@@ -1538,6 +1544,13 @@ where
         assert!(size <= proto::MAX_WINDOW_SIZE);
         self.inner.set_initial_window_size(size)?;
         Ok(())
+    }
+
+    /// XRAY PATCH: calls `observer` with each GOAWAY the server sends, as it
+    /// arrives (grpc-go's client backs off on `too_many_pings`).
+    #[cfg(feature = "unstable")]
+    pub fn set_go_away_observer(&mut self, observer: impl Fn(Reason, &Bytes) + Send + 'static) {
+        self.inner.set_go_away_observer(Box::new(observer));
     }
 
     /// Queue an immediate GOAWAY with debug data and fail active streams.

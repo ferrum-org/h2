@@ -148,6 +148,7 @@ use tracing::instrument::{Instrument, Instrumented};
 pub struct Handshake<T, B: Buf = Bytes> {
     /// The config to pass to Connection::new after handshake succeeds.
     builder: Builder,
+    settings_sent: tokio::time::Instant,
     /// The current state of the handshake.
     state: Handshaking<T, B>,
     /// Span tracking the handshake
@@ -274,6 +275,10 @@ pub struct Builder {
 
     /// XRAY PATCH: DATA frames sized by the peer's limit, not a TLS record.
     peer_sized_data_frames: bool,
+
+    receive_autotune: Option<crate::ReceiveAutotune>,
+
+    send_cap: Option<(u32, Option<u32>)>,
 
     unadvertised_header_list_size: Option<u32>,
 }
@@ -436,6 +441,7 @@ where
         codec
             .buffer(builder.settings.clone().into())
             .expect("invalid SETTINGS frame");
+        let settings_sent = tokio::time::Instant::now();
 
         if let Some(incr) = builder
             .initial_target_connection_window_size
@@ -454,6 +460,7 @@ where
 
         Handshake {
             builder,
+            settings_sent,
             state,
             span,
         }
@@ -601,10 +608,17 @@ where
         self.connection.go_away_gracefully();
     }
 
-    /// Observe peer non-ACK PINGs after preceding frames updated stream state.
+    /// Observe peer non-ACK PINGs after preceding frames updated stream
+    /// state: the protocol-active stream count, and whether this side sent
+    /// DATA or HEADERS since the previous PING it received.
     #[cfg(feature = "unstable")]
-    pub fn set_ping_observer(&mut self, observer: impl Fn(usize) + Send + 'static) {
+    pub fn set_ping_observer(&mut self, observer: impl Fn(usize, bool) + Send + 'static) {
         self.connection.set_ping_observer(Box::new(observer));
+    }
+
+    /// XRAY PATCH: whether the client's first SETTINGS arrived.
+    pub fn has_received_settings(&self) -> bool {
+        self.connection.has_received_settings()
     }
 
     /// Takes a `PingPong` instance from the connection.
@@ -723,6 +737,8 @@ impl Builder {
             window_updates: crate::window_updates_default(),
             connection_window_on_receive: 0,
             peer_sized_data_frames: false,
+            receive_autotune: crate::receive_autotune_default(),
+            send_cap: None,
             unadvertised_header_list_size: None,
         }
     }
@@ -1141,6 +1157,26 @@ impl Builder {
     /// default.
     pub fn connection_window_on_receive(&mut self, enabled: bool) -> &mut Self {
         self.connection_window_on_receive = if enabled { u64::MAX } else { 0 };
+        self
+    }
+
+    /// XRAY PATCH (section 24): each stream's receive window starts at the
+    /// initial window and follows, by stream WINDOW_UPDATE only, what the
+    /// stream reads per least round trip; growth comes from the autotune's
+    /// budget and goes back as the stream stops using it or closes.
+    /// Defaults to [`crate::with_receive_autotune`].
+    pub fn receive_autotune(&mut self, autotune: crate::ReceiveAutotune) -> &mut Self {
+        self.receive_autotune = Some(autotune);
+        self
+    }
+
+    /// XRAY PATCH (section 25): a stream sends no more than `floor` bytes
+    /// the client has not credited, or more as the client credits faster,
+    /// taking what it grows above `floor` from a budget of `growth` bytes
+    /// per connection when one is given; off for a client whose SETTINGS
+    /// carry a header table size.
+    pub fn send_cap(&mut self, floor: u32, growth: Option<u32>) -> &mut Self {
+        self.send_cap = Some((floor, growth));
         self
     }
 
@@ -1656,11 +1692,12 @@ where
                             settings: self.builder.settings.clone(),
                             data_frame_budget: self.builder.data_frame_budget,
                             window_updates: self.builder.window_updates,
-                            connection_window_on_receive: self
-                                .builder
-                                .connection_window_on_receive,
+                            connection_window_on_receive: self.builder.connection_window_on_receive,
                             stream_boost: 0,
                             peer_sized_data_frames: self.builder.peer_sized_data_frames,
+                            receive_autotune: self.builder.receive_autotune.clone(),
+                            send_cap: self.builder.send_cap,
+                            settings_sent: self.settings_sent,
                         },
                     );
 

@@ -1,0 +1,483 @@
+use super::store;
+use crate::proto::{WindowSize, MAX_WINDOW_SIZE};
+use crate::{GrowthBudget, ReceiveAutotune};
+
+use std::time::Duration;
+use tokio::time::Instant;
+
+const RTT_FLOOR: Duration = Duration::from_millis(1);
+const RTT_PROBE_AFTER: Duration = Duration::from_secs(10);
+const RATE_ROUNDS: usize = 6;
+const FLAT_ROUNDS: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Gain(u64, u64);
+
+const STARTUP_GAIN: Gain = Gain(4, 1);
+const STEADY_GAIN: Gain = Gain(5, 4);
+const SEND_GAIN: Gain = Gain(2, 1);
+const LONGEST_CREDIT_LOOP: Gain = Gain(8, 1);
+
+#[derive(Debug, Default)]
+pub(super) struct PathModel {
+    round_start: Option<Instant>,
+    round_bytes: u64,
+    round_held: WindowSize,
+    held: WindowSize,
+    rates: [u64; RATE_ROUNDS],
+    next: usize,
+    full_rate: u64,
+    flat_rounds: u8,
+    full: bool,
+}
+
+impl PathModel {
+    pub(super) fn begin(&mut self, now: Instant) {
+        self.round_start.get_or_insert(now);
+    }
+
+    fn deliver(
+        &mut self,
+        bytes: WindowSize,
+        held: WindowSize,
+        now: Instant,
+        rtt: Duration,
+    ) -> Option<u64> {
+        let start = *self.round_start.get_or_insert(now);
+        self.round_bytes += u64::from(bytes);
+        self.round_held = self.round_held.max(held);
+        let elapsed = now.saturating_duration_since(start);
+        if elapsed < rtt {
+            return None;
+        }
+        let rate = u128::from(self.round_bytes) * 1_000_000_000 / elapsed.as_nanos().max(1);
+        self.rates[self.next] = rate.min(u128::from(u64::MAX)) as u64;
+        self.next = (self.next + 1) % RATE_ROUNDS;
+        self.round_start = Some(now);
+        self.round_bytes = 0;
+        self.held = std::mem::take(&mut self.round_held);
+        let max = self.max_rate();
+        if !self.full {
+            if max > self.full_rate.saturating_add(self.full_rate / 4) {
+                self.full_rate = max;
+                self.flat_rounds = 0;
+            } else {
+                self.flat_rounds += 1;
+                self.full = self.flat_rounds >= FLAT_ROUNDS;
+            }
+        }
+        Some(max)
+    }
+
+    fn max_rate(&self) -> u64 {
+        self.rates.iter().copied().max().unwrap_or(0)
+    }
+
+    fn gain(&self) -> Gain {
+        match self.full {
+            true => STEADY_GAIN,
+            false => STARTUP_GAIN,
+        }
+    }
+}
+
+fn window_for(rate: u64, rtt: Duration, Gain(num, den): Gain) -> WindowSize {
+    let bytes =
+        u128::from(rate) * rtt.as_nanos() / 1_000_000_000 * u128::from(num) / u128::from(den);
+    bytes.min(u128::from(MAX_WINDOW_SIZE)) as WindowSize
+}
+
+#[derive(Debug, Default)]
+pub(super) struct MinRtt {
+    min: Option<Duration>,
+    confirmed: Option<Instant>,
+}
+
+impl MinRtt {
+    pub(super) fn sample(&mut self, rtt: Duration, now: Instant) {
+        let min = self.min.map_or(rtt, |min| min.min(rtt));
+        if rtt <= min + min / 8 {
+            self.confirmed = Some(now);
+        }
+        self.min = Some(min);
+    }
+
+    pub(super) fn probed(&mut self, rtt: Duration, now: Instant) {
+        self.min = Some(rtt);
+        self.confirmed = Some(now);
+    }
+
+    pub(super) fn probe_due(&self, now: Instant) -> bool {
+        self.confirmed.map_or(false, |at| {
+            now.saturating_duration_since(at) >= RTT_PROBE_AFTER
+        })
+    }
+
+    fn min(&self) -> Option<Duration> {
+        self.min.map(|rtt| rtt.max(RTT_FLOOR))
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Autotune {
+    max_window: WindowSize,
+    budget: GrowthBudget,
+    held: usize,
+    rtt: MinRtt,
+    connection: PathModel,
+}
+
+impl Autotune {
+    pub(super) fn new(config: &ReceiveAutotune) -> Self {
+        Autotune {
+            max_window: config.max_window(),
+            budget: config.budget().clone(),
+            held: 0,
+            rtt: MinRtt::default(),
+            connection: PathModel::default(),
+        }
+    }
+
+    pub(super) fn rtt_sample(&mut self, rtt: Duration, now: Instant) {
+        self.rtt.sample(rtt, now);
+    }
+
+    pub(super) fn rtt_probed(&mut self, rtt: Duration, now: Instant) {
+        self.rtt.probed(rtt, now);
+    }
+
+    pub(super) fn rtt_probe_due(&self, now: Instant) -> bool {
+        self.rtt.probe_due(now)
+    }
+
+    pub(super) fn stream_growth(
+        &self,
+        model: &mut PathModel,
+        initial: WindowSize,
+        (read, unclaimed): (WindowSize, WindowSize),
+        now: Instant,
+    ) -> Option<WindowSize> {
+        let rtt = self.rtt.min()?;
+        let rate = model.deliver(read, unclaimed, now, rtt)?;
+        let window = window_for(rate, rtt, model.gain()).saturating_add(model.held);
+        let room = self.max_window.saturating_sub(initial);
+        Some(window.saturating_sub(initial).min(room))
+    }
+
+    pub(super) fn connection_window(
+        &mut self,
+        credited: WindowSize,
+        now: Instant,
+    ) -> Option<WindowSize> {
+        let rtt = self.rtt.min()?;
+        let rate = self.connection.deliver(credited, 0, now, rtt)?;
+        Some(window_for(rate, rtt, STARTUP_GAIN).min(self.connection_limit()))
+    }
+
+    pub(super) fn grow(&mut self, want: WindowSize) -> WindowSize {
+        let got = self.budget.take(want as usize);
+        self.held += got;
+        got as WindowSize
+    }
+
+    pub(super) fn give_back(&mut self, bytes: WindowSize) {
+        self.held -= bytes as usize;
+        self.budget.put(bytes as usize);
+    }
+
+    fn connection_limit(&self) -> WindowSize {
+        let limit = (self.max_window as usize).saturating_add(self.budget.size());
+        limit.min(MAX_WINDOW_SIZE as usize) as WindowSize
+    }
+}
+
+impl Drop for Autotune {
+    fn drop(&mut self) {
+        self.budget.put(self.held);
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct SendCap {
+    floor: WindowSize,
+    budget: Option<GrowthBudget>,
+    rtt: MinRtt,
+}
+
+impl SendCap {
+    pub(super) fn new(floor: WindowSize, growth: Option<WindowSize>) -> Self {
+        SendCap {
+            floor,
+            budget: growth.map(|bytes| GrowthBudget::new(bytes as usize)),
+            rtt: MinRtt::default(),
+        }
+    }
+
+    fn cap(&self, stream: &store::Ptr) -> WindowSize {
+        match self.budget {
+            Some(_) => self.floor.saturating_add(stream.send_growth),
+            None => self.floor.max(stream.send_cap),
+        }
+    }
+
+    fn fund(&self, stream: &mut store::Ptr) {
+        let Some(budget) = &self.budget else {
+            return;
+        };
+        let want = stream.send_cap.saturating_sub(self.floor);
+        if want > stream.send_growth {
+            stream.send_growth += budget.take((want - stream.send_growth) as usize) as WindowSize;
+        } else {
+            budget.put((stream.send_growth - want) as usize);
+            stream.send_growth = want;
+        }
+    }
+
+    pub(super) fn release(&self, stream: &mut store::Ptr) {
+        if let Some(budget) = &self.budget {
+            budget.put(std::mem::take(&mut stream.send_growth) as usize);
+        }
+    }
+
+    pub(super) fn rtt_sample(&mut self, rtt: Duration, now: Instant) {
+        self.rtt.sample(rtt, now);
+    }
+
+    pub(super) fn rtt_probed(&mut self, rtt: Duration, now: Instant) {
+        self.rtt.probed(rtt, now);
+    }
+
+    pub(super) fn rtt_probe_due(&self, now: Instant) -> bool {
+        self.rtt.probe_due(now)
+    }
+
+    pub(super) fn room(&self, stream: &store::Ptr) -> WindowSize {
+        let cap = i64::from(self.cap(stream));
+        let assigned = i64::from(stream.send_flow.available().as_size());
+        (cap - stream.send_unacked - assigned).clamp(0, i64::from(MAX_WINDOW_SIZE)) as WindowSize
+    }
+
+    pub(super) fn sent(&self, stream: &mut store::Ptr, len: WindowSize, now: Instant) {
+        stream.send_unacked += i64::from(len);
+        stream.send_model.begin(now);
+    }
+
+    pub(super) fn credited(&self, stream: &mut store::Ptr, credit: WindowSize, now: Instant) {
+        let acked = i64::from(credit).min(stream.send_unacked.max(0)) as WindowSize;
+        stream.send_unacked -= i64::from(credit);
+        let Some(rtt) = self.rtt.min() else {
+            return;
+        };
+        let Some(rate) = stream.send_model.deliver(acked, 0, now, rtt) else {
+            return;
+        };
+        let model = window_for(rate, rtt, SEND_GAIN);
+        let cap = self.cap(stream);
+        let limited = std::mem::take(&mut stream.send_limited)
+            && !stream.send_model.full
+            && model < cap
+            && window_for(rate, rtt, LONGEST_CREDIT_LOOP) >= cap;
+        if rate < stream.send_paid / 2 {
+            stream.send_cap = model;
+            stream.send_paid = rate;
+        } else if limited && rate >= stream.send_paid.saturating_add(stream.send_paid / 4) {
+            let doubled = cap.saturating_mul(2);
+            stream.send_cap = model.max(doubled.min(MAX_WINDOW_SIZE));
+            stream.send_paid = rate;
+        } else {
+            stream.send_cap = stream.send_cap.max(model);
+        }
+        self.fund(stream);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RTT: Duration = Duration::from_millis(50);
+
+    fn autotune(max: WindowSize, budget: &GrowthBudget) -> Autotune {
+        let mut tune = Autotune::new(&ReceiveAutotune::new(max, budget.clone()));
+        tune.rtt_sample(RTT, Instant::now());
+        tune
+    }
+
+    #[test]
+    fn a_round_lasts_a_min_rtt_and_the_window_holds_four_rounds_until_the_rate_stops_rising() {
+        let budget = GrowthBudget::new(1 << 30);
+        let tune = autotune(1 << 30, &budget);
+        let mut model = PathModel::default();
+        let mut now = Instant::now();
+        model.begin(now);
+        assert_eq!(tune.stream_growth(&mut model, 65535, (65535, 0), now), None);
+        now += RTT - Duration::from_millis(1);
+        assert_eq!(tune.stream_growth(&mut model, 65535, (1, 0), now), None);
+        now += Duration::from_millis(1);
+        let grown = tune.stream_growth(&mut model, 65535, (0, 0), now);
+        assert_eq!(grown, Some(4 * 65536 - 65535));
+        for _ in 1..FLAT_ROUNDS {
+            now += RTT;
+            let window = tune
+                .stream_growth(&mut model, 65535, (65536, 0), now)
+                .unwrap()
+                + 65535;
+            assert!(window >= 2 * 65535, "{window}");
+        }
+        now += RTT;
+        let steady = tune
+            .stream_growth(&mut model, 65535, (65536, 0), now)
+            .unwrap()
+            + 65535;
+        assert_eq!(steady, 65536 * 5 / 4);
+    }
+
+    #[test]
+    fn a_rate_that_keeps_rising_keeps_the_startup_gain() {
+        let budget = GrowthBudget::new(1 << 30);
+        let tune = autotune(1 << 30, &budget);
+        let mut model = PathModel::default();
+        let mut now = Instant::now();
+        model.begin(now);
+        let mut read = 65536;
+        for _ in 0..5 {
+            now += RTT;
+            let window = tune
+                .stream_growth(&mut model, 65535, (read, 0), now)
+                .unwrap()
+                + 65535;
+            assert_eq!(window, read * 4);
+            read = window;
+        }
+    }
+
+    #[test]
+    fn a_slow_or_idle_reader_wants_no_growth_once_its_fast_rounds_age_out() {
+        let budget = GrowthBudget::new(1 << 30);
+        let tune = autotune(1 << 30, &budget);
+        let mut model = PathModel::default();
+        let mut now = Instant::now();
+        model.begin(now);
+        now += RTT;
+        assert!(
+            tune.stream_growth(&mut model, 65535, (1 << 20, 0), now)
+                .unwrap()
+                > 0
+        );
+        for _ in 0..RATE_ROUNDS - 1 {
+            now += RTT * 20;
+            assert!(
+                tune.stream_growth(&mut model, 65535, (100, 0), now)
+                    .unwrap()
+                    > 0
+            );
+        }
+        now += RTT * 20;
+        assert_eq!(
+            tune.stream_growth(&mut model, 65535, (100, 0), now),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn credit_the_reader_holds_back_is_added_to_the_window() {
+        let budget = GrowthBudget::new(1 << 30);
+        let tune = autotune(1 << 30, &budget);
+        let mut model = PathModel::default();
+        let mut now = Instant::now();
+        model.begin(now);
+        assert_eq!(
+            tune.stream_growth(&mut model, 65535, (30_000, 30_000), now),
+            None
+        );
+        now += RTT;
+        let window = tune
+            .stream_growth(&mut model, 65535, (35_536, 5_000), now)
+            .unwrap()
+            + 65535;
+        assert_eq!(window, 4 * 65536 + 30_000);
+    }
+
+    #[test]
+    fn without_an_rtt_nothing_grows() {
+        let budget = GrowthBudget::new(1 << 20);
+        let tune = Autotune::new(&ReceiveAutotune::new(1 << 20, budget));
+        let now = Instant::now();
+        let mut model = PathModel::default();
+        model.begin(now);
+        let later = now + Duration::from_secs(1);
+        assert_eq!(
+            tune.stream_growth(&mut model, 65535, (65535, 0), later),
+            None
+        );
+    }
+
+    #[test]
+    fn growth_stops_at_the_maximum_window() {
+        let budget = GrowthBudget::new(1 << 30);
+        let tune = autotune(300_000, &budget);
+        let mut model = PathModel::default();
+        let now = Instant::now();
+        model.begin(now);
+        let grown = tune.stream_growth(&mut model, 65535, (1 << 24, 0), now + RTT);
+        assert_eq!(grown, Some(300_000 - 65535));
+    }
+
+    #[test]
+    fn the_min_rtt_falls_with_any_sample_and_rises_only_by_a_probe() {
+        let mut rtt = MinRtt::default();
+        let start = Instant::now();
+        assert!(!rtt.probe_due(start + RTT_PROBE_AFTER * 10));
+        rtt.sample(RTT * 2, start);
+        rtt.sample(RTT, start + Duration::from_secs(1));
+        assert_eq!(rtt.min(), Some(RTT));
+        rtt.sample(RTT * 6, start + Duration::from_secs(2));
+        assert_eq!(rtt.min(), Some(RTT));
+        rtt.probed(RTT * 6, start + Duration::from_secs(3));
+        assert_eq!(rtt.min(), Some(RTT * 6));
+        rtt.sample(RTT * 3, start + Duration::from_secs(4));
+        assert_eq!(rtt.min(), Some(RTT * 3));
+        rtt.sample(Duration::from_micros(30), start + Duration::from_secs(5));
+        assert_eq!(rtt.min(), Some(RTT_FLOOR));
+    }
+
+    #[test]
+    fn a_probe_is_due_once_no_sample_came_near_the_min_for_a_while() {
+        let mut rtt = MinRtt::default();
+        let start = Instant::now();
+        rtt.sample(RTT, start);
+        rtt.sample(RTT * 9 / 8, start + RTT_PROBE_AFTER / 2);
+        let confirmed = start + RTT_PROBE_AFTER / 2;
+        for i in 1..20 {
+            rtt.sample(RTT * 5 / 4, confirmed + Duration::from_millis(500 * i));
+        }
+        assert!(!rtt.probe_due(confirmed + RTT_PROBE_AFTER - Duration::from_millis(1)));
+        assert!(rtt.probe_due(confirmed + RTT_PROBE_AFTER));
+        rtt.probed(RTT * 5 / 4, confirmed + RTT_PROBE_AFTER);
+        assert!(!rtt.probe_due(confirmed + RTT_PROBE_AFTER * 2 - Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn growth_comes_from_the_budget_and_returns_on_drop() {
+        let budget = GrowthBudget::new(200_000);
+        let mut tune = autotune(1 << 20, &budget);
+        assert_eq!(tune.grow(150_000), 150_000);
+        assert_eq!(tune.grow(150_000), 50_000);
+        assert_eq!(budget.available(), 0);
+        tune.give_back(1000);
+        assert_eq!(budget.available(), 1000);
+        drop(tune);
+        assert_eq!(budget.available(), 200_000);
+    }
+
+    #[test]
+    fn the_connection_window_holds_four_rounds_up_to_the_maximum_and_budget() {
+        let budget = GrowthBudget::new(1 << 20);
+        let mut tune = autotune(1 << 20, &budget);
+        let now = Instant::now();
+        tune.connection.begin(now);
+        assert_eq!(tune.connection_window(500_000, now + RTT), Some(2_000_000));
+        let flood = tune.connection_window(1 << 30, now + RTT * 2);
+        assert_eq!(flood, Some(2 << 20));
+    }
+}

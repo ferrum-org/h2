@@ -24,12 +24,15 @@ Each section's regression test in ferrum is in `crates/transport/grpc/tests/h2/v
 the rest), `xray_grpc::control` (1, `cancelled_ping_ignores_late_ack_payload`),
 `crates/transport/grpc/tests/h2/round2_runtime.rs` (2, 3, 5),
 `resource_lifecycle.rs` (3, server GOAWAY), `xray_grpc::owned::tests` (9),
-`xray_mux::h2mux::tests` (16) and `stream_window_pool.rs` (18).
+`xray_mux::h2mux::tests` (16), `receive_autotune.rs` (24) and
+`xray_xhttp::listener::tests` (25).
 
-## 1. Payload PINGs, cancellation and a PING observer (gRPC keepalive/BDP)
+## 1. Payload PINGs, cancellation and what gRPC keepalive observes
 
-grpc-go runs keepalive and BDP probes on one connection; Xray's `control.rs`
-does the same, so it must tell its probes apart and drop a lost one.
+grpc-go runs keepalive on its connection and enforces its PING policy;
+Xray's `control.rs` copies both. Its probes carry their own payloads, so a
+lost one can be dropped, and h2 reports what the policy and the keepalive
+watch, so nothing parses the byte stream a second time.
 
 - `share.rs`: `Ping` carries a payload; `Ping::with_payload([u8; 8])`;
   `PingPong::send_ping` sends it; `PingPong::cancel_ping` forgets a pending
@@ -40,12 +43,36 @@ does the same, so it must tell its probes apart and drop a lost one.
   only if its payload matches, so a late ACK of a cancelled probe is ignored.
   The connection waker is registered before the state check, so a
   cancel/send race cannot lose a wakeup. `PingPong` gets a hand-written
-  `Debug` because it now holds the observer closure.
+  `Debug` because it now holds the observer closures.
+- `share.rs` (`PingPong::last_frame_received`), `proto/ping_pong.rs`
+  (`frame_received`, `stamp_received`), `proto/connection.rs`: once the
+  `PingPong` is taken, the time the connection last read a frame of any kind
+  (grpc-go's `lastRead`: any frame proves liveness). Frames only set a flag;
+  the time is taken once per poll of the connection.
 - `proto/ping_pong.rs`, `proto/connection.rs`, `server.rs`
   (`set_ping_observer`, `unstable`): calls an observer with the
   protocol-active stream count for each received non-ACK PING, after the
-  preceding frames updated stream state. The listener uses it for grpc-go's
-  `too_many_pings` policy (2 h with no streams, 5 min with streams).
+  preceding frames updated stream state, and whether the server sent DATA or
+  HEADERS since the previous PING it received
+  (`proto/streams/prioritize.rs` `wrote_data_or_headers`, grpc-go's
+  `resetPingStrikes`). The listener uses it for grpc-go's `too_many_pings`
+  policy (2 h with no streams, 5 min with streams, no strike after DATA or
+  HEADERS).
+- `client.rs` (`Connection::set_go_away_observer`, `unstable`): calls an
+  observer with each GOAWAY's reason and debug data as it arrives; the gRPC
+  client doubles its keepalive interval on `ENHANCE_YOUR_CALM`
+  `too_many_pings` as grpc-go does, whether or not the close that follows
+  shows the GOAWAY.
+- `proto/connection.rs`, `proto/settings.rs` (`received_initial`),
+  `server.rs` (`Connection::has_received_settings`): a first frame other
+  than SETTINGS is a connection error, GOAWAY `PROTOCOL_ERROR` (RFC 9113
+  3.4; upstream accepted any frame first), and the server tells whether the
+  client's SETTINGS came, which grpc-go's handshake waits for.
+- Tests: xray-grpc `vendor_patches::ping_observer_skips_acks_and_sees_every_batched_ping`,
+  `ping_observer_says_whether_data_or_headers_went_out_since_the_last_ping`,
+  `a_first_frame_other_than_settings_is_a_protocol_error`,
+  `outbound::tests::wire_too_many_pings_adapts_next_transport_before_current_drains`,
+  `control::tests` (keepalive on `last_frame_received`).
 
 ## 2. Protocol-active stream counts
 
@@ -83,7 +110,7 @@ does the same, so it must tell its probes apart and drop a lost one.
   streaming; otherwise the queued flag outlived queue cleanup and kept a
   closed slab entry alive. Upstream's Store cleanup assertion is unchanged.
 
-## 6. Eager receive credit (XHTTP flow governor)
+## 6. Eager receive credit (XHTTP, x/net's)
 
 - `proto/streams/flow_control.rs` (`unclaimed_capacity`, its `Refresh::Eager`
   since §20),
@@ -93,9 +120,9 @@ does the same, so it must tell its probes apart and drop a lost one.
   thread-local default for stacks such as hyper that build h2 themselves).
 - With it, WINDOW_UPDATE is sent once 4 KiB (x/net's `inflowMinRefresh`) or
   the rest of the window is unclaimed, like Go's x/net `inflow.add`, instead
-  of at half the window. The XHTTP flow governor shows the peer a smaller
-  window and forwards credit as the reader consumes, so half-window batching
-  stalls a governed upload. Off by default.
+  of at half the window. Off by default; the XHTTP server and the XHTTP
+  client without a browser's receive rules (section 23) turn it on, as the
+  x/net server and client they stand in for credit.
 
 ## 7. Receive-buffer arenas (`receive_buffer_idle_timeout`)
 
@@ -195,6 +222,16 @@ does the same, so it must tell its probes apart and drop a lost one.
     - packet-up: `writev` 23.8k -> 31.6k, user instructions 1.34 -> 1.47 G,
       kernel instructions 1.40 -> 1.79 G;
     - stream-one: `writev` 34.8k -> 49.0k.
+  - The stage now holds two records (it held four) and starts only once
+    the stream under it sent all it took (`poll_flush` ready), so frames
+    wait in h2's per-stream queues, sent in turn, instead of in a FIFO
+    above the socket: the four-record stage, the plain-TLS credit
+    rewriter's write and TLS's three-record write kept up to about 200 KB of
+    a bulk download ahead of a small stream's frame. A Go client's echo
+    beside a download, download half: 131 -> 88 ms at 20 Mbit/s and 80 ms,
+    234 -> 144 ms at 10 Mbit/s and 100 ms (2026-12-18, with
+    `TCP_NOTSENT_LOWAT` 16 KiB on both); loopback downloads kept their rate
+    and CPU within the noise.
 
 ## 10. Coalesced WINDOW_UPDATE frames
 
@@ -293,8 +330,9 @@ does the same, so it must tell its probes apart and drop a lost one.
   would never go. That holds past the limit and after it too, as streams
   that went free the unread count but not what the others owe.
   Off by default; `xray_grpc` enables it (no limit) on its
-  client and server, the XHTTP client without `h2Flow` with its connection
-  window as the limit, browser receive rules or not.
+  client and server, the XHTTP server with `h2Flow` (no limit, beside
+  section 24), the XHTTP client with its connection window as the limit
+  (with `h2Flow`, section 24's budget), browser receive rules or not.
 - Why: upstream returns connection credit only when the application reads,
   and gRPC's connection window equals its stream window. One tunnel whose
   reader stalls (a frozen Android app, a paused player, a slow upload
@@ -381,30 +419,6 @@ does the same, so it must tell its probes apart and drop a lost one.
   until then, while the listener's `grpc-timeout` deadline must still be
   able to cancel the stream.
 - Test: `xray_grpc::stream` server head tests.
-
-## 18. Stream window growth from a shared pool (gRPC client on iOS)
-
-- `client.rs` (`Connection::set_stream_window_growth`),
-  `proto/streams/streams.rs` (`set_stream_window_growth`),
-  `proto/streams/stream.rs` (`recv_growth`),
-  `proto/streams/recv.rs` (`window_growth`, `resize_window` called from
-  `release_capacity`, the return in `clear_recv_buffer`).
-- What: once set on a connection, a stream's window can grow above the
-  initial window only by WINDOW_UPDATE credit taken from a byte pool
-  (`&'static AtomicUsize`) shared with other connections, up to
-  `max_window`. On each release of n bytes a stream borrows up to n more,
-  unless more than half of its window (initial + growth) is still unread
-  after the release (a slow or parked reader): then it withholds up to n bytes of its growth from the
-  WINDOW_UPDATE and returns them to the pool. Dropping the
-  receiver (or the last stream ref) returns the rest. Opening a stream never
-  touches the pool. Not set: no change.
-- Why: the iOS Network Extension is killed at about 50 MB. With BDP raising
-  every stream's window by SETTINGS, parked gRPC readers held up to 18.7 MiB
-  of unread DATA. With the pool, unread DATA stays below the initial window
-  per stream plus the pool. `xray_grpc` sets it on iOS only, and there
-  announces no `INITIAL_WINDOW_SIZE` (docs/deviations.md).
-- Tests: xray-grpc `stream_window_pool` (h2 level) and
-  `outbound::tests::an_empty_window_pool_never_delays_opens_and_lent_growth_returns`.
 
 ## 19. The client preface shares its write with SETTINGS
 
@@ -516,7 +530,175 @@ does the same, so it must tell its probes apart and drop a lost one.
   edge, due credit kept until it goes, upstream's and x/net's rules
   unchanged).
 
-## 24. A PRIORITY block on request HEADERS (Chrome)
+## 24. Receive window autotune (gRPC, XHTTP `h2Flow`; replaces section 18)
+
+- `lib.rs` (`ReceiveAutotune`, `GrowthBudget`, `with_receive_autotune` for
+  hyper), `client.rs`/`server.rs` (`Builder::receive_autotune`),
+  `proto/streams/autotune.rs` (new), `proto/streams/recv.rs`
+  (`tune_stream_window`, `grow_connection_window`, the return in
+  `clear_recv_buffer`), `proto/streams/stream.rs` (`recv_growth`,
+  `recv_shrink`, `recv_model`), `proto/ping_pong.rs` (`send_rtt_probe`,
+  the drain probe), `proto/settings.rs` and `proto/connection.rs` (the RTT
+  samples), `recv.rs` and `prioritize.rs` (credit and the send cap held
+  for the drain probe).
+- What: each stream's receive window starts at the initial window (65,535
+  unless SETTINGS say otherwise) and only a WINDOW_UPDATE on that stream
+  ever changes it; SETTINGS never change. Per stream, from its first DATA,
+  rounds of at least one minimum round trip each measure what the reader
+  released (bytes over the round's length); the window is the highest of
+  the last six rounds' rates times the minimum round trip, times 4 while
+  that rate still rises (by a quarter within three rounds) and 1.25 once it
+  has not, plus the most credit the stream held back by its own refresh
+  rule in the last round (so a rule that coalesces credit, upstream's half
+  of the window left, does not starve the path). Growth above the
+  initial window is taken from the budget (up to `max_window`); a window
+  above its target is brought down by withholding credit the reader
+  releases, which goes back to the budget. A reader that is slow or stops
+  never grows (a stopped one ends no round), and a slow one's window falls
+  back to the initial one as its fast rounds age out. Closed receive halves
+  and dropped readers return the rest, and a dropped connection returns
+  what its streams held. The connection window is four times the
+  connection's rate (credit as it arrives with section 14) times the
+  minimum round trip, only ever raised, up to `max_window` plus the
+  budget's size.
+- RTT: the least sample, at least 1 ms; it falls with any lower sample and
+  rises only by a drain probe. Samples: the ACK of our SETTINGS (timed from
+  the handshake's write) and a PING with grpc-go's BDP payload
+  (`2 4 16 16 9 14 7 7`), sent at most once a second and only after DATA
+  arrived (or, with section 25's cap, went out) since the last probe's ACK,
+  so a grpc-go server, whose own DATA resets its strikes, never counts it
+  toward `too_many_pings`. Until a sample exists nothing grows.
+- Drain probe (BBR's ProbeRTT): once no sample came within an eighth of the
+  least for 10 s, the next probe PING holds every WINDOW_UPDATE (and
+  section 25's sends) until its ACK, then sends a second PING at once and
+  holds until that one's ACK. By the first ACK the peer has sent what it
+  was credited, so nothing of this connection's queues ahead of the second,
+  whose time replaces the least sample. A path whose round trip rose (a
+  route change, a handover) is followed within about 10 s; before, the
+  least sample stood, the windows sized for it shrank the rate they were
+  measured from round by round, and a download on a 20 ms path that went
+  to 100 ms ran at 28 % of the link, the cap's at 41 %. A bulk transfer's
+  samples carry the queue its own windows allow, so a minimum that expires
+  on a timer instead takes that queue in at every expiry: with 150 s
+  buckets a 20 min download at 8 Mbit/s and 200 ms stood behind 900 ms of
+  queue, here 81 ms. The probe stalls the connection for about two round
+  trips each 10 s of bulk transfer (1024 bytes/ms at 200 ms: 96 % of the
+  link).
+- PING payload and gate: `ReceiveAutotune::rtt_ping_payload` sends another
+  payload than grpc-go's, `ReceiveAutotune::rtt_ping_after` sends none
+  while its flag is false. XHTTP with `h2Flow` gives each connection a
+  random payload (grpc-go's would mark an XHTTP peer as gRPC), and its
+  server sends none before a request passed the XHTTP handler's checks, so
+  a client that never gets that far (a prober over plain TLS) sees no PING
+  from it.
+- Budget: `GrowthBudget::new(bytes)`, an `Arc`; one per connection, or one
+  clone shared by many connections for a limit across a process (iOS).
+  Unread data on a connection stays below (open streams x initial window)
+  + budget.
+- Why: grpc-go's BDP estimator, which the gRPC transport copied, raises
+  every stream's window by SETTINGS INITIAL_WINDOW_SIZE from one connection
+  estimate, so stalled streams got up to 16 MiB each and a server held
+  streams x 16 MiB for a client with slow targets; its RTT is a smoothed
+  PING time that grows with the queue it measures, so windows grew with the
+  queue, up to 16 MiB. Section 18 bounded growth by a pool on iOS only, and
+  grew any reader that released credit, a slow one too. The rule before
+  this one doubled a window whenever a whole window was read within two
+  least round trips (Linux DRS, Chromium QUIC), which settles at two to
+  four times the path's bandwidth-delay product: a Go client uploading at
+  2 Mbit/s and 300 ms kept 1-3 round trips queued in its socket, and an
+  echo beside the upload took 980 ms one way instead of the 223 ms of the
+  fork's former governor. The window here is BBR's model, from the
+  receiving side: the path's delivery rate times its least round trip, with
+  BBR's start-up and steady gains (its start-up's 2/ln 2 becomes 4: a
+  window raised now carries its data a round later), so the sender's queue
+  stays within a quarter of a round trip.
+- Measured (`autotune_tests`, simulated 64 KiB/ms link, 20 ms RTT, paused
+  time, upstream's half-window credit): one download reaches 32 MiB within
+  1.25 times its link time, its window under twice the bandwidth-delay
+  product at the end and a PING behind it under two round trips; eight
+  parallel downloads fill the link; a stalled and a slow reader take
+  nothing from the budget; 40 server streams, 4 of which read 4 MiB first,
+  hold no more than 40 initial windows plus a 1 MiB budget; a download at
+  16 KiB/ms whose round trip goes from 20 to 100 ms carries the link again
+  within 15 s; a 20 min download at 1 KiB/ms and 200 ms keeps its queue
+  under half a round trip and 90 % of the link.
+- Tests: `proto::streams::autotune::tests` (the rules at their edges),
+  `autotune_tests` (the above, shared budgets returned on drop, no
+  SETTINGS, PING rate, the PING's payload and gate, the round trip step,
+  the long download), xray-xhttp
+  `listener::tests::an_h2_flow_server_pings_only_after_an_accepted_request`,
+  xray-grpc `receive_autotune` (64 stalled tunnels
+  on the gRPC server hold at most 64 initial windows and the 16 MiB budget),
+  `round2_runtime::default_windows_grow_by_stream_window_updates_never_by_settings`,
+  `outbound::tests::spent_shared_growth_never_delays_opens_and_lent_growth_returns`.
+
+## 25. Send cap per stream (XHTTP `h2Flow` behind REALITY)
+
+- `server.rs` (`Builder::send_cap`), `proto/streams/autotune.rs`
+  (`SendCap`, its growth budget), `proto/streams/prioritize.rs` (`try_assign_capacity`,
+  `pop_frame`, `recv_stream_window_update`, `reclaim_all_capacity`,
+  `drop_send_cap`, `rtt_probed`),
+  `proto/streams/send.rs` (`apply_remote_settings`),
+  `proto/streams/stream.rs` (`send_unacked`, `send_cap`, `send_growth`,
+  `send_model`, `send_paid`, `send_limited`).
+- What: a stream's DATA the client has not credited (sent less the stream
+  WINDOW_UPDATEs, a signed count: credit past what was sent, a window the
+  client grew, lets as much more go) stays within the stream's cap as well
+  as the client's window. The cap starts at `floor` and follows section
+  24's model on the sending side: rounds of at least a minimum round trip
+  (section 24's samples and drain probe; its RTT PING goes out after DATA
+  was sent too, so a download-only connection is sampled, and a cap without
+  `receive_autotune` sends it with grpc-go's payload) measure the stream's
+  own credit, and the cap is
+  twice the highest of the last six rounds' rates times the round trip
+  (BBR's congestion window gain), never below `floor`. Where the credit
+  comes back later than that explains (a client whose WINDOW_UPDATEs
+  queue behind its own upload on a slow uplink: 20/2 Mbit/s at 80 ms,
+  the credit loop is three round trips), a round the cap held the stream
+  back doubles it, while the credit rate still rises (by a quarter since
+  the last doubling, before it has stopped rising for three rounds) and
+  the loop is within eight least round trips; the cap falls back to the
+  model when the credit rate halves. A stream whose reader stops keeps
+  what it was sent, no more than its cap.
+- Growth budget: `send_cap(floor, Some(growth))` takes what each stream's
+  cap grows above `floor` from `growth` bytes per connection (a
+  `GrowthBudget`, as section 24's), and gives it back as the cap falls,
+  when the stream's END_STREAM is written and when it is reset; the
+  streams still open on a connection then hold no more than one `floor`
+  each plus `growth` uncredited, and every stream keeps its floor, so
+  streams whose readers stopped never stall the others. Without it a cap
+  grows as far as its credit rate takes it (8 downloads read at 64 KiB/ms
+  and then stopped held 18 MiB; with a 256 KiB budget 2.25 MiB). XHTTP's
+  `maxConnectionSendWindow` sets it.
+- Off for a client whose SETTINGS carry SETTINGS_HEADER_TABLE_SIZE:
+  Chromium and Firefox (and ferrum's client receiving as them, section 23)
+  send 65536 and credit a stream only once half its window, or 4 MiB, is
+  read, so a cap below that would stall them for good; x/net (Go Xray,
+  sing-box, mihomo) sends none and credits every 4 KiB read. A proxy's h2
+  (nginx's `grpc_pass` credits after a quarter of 2^31 is used) is not
+  told apart, so the cap is for servers whose clients are known: ferrum
+  sets it only behind REALITY.
+- Why: x/net gives every stream a 4 MiB window; 128 downloads whose app
+  stopped reading held 544 MiB in a stock Go client (iOS Network
+  Extensions die at about 50 MB) once the fork's governor, which bounded
+  them with a shared budget and guesses at which readers were alive, was
+  gone. With a 256 KiB floor the client grew by 92 MiB (the fork's
+  governor 85, Go's 47); a download beside a 2 Mbit/s upload kept its
+  16.5 Mbit/s of 20 (7.3 without the doubling).
+- Tests: `autotune_tests` (stopped and crawling readers hold the floor, a
+  capped download grows its cap to fill the link, one whose credit queues
+  behind an upload takes 1.25 s for 8 MiB of 0.5 s link time (2.3 s at the
+  floor), an autotuned reader that
+  withholds credit never stalls, a Chromium-crediting client with a header
+  table completes and one without stalls at the floor, a capped download
+  carries the link again within 15 s of its round trip going from 20 to
+  100 ms, stopped downloads hold their floors and the growth budget, and a
+  download that ended or was cancelled gives its growth to the next),
+  xray-xhttp
+  `listener::tests::an_h2_flow_server_behind_reality_caps_what_stopped_downloads_hold`
+  and `a_client_crediting_at_half_its_window_downloads_from_a_capped_server`.
+
+## 26. A PRIORITY block on request HEADERS (Chrome)
 
 - `client.rs` (`Builder::headers_priority(exclusive, dependency, weight)`),
   `codec/mod.rs` and `codec/framed_write.rs` (`set_headers_priority`),

@@ -12,7 +12,6 @@ use http::{HeaderMap, Request, Response};
 use std::task::{Context, Poll, Waker};
 use tokio::io::AsyncWrite;
 
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::{fmt, io};
 
@@ -145,9 +144,26 @@ where
         Ok(())
     }
 
-    /// XRAY PATCH (§18).
-    pub fn set_stream_window_growth(&self, pool: &'static AtomicUsize, max_window: WindowSize) {
-        self.inner.lock().unwrap().actions.recv.window_growth = Some((pool, max_window));
+    pub fn rtt_sample(&mut self, rtt: std::time::Duration) {
+        let now = tokio::time::Instant::now();
+        let mut me = self.inner.lock().unwrap();
+        me.actions.recv.rtt_sample(rtt, now);
+        me.actions.send.prioritize.rtt_sample(rtt, now);
+    }
+
+    pub fn rtt_probe_state(&mut self) -> (bool, bool) {
+        let now = tokio::time::Instant::now();
+        let mut me = self.inner.lock().unwrap();
+        let prioritize = &mut me.actions.send.prioritize;
+        let due = prioritize.rtt_probe_due(now);
+        let sent = prioritize.take_capped_data_sent();
+        (due || me.actions.recv.rtt_probe_due(now), sent)
+    }
+
+    pub fn hold_for_rtt_probe(&mut self) {
+        let mut me = self.inner.lock().unwrap();
+        me.actions.recv.hold_credit();
+        me.actions.send.prioritize.hold_cap();
     }
 
     pub fn next_incoming(&mut self) -> Option<StreamRef<B>> {
@@ -425,6 +441,31 @@ impl<B> DynStreams<'_, B> {
     #[cfg(feature = "unstable")]
     pub(crate) fn num_protocol_active_streams(&self) -> usize {
         self.inner.lock().unwrap().num_protocol_active_streams()
+    }
+
+    #[cfg(feature = "unstable")]
+    pub(crate) fn ping_context(&self) -> (usize, bool) {
+        let mut me = self.inner.lock().unwrap();
+        let wrote = std::mem::take(&mut me.actions.send.prioritize.wrote_data_or_headers);
+        (me.num_protocol_active_streams(), wrote)
+    }
+
+    pub(crate) fn rtt_sample(&mut self, rtt: std::time::Duration) {
+        let now = tokio::time::Instant::now();
+        let mut me = self.inner.lock().unwrap();
+        me.actions.recv.rtt_sample(rtt, now);
+        me.actions.send.prioritize.rtt_sample(rtt, now);
+    }
+
+    pub(crate) fn rtt_probed(&mut self, rtt: std::time::Duration) {
+        let now = tokio::time::Instant::now();
+        let mut me = self.inner.lock().unwrap();
+        let me = &mut *me;
+        me.actions.recv.rtt_probed(rtt, now);
+        me.actions
+            .send
+            .prioritize
+            .rtt_probed(rtt, now, &mut me.store);
     }
 
     pub fn is_buffer_empty(&self) -> bool {

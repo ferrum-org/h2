@@ -405,6 +405,8 @@ mod tests {
             connection_window_on_receive: 0,
             stream_boost: 0,
             peer_sized_data_frames: false,
+            receive_autotune: None,
+            send_cap: None,
         }
     }
 

@@ -93,8 +93,23 @@ pub(super) struct Stream {
     /// credit went back for only once it is read.
     pub conn_owed: WindowSize,
 
-    /// XRAY PATCH (§18): window above the initial one, borrowed from the pool.
     pub recv_growth: WindowSize,
+
+    pub recv_shrink: WindowSize,
+
+    pub recv_model: super::autotune::PathModel,
+
+    pub send_unacked: i64,
+
+    pub send_cap: WindowSize,
+
+    pub send_growth: WindowSize,
+
+    pub send_model: super::autotune::PathModel,
+
+    pub send_paid: u64,
+
+    pub send_limited: bool,
 
     /// Next node in the linked list of streams waiting to send window updates.
     pub next_window_update: Option<store::Key>,
@@ -199,6 +214,14 @@ impl Stream {
             in_flight_recv_data: 0,
             conn_owed: 0,
             recv_growth: 0,
+            recv_shrink: 0,
+            recv_model: Default::default(),
+            send_unacked: 0,
+            send_cap: 0,
+            send_growth: 0,
+            send_model: Default::default(),
+            send_paid: 0,
+            send_limited: false,
             next_window_update: None,
             is_pending_window_update: false,
             reset_at: None,

@@ -1,3 +1,4 @@
+use super::autotune::SendCap;
 use super::store::Resolve;
 use super::*;
 
@@ -59,6 +60,14 @@ pub(super) struct Prioritize {
 
     /// XRAY PATCH: DATA frames up to the peer's limit, not a TLS record.
     peer_sized_data_frames: bool,
+
+    pub(super) wrote_data_or_headers: bool,
+
+    send_cap: Option<SendCap>,
+
+    capped_data_sent: bool,
+
+    cap_held: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -105,6 +114,62 @@ impl Prioritize {
             in_flight_data_frame: InFlightData::Nothing,
             max_buffer_size: config.local_max_buffer_size,
             peer_sized_data_frames: config.peer_sized_data_frames,
+            wrote_data_or_headers: false,
+            send_cap: config
+                .send_cap
+                .map(|(floor, growth)| SendCap::new(floor, growth)),
+            capped_data_sent: false,
+            cap_held: false,
+        }
+    }
+
+    pub fn rtt_sample(&mut self, rtt: std::time::Duration, now: tokio::time::Instant) {
+        if let Some(cap) = &mut self.send_cap {
+            cap.rtt_sample(rtt, now);
+        }
+    }
+
+    pub fn rtt_probe_due(&self, now: tokio::time::Instant) -> bool {
+        self.send_cap
+            .as_ref()
+            .map_or(false, |cap| cap.rtt_probe_due(now))
+    }
+
+    pub fn take_capped_data_sent(&mut self) -> bool {
+        std::mem::take(&mut self.capped_data_sent)
+    }
+
+    pub fn hold_cap(&mut self) {
+        self.cap_held = self.send_cap.is_some();
+    }
+
+    pub fn rtt_probed(
+        &mut self,
+        rtt: std::time::Duration,
+        now: tokio::time::Instant,
+        store: &mut Store,
+    ) {
+        if let Some(cap) = &mut self.send_cap {
+            cap.rtt_probed(rtt, now);
+        }
+        if std::mem::take(&mut self.cap_held) {
+            store.for_each(|mut stream| self.try_assign_capacity(&mut stream));
+        }
+    }
+
+    pub fn drop_send_cap(&mut self, store: &mut Store) {
+        if self.send_cap.take().is_none() {
+            return;
+        }
+        self.cap_held = false;
+        store.for_each(|mut stream| self.try_assign_capacity(&mut stream));
+    }
+
+    fn cap_room(&self, stream: &store::Ptr) -> WindowSize {
+        match &self.send_cap {
+            None => WindowSize::MAX,
+            Some(_) if self.cap_held => 0,
+            Some(cap) => cap.room(stream),
         }
     }
 
@@ -308,6 +373,9 @@ impl Prioritize {
 
         // Update the stream level flow control.
         stream.send_flow.inc_window(inc)?;
+        if let Some(cap) = &self.send_cap {
+            cap.credited(stream, inc, tokio::time::Instant::now());
+        }
 
         // If the stream is waiting on additional capacity, then this will
         // assign it (if available on the connection) and notify the producer
@@ -332,6 +400,9 @@ impl Prioritize {
     /// Reclaim all capacity assigned to the stream and re-assign it to the
     /// connection
     pub fn reclaim_all_capacity(&mut self, stream: &mut store::Ptr, counts: &mut Counts) {
+        if let Some(cap) = &self.send_cap {
+            cap.release(stream);
+        }
         let available = stream.send_flow.available().as_size();
         if available > 0 {
             // TODO: proper error handling
@@ -431,6 +502,11 @@ impl Prioritize {
             // Can't assign more than what is available
             stream.send_flow.window_size() - stream.send_flow.available().as_size(),
         );
+        let room = self.cap_room(stream);
+        if room < additional && !self.cap_held {
+            stream.send_limited = true;
+        }
+        let additional = additional.min(room);
         let span = tracing::trace_span!("try_assign_capacity", ?stream.id);
         let _e = span.enter();
         tracing::trace!(
@@ -480,6 +556,7 @@ impl Prioritize {
 
         if stream.send_flow.available() < stream.requested_send_capacity as usize
             && stream.send_flow.has_unavailable()
+            && self.cap_room(stream) > 0
         {
             // The stream requires additional capacity and the stream's
             // window has available capacity, but the connection window
@@ -550,8 +627,14 @@ impl Prioritize {
                     tracing::trace!(?frame, "writing");
 
                     debug_assert_eq!(self.in_flight_data_frame, InFlightData::Nothing);
-                    if let Frame::Data(ref frame) = frame {
-                        self.in_flight_data_frame = InFlightData::DataFrame(frame.payload().stream);
+                    match frame {
+                        Frame::Data(ref frame) => {
+                            self.in_flight_data_frame =
+                                InFlightData::DataFrame(frame.payload().stream);
+                            self.wrote_data_or_headers = true;
+                        }
+                        Frame::Headers(_) => self.wrote_data_or_headers = true,
+                        _ => {}
                     }
                     dst.buffer(frame).expect("invalid frame");
 
@@ -813,6 +896,10 @@ impl Prioritize {
                     tracing::trace!(len, "sending data frame");
 
                     // Update the flow control
+                    if let Some(cap) = &self.send_cap {
+                        cap.sent(&mut stream, len, tokio::time::Instant::now());
+                        self.capped_data_sent = true;
+                    }
                     tracing::trace_span!("updating stream flow").in_scope(|| {
                         stream.send_data(len, self.max_buffer_size);
 
@@ -841,6 +928,11 @@ impl Prioritize {
                             }
                             (eos, len)
                         });
+                    if eos {
+                        if let Some(cap) = &self.send_cap {
+                            cap.release(&mut stream);
+                        }
+                    }
 
                     Frame::Data(frame.map(|buf| Prioritized {
                         inner: buf.take(len),

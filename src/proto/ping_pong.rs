@@ -5,18 +5,44 @@ use crate::proto::{self, PingPayload};
 use atomic_waker::AtomicWaker;
 use bytes::Buf;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::io::AsyncWrite;
+use tokio::time::Instant;
+
+const RTT_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Acknowledges ping requests from the remote.
 pub(crate) struct PingPong {
     pending_ping: Option<PendingPing>,
     pending_pong: Option<PingPayload>,
     user_pings: Option<UserPingsRx>,
-    pub(crate) incoming_observer: Option<Box<dyn Fn(usize) + Send>>,
+    pub(crate) incoming_observer: Option<Box<dyn Fn(usize, bool) + Send>>,
+    #[cfg(feature = "unstable")]
+    pub(crate) go_away_observer: Option<Box<dyn Fn(crate::frame::Reason, &bytes::Bytes) + Send>>,
+    rtt_probe: Option<RttProbe>,
+    frame_received: bool,
+}
+
+#[derive(Debug)]
+struct RttProbe {
+    payload: PingPayload,
+    gate: Option<Arc<AtomicBool>>,
+    sent: Option<Instant>,
+    last: Option<Instant>,
+    data: bool,
+    drain: Drain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Drain {
+    Off,
+    Emptying,
+    Empty,
+    Measuring,
 }
 
 #[derive(Debug)]
@@ -29,6 +55,8 @@ struct UserPingsRx(Arc<UserPingsInner>);
 struct UserPingsInner {
     state: AtomicUsize,
     payload: Mutex<PingPayload>,
+    origin: Instant,
+    last_frame: AtomicU64,
     /// Task to wake up the main `Connection`.
     ping_task: AtomicWaker,
     /// Task to wake up `share::PingPong::poll_pong`.
@@ -47,6 +75,8 @@ pub(crate) enum ReceivedPing {
     MustAck,
     Unknown,
     Shutdown,
+    Rtt(Duration),
+    RttProbed(Duration),
 }
 
 /// No user ping pending.
@@ -66,6 +96,7 @@ impl std::fmt::Debug for PingPong {
             .field("pending_ping", &self.pending_ping)
             .field("pending_pong", &self.pending_pong)
             .field("user_pings", &self.user_pings)
+            .field("rtt_probe", &self.rtt_probe)
             .finish()
     }
 }
@@ -79,7 +110,95 @@ impl PingPong {
             pending_pong: None,
             user_pings: None,
             incoming_observer: None,
+            #[cfg(feature = "unstable")]
+            go_away_observer: None,
+            rtt_probe: None,
+            frame_received: false,
         }
+    }
+
+    pub(crate) fn enable_rtt_probe(&mut self, payload: PingPayload, gate: Option<Arc<AtomicBool>>) {
+        self.rtt_probe = Some(RttProbe {
+            payload,
+            gate,
+            sent: None,
+            last: None,
+            data: false,
+            drain: Drain::Off,
+        });
+    }
+
+    pub(crate) fn data_moved(&mut self) {
+        if let Some(probe) = &mut self.rtt_probe {
+            probe.data = true;
+        }
+    }
+
+    pub(crate) fn frame_received(&mut self) {
+        self.frame_received = true;
+    }
+
+    pub(crate) fn stamp_received(&mut self) {
+        if !std::mem::take(&mut self.frame_received) {
+            return;
+        }
+        if let Some(users) = &self.user_pings {
+            let nanos = Instant::now()
+                .saturating_duration_since(users.0.origin)
+                .as_nanos();
+            users
+                .0
+                .last_frame
+                .store(nanos.min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn send_rtt_probe<T, B>(
+        &mut self,
+        cx: &mut Context,
+        dst: &mut Codec<T, B>,
+        drain_due: bool,
+    ) -> Poll<io::Result<bool>>
+    where
+        T: AsyncWrite + Unpin,
+        B: Buf,
+    {
+        let Some(probe) = &mut self.rtt_probe else {
+            return Poll::Ready(Ok(false));
+        };
+        if probe.sent.is_some() {
+            return Poll::Ready(Ok(false));
+        }
+        let now = Instant::now();
+        if probe.drain != Drain::Empty {
+            if !probe.data {
+                return Poll::Ready(Ok(false));
+            }
+            if let Some(gate) = &probe.gate {
+                if !gate.load(Ordering::Relaxed) {
+                    return Poll::Ready(Ok(false));
+                }
+            }
+            if let Some(last) = probe.last {
+                if now.saturating_duration_since(last) < RTT_PROBE_INTERVAL {
+                    return Poll::Ready(Ok(false));
+                }
+            }
+        }
+        if !dst.poll_ready(cx)?.is_ready() {
+            return Poll::Pending;
+        }
+        dst.buffer(Ping::new(probe.payload).into())
+            .expect("invalid ping frame");
+        probe.sent = Some(now);
+        probe.last = Some(now);
+        let drain = match probe.drain {
+            Drain::Empty => Drain::Measuring,
+            _ if drain_due => Drain::Emptying,
+            _ => Drain::Off,
+        };
+        probe.drain = drain;
+        Poll::Ready(Ok(drain == Drain::Emptying))
     }
 
     /// Can only be called once. If called a second time, returns `None`.
@@ -91,6 +210,8 @@ impl PingPong {
         let user_pings = Arc::new(UserPingsInner {
             state: AtomicUsize::new(USER_STATE_EMPTY),
             payload: Mutex::new(Ping::USER),
+            origin: Instant::now(),
+            last_frame: AtomicU64::new(0),
             ping_task: AtomicWaker::new(),
             pong_task: AtomicWaker::new(),
         });
@@ -127,6 +248,26 @@ impl PingPong {
 
                 // if not the payload we expected, put it back.
                 self.pending_ping = Some(pending);
+            }
+
+            if let Some(probe) = &mut self.rtt_probe {
+                if ping.payload() == &probe.payload {
+                    if let Some(sent) = probe.sent.take() {
+                        probe.data = false;
+                        let rtt = Instant::now().saturating_duration_since(sent);
+                        return match probe.drain {
+                            Drain::Emptying => {
+                                probe.drain = Drain::Empty;
+                                ReceivedPing::Rtt(rtt)
+                            }
+                            Drain::Measuring => {
+                                probe.drain = Drain::Off;
+                                ReceivedPing::RttProbed(rtt)
+                            }
+                            Drain::Off | Drain::Empty => ReceivedPing::Rtt(rtt),
+                        };
+                    }
+                }
             }
 
             if let Some(ref users) = self.user_pings {
@@ -241,6 +382,10 @@ impl UserPings {
             _ => Err(None),
         }
     }
+    pub(crate) fn last_frame_received(&self) -> Instant {
+        self.0.origin + Duration::from_nanos(self.0.last_frame.load(Ordering::Relaxed))
+    }
+
     pub(crate) fn cancel_ping(&self) {
         let _value = self.0.payload.lock().unwrap();
         if self.0.state.load(Ordering::Acquire) != USER_STATE_CLOSED {
