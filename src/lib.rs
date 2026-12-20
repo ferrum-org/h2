@@ -147,6 +147,7 @@ pub(crate) enum Refresh {
     Half,
     /// Go's x/net (`inflow.add`): once 4 KiB, or the rest of the window, are.
     Eager,
+    Batched,
     /// XRAY PATCH (section 23): Chromium's `IncreaseRecvWindowSize`, as a
     /// read releases credit: once more than half of the full window (its
     /// target) is unclaimed, or 5 s after the last WINDOW_UPDATE.

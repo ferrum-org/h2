@@ -505,6 +505,9 @@ impl Prioritize {
         let room = self.cap_room(stream);
         if room < additional && !self.cap_held {
             stream.send_limited = true;
+            if let Some(cap) = &mut self.send_cap {
+                cap.capped(stream, tokio::time::Instant::now());
+            }
         }
         let additional = additional.min(room);
         let span = tracing::trace_span!("try_assign_capacity", ?stream.id);

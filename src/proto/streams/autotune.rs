@@ -7,6 +7,7 @@ use tokio::time::Instant;
 
 const RTT_FLOOR: Duration = Duration::from_millis(1);
 const RTT_PROBE_AFTER: Duration = Duration::from_secs(10);
+const RTT_SOFT_FOR: Duration = Duration::from_secs(3);
 const RATE_ROUNDS: usize = 6;
 const FLAT_ROUNDS: u8 = 3;
 
@@ -14,7 +15,8 @@ const FLAT_ROUNDS: u8 = 3;
 struct Gain(u64, u64);
 
 const STARTUP_GAIN: Gain = Gain(4, 1);
-const STEADY_GAIN: Gain = Gain(5, 4);
+const STEADY_GAIN: Gain = Gain(9, 8);
+const SOFT_GAIN: Gain = Gain(1, 1);
 const SEND_GAIN: Gain = Gain(2, 1);
 const LONGEST_CREDIT_LOOP: Gain = Gain(8, 1);
 const LEAST_STREAM_WINDOW: WindowSize = 32 * 1024;
@@ -82,10 +84,11 @@ impl PathModel {
         self.rates.iter().copied().max().unwrap_or(0)
     }
 
-    fn gain(&self) -> Gain {
-        match self.full {
-            true => STEADY_GAIN,
-            false => STARTUP_GAIN,
+    fn gain(&self, soft: bool) -> Gain {
+        match (self.full, soft) {
+            (true, true) => SOFT_GAIN,
+            (true, false) => STEADY_GAIN,
+            (false, _) => STARTUP_GAIN,
         }
     }
 }
@@ -117,9 +120,23 @@ impl MinRtt {
     }
 
     pub(super) fn probe_due(&self, now: Instant) -> bool {
-        self.confirmed.map_or(false, |at| {
-            now.saturating_duration_since(at) >= RTT_PROBE_AFTER
+        self.unconfirmed_for(now) >= RTT_PROBE_AFTER + RTT_SOFT_FOR
+    }
+
+    fn sized_since(&self, bound: Option<Instant>) -> bool {
+        bound.map_or(false, |at| {
+            self.confirmed.map_or(true, |confirmed| at >= confirmed)
         })
+    }
+
+    fn soft(&self, now: Instant) -> bool {
+        let unconfirmed = self.unconfirmed_for(now);
+        unconfirmed >= RTT_PROBE_AFTER && unconfirmed < RTT_PROBE_AFTER + RTT_SOFT_FOR
+    }
+
+    fn unconfirmed_for(&self, now: Instant) -> Duration {
+        self.confirmed
+            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at))
     }
 
     fn min(&self) -> Option<Duration> {
@@ -133,6 +150,7 @@ pub(super) struct Autotune {
     budget: GrowthBudget,
     held: usize,
     rtt: MinRtt,
+    bound: Option<Instant>,
     connection: PathModel,
 }
 
@@ -143,6 +161,7 @@ impl Autotune {
             budget: config.budget().clone(),
             held: 0,
             rtt: MinRtt::default(),
+            bound: None,
             connection: PathModel::default(),
         }
     }
@@ -156,11 +175,11 @@ impl Autotune {
     }
 
     pub(super) fn rtt_probe_due(&self, now: Instant) -> bool {
-        self.rtt.probe_due(now)
+        self.rtt.sized_since(self.bound) && self.rtt.probe_due(now)
     }
 
     pub(super) fn stream_window(
-        &self,
+        &mut self,
         model: &mut PathModel,
         initial: WindowSize,
         (read, unclaimed): (WindowSize, WindowSize),
@@ -168,11 +187,13 @@ impl Autotune {
     ) -> Option<WindowSize> {
         let rtt = self.rtt.min()?;
         let rate = model.deliver(read, unclaimed, now, rtt)?;
-        let window = window_for(rate, rtt, model.gain()).saturating_add(model.held);
-        Some(window.clamp(
-            initial.min(LEAST_STREAM_WINDOW),
-            initial.max(self.max_window),
-        ))
+        let gain = model.gain(self.rtt.soft(now));
+        let window = window_for(rate, rtt, gain).saturating_add(model.held);
+        let least = initial.min(LEAST_STREAM_WINDOW);
+        if model.full && window > least {
+            self.bound = Some(now);
+        }
+        Some(window.clamp(least, initial.max(self.max_window)))
     }
 
     pub(super) fn connection_window(
@@ -213,6 +234,7 @@ pub(super) struct SendCap {
     floor: WindowSize,
     budget: Option<GrowthBudget>,
     rtt: MinRtt,
+    bound: Option<Instant>,
 }
 
 impl SendCap {
@@ -221,6 +243,7 @@ impl SendCap {
             floor,
             budget: growth.map(|bytes| GrowthBudget::new(bytes as usize)),
             rtt: MinRtt::default(),
+            bound: None,
         }
     }
 
@@ -259,7 +282,13 @@ impl SendCap {
     }
 
     pub(super) fn rtt_probe_due(&self, now: Instant) -> bool {
-        self.rtt.probe_due(now)
+        self.rtt.sized_since(self.bound) && self.rtt.probe_due(now)
+    }
+
+    pub(super) fn capped(&mut self, stream: &store::Ptr, now: Instant) {
+        if stream.send_model.full {
+            self.bound = Some(now);
+        }
     }
 
     pub(super) fn room(&self, stream: &store::Ptr) -> WindowSize {
@@ -317,7 +346,7 @@ mod tests {
     #[test]
     fn a_round_lasts_a_min_rtt_and_the_window_holds_four_rounds_until_the_rate_stops_rising() {
         let budget = GrowthBudget::new(1 << 30);
-        let tune = autotune(1 << 30, &budget);
+        let mut tune = autotune(1 << 30, &budget);
         let mut model = PathModel::default();
         let mut now = Instant::now();
         model.begin(now);
@@ -336,13 +365,13 @@ mod tests {
         }
         now += RTT;
         let steady = tune.stream_window(&mut model, 65535, (65536, 0), now);
-        assert_eq!(steady, Some(65536 * 5 / 4));
+        assert_eq!(steady, Some(65536 * 9 / 8));
     }
 
     #[test]
     fn a_rate_that_keeps_rising_keeps_the_startup_gain() {
         let budget = GrowthBudget::new(1 << 30);
-        let tune = autotune(1 << 30, &budget);
+        let mut tune = autotune(1 << 30, &budget);
         let mut model = PathModel::default();
         let mut now = Instant::now();
         model.begin(now);
@@ -360,7 +389,7 @@ mod tests {
     #[test]
     fn a_slow_or_idle_reader_falls_to_the_least_window_once_its_fast_rounds_age_out() {
         let budget = GrowthBudget::new(1 << 30);
-        let tune = autotune(1 << 30, &budget);
+        let mut tune = autotune(1 << 30, &budget);
         let mut model = PathModel::default();
         let mut now = Instant::now();
         model.begin(now);
@@ -388,7 +417,7 @@ mod tests {
     #[test]
     fn a_window_below_the_initial_one_follows_the_rate_down_to_32_kib() {
         let budget = GrowthBudget::new(1 << 30);
-        let tune = autotune(1 << 30, &budget);
+        let mut tune = autotune(1 << 30, &budget);
         let mut model = PathModel::default();
         let mut now = Instant::now();
         model.begin(now);
@@ -399,10 +428,10 @@ mod tests {
                 .stream_window(&mut model, 65535, (40_000, 0), now)
                 .unwrap();
         }
-        assert_eq!(window, 50_000);
+        assert_eq!(window, 45_000);
         assert_eq!(
             tune.stream_window(&mut model, 16_384, (40_000, 0), now + RTT),
-            Some(50_000)
+            Some(45_000)
         );
         let mut slow = PathModel::default();
         slow.begin(now);
@@ -422,7 +451,7 @@ mod tests {
     #[test]
     fn a_burst_after_a_gap_is_measured_over_the_gap_too() {
         let budget = GrowthBudget::new(1 << 30);
-        let tune = autotune(1 << 30, &budget);
+        let mut tune = autotune(1 << 30, &budget);
         let mut model = PathModel::default();
         let mut now = Instant::now();
         model.begin(now);
@@ -437,13 +466,13 @@ mod tests {
         assert_eq!(burst, Some(LEAST_STREAM_WINDOW));
         now += RTT;
         let next = tune.stream_window(&mut model, 65535, (120_000, 0), now);
-        assert_eq!(next, Some(150_000));
+        assert_eq!(next, Some(135_000));
     }
 
     #[test]
     fn credit_the_reader_holds_back_is_added_to_the_window() {
         let budget = GrowthBudget::new(1 << 30);
-        let tune = autotune(1 << 30, &budget);
+        let mut tune = autotune(1 << 30, &budget);
         let mut model = PathModel::default();
         let mut now = Instant::now();
         model.begin(now);
@@ -459,7 +488,7 @@ mod tests {
     #[test]
     fn without_an_rtt_nothing_grows() {
         let budget = GrowthBudget::new(1 << 20);
-        let tune = Autotune::new(&ReceiveAutotune::new(1 << 20, budget));
+        let mut tune = Autotune::new(&ReceiveAutotune::new(1 << 20, budget));
         let now = Instant::now();
         let mut model = PathModel::default();
         model.begin(now);
@@ -473,7 +502,7 @@ mod tests {
     #[test]
     fn growth_stops_at_the_maximum_window() {
         let budget = GrowthBudget::new(1 << 30);
-        let tune = autotune(300_000, &budget);
+        let mut tune = autotune(300_000, &budget);
         let mut model = PathModel::default();
         let now = Instant::now();
         model.begin(now);
@@ -509,10 +538,77 @@ mod tests {
         for i in 1..20 {
             rtt.sample(RTT * 5 / 4, confirmed + Duration::from_millis(500 * i));
         }
-        assert!(!rtt.probe_due(confirmed + RTT_PROBE_AFTER - Duration::from_millis(1)));
-        assert!(rtt.probe_due(confirmed + RTT_PROBE_AFTER));
-        rtt.probed(RTT * 5 / 4, confirmed + RTT_PROBE_AFTER);
-        assert!(!rtt.probe_due(confirmed + RTT_PROBE_AFTER * 2 - Duration::from_millis(1)));
+        let due = confirmed + RTT_PROBE_AFTER + RTT_SOFT_FOR;
+        assert!(!rtt.soft(confirmed + RTT_PROBE_AFTER - Duration::from_millis(1)));
+        assert!(rtt.soft(confirmed + RTT_PROBE_AFTER));
+        assert!(!rtt.probe_due(due - Duration::from_millis(1)));
+        assert!(!rtt.soft(due));
+        assert!(rtt.probe_due(due));
+        rtt.probed(RTT * 5 / 4, due);
+        assert!(!rtt.probe_due(due + RTT_PROBE_AFTER + RTT_SOFT_FOR - Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn a_sample_near_the_min_in_the_soft_spell_spares_the_probe() {
+        let mut rtt = MinRtt::default();
+        let start = Instant::now();
+        rtt.sample(RTT, start);
+        let soft = start + RTT_PROBE_AFTER + Duration::from_secs(1);
+        assert!(rtt.soft(soft));
+        rtt.sample(RTT * 9 / 8, soft);
+        assert!(!rtt.soft(soft));
+        assert!(!rtt.probe_due(start + RTT_PROBE_AFTER + RTT_SOFT_FOR));
+    }
+
+    #[test]
+    fn in_the_soft_spell_a_steady_window_holds_one_round_of_its_rate() {
+        let budget = GrowthBudget::new(1 << 30);
+        let mut tune = autotune(1 << 30, &budget);
+        let start = Instant::now();
+        let mut model = PathModel::default();
+        model.begin(start);
+        let mut now = start;
+        let mut window = None;
+        for _ in 0..FLAT_ROUNDS + 1 {
+            now += RTT;
+            window = tune.stream_window(&mut model, 65535, (80_000, 0), now);
+        }
+        assert_eq!(window, Some(90_000));
+        now = start + RTT_PROBE_AFTER;
+        window = tune.stream_window(&mut model, 65535, (80_000, 0), now);
+        assert_eq!(window, Some(80_000));
+        now = start + RTT_PROBE_AFTER + RTT_SOFT_FOR;
+        window = tune.stream_window(&mut model, 65535, (80_000, 0), now);
+        assert_eq!(window, Some(90_000));
+    }
+
+    #[test]
+    fn only_a_steady_window_its_rate_sized_since_the_min_was_confirmed_makes_a_probe_due() {
+        let budget = GrowthBudget::new(1 << 30);
+        let mut tune = autotune(1 << 30, &budget);
+        let start = Instant::now();
+        let due = start + RTT_PROBE_AFTER + RTT_SOFT_FOR;
+        let mut model = PathModel::default();
+        model.begin(start);
+        let mut now = start;
+        for _ in 0..FLAT_ROUNDS {
+            now += RTT;
+            tune.stream_window(&mut model, 65535, (1 << 20, 0), now);
+        }
+        assert!(!tune.rtt_probe_due(due));
+        now += RTT;
+        tune.stream_window(&mut model, 65535, (1 << 20, 0), now);
+        assert!(tune.rtt_probe_due(due));
+        tune.rtt_probed(RTT, due);
+        let mut slow = PathModel::default();
+        slow.begin(due);
+        now = due;
+        for _ in 0..FLAT_ROUNDS + 2 {
+            now += RTT;
+            let window = tune.stream_window(&mut slow, 65535, (100, 0), now);
+            assert_eq!(window, Some(LEAST_STREAM_WINDOW));
+        }
+        assert!(!tune.rtt_probe_due(due + RTT_PROBE_AFTER + RTT_SOFT_FOR));
     }
 
     #[test]

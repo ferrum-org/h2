@@ -771,3 +771,66 @@ async fn a_capped_download_the_client_cancels_returns_its_growth_to_the_next() {
         assert!(start.elapsed() < ideal * 5 / 4, "{:?}", start.elapsed());
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_eager_autotuned_server_credits_8_kib_or_more_and_the_connection_beside_a_stream_or_32_kib(
+) {
+    let link = link(64 * 1024, Duration::from_millis(10));
+    let io = link.server;
+    let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = read.clone();
+    tokio::spawn(async move {
+        let autotune = ReceiveAutotune::new(16 * MIB as u32, GrowthBudget::new(16 * MIB));
+        let mut server = server::Builder::new()
+            .eager_window_updates(true)
+            .receive_autotune(autotune)
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        while let Some(Ok((request, _respond))) = server.accept().await {
+            let counted = counted.clone();
+            tokio::spawn(async move {
+                let mut body = request.into_body();
+                while let Some(Ok(chunk)) = body.data().await {
+                    body.flow_control().release_capacity(chunk.len()).unwrap();
+                    counted.fetch_add(chunk.len(), Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    let (sender, connection) = client::handshake(link.client).await.unwrap();
+    tokio::spawn(connection);
+    let (_response, send) = sender
+        .ready()
+        .await
+        .unwrap()
+        .send_request(request(), false)
+        .unwrap();
+    tokio::spawn(send_body(send, 8 * MIB));
+    while read.load(Ordering::Relaxed) < 8 * MIB {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let frames = link.from_server.lock().unwrap();
+    let updates: Vec<(u32, u32)> = frames
+        .iter()
+        .filter(|(kind, ..)| *kind == 0x8)
+        .map(|(_, _, stream, payload)| {
+            let incr = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            (*stream, incr & 0x7fff_ffff)
+        })
+        .collect();
+    let streams = updates.iter().filter(|(stream, _)| *stream != 0).count();
+    assert!(
+        streams > 0 && streams <= 8 * MIB / (8 << 10),
+        "{streams} stream WINDOW_UPDATEs"
+    );
+    for (i, (stream, incr)) in updates.iter().enumerate() {
+        match *stream {
+            0 => assert!(
+                (i > 0 && updates[i - 1].0 != 0) || *incr >= 32 << 10,
+                "{incr} bytes of connection credit alone at {i}"
+            ),
+            _ => assert!(*incr >= 8 << 10, "{incr} bytes of stream credit at {i}"),
+        }
+    }
+}

@@ -70,6 +70,7 @@ pub(super) struct Recv {
     autotune: Option<Autotune>,
 
     credit_held: bool,
+    stream_credits_sent: usize,
 
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     stream_boost: WindowSize,
@@ -131,11 +132,17 @@ impl Recv {
             buffer: Buffer::new(),
             is_push_enabled: config.local_push_enabled,
             is_extended_connect_protocol_enabled: config.extended_connect_protocol_enabled,
-            window_updates: config.window_updates,
+            window_updates: match (config.window_updates, &config.receive_autotune) {
+                (crate::Refresh::Eager | crate::Refresh::Half, Some(_)) if peer.is_server() => {
+                    crate::Refresh::Batched
+                }
+                (refresh, _) => refresh,
+            },
             connection_window_on_receive: config.connection_window_on_receive,
             unread: 0,
             autotune: config.receive_autotune.as_ref().map(Autotune::new),
             credit_held: false,
+            stream_credits_sent: 0,
             stream_boost: config.stream_boost,
         }
     }
@@ -1305,6 +1312,18 @@ impl Recv {
             return self.send_connection_window_update(dst);
         }
 
+        if self.window_updates == crate::Refresh::Batched {
+            let before = self.stream_credits_sent;
+            if self.send_stream_window_updates(store, counts, dst)? == BufferStatus::CodecFull {
+                return Ok(BufferStatus::CodecFull);
+            }
+            let beside_stream = self.stream_credits_sent != before;
+            let incr = self
+                .flow
+                .unclaimed_connection(beside_stream, self.in_flight_data);
+            return self.buffer_connection_window_update(incr, dst);
+        }
+
         // Send any pending connection level window updates
         if self.send_connection_window_update(dst)? == BufferStatus::CodecFull {
             return Ok(BufferStatus::CodecFull);
@@ -1331,10 +1350,22 @@ impl Recv {
         T: AsyncWrite + Unpin,
         B: Buf,
     {
-        if let Some(incr) = self
+        let incr = self
             .flow
-            .unclaimed_capacity(self.window_updates, self.in_flight_data)
-        {
+            .unclaimed_capacity(self.window_updates, self.in_flight_data);
+        self.buffer_connection_window_update(incr, dst)
+    }
+
+    fn buffer_connection_window_update<T, B>(
+        &mut self,
+        incr: Option<WindowSize>,
+        dst: &mut Codec<T, Prioritized<B>>,
+    ) -> io::Result<BufferStatus>
+    where
+        T: AsyncWrite + Unpin,
+        B: Buf,
+    {
+        if let Some(incr) = incr {
             let frame = frame::WindowUpdate::new(StreamId::zero(), incr);
 
             // Ensure the codec has capacity
@@ -1398,6 +1429,7 @@ impl Recv {
                     .recv_flow
                     .unclaimed_capacity(self.window_updates, stream.in_flight_recv_data)
                 {
+                    self.stream_credits_sent += 1;
                     // Create the WINDOW_UPDATE frame
                     let frame = frame::WindowUpdate::new(stream.id, incr);
 
