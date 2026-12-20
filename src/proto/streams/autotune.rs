@@ -17,12 +17,14 @@ const STARTUP_GAIN: Gain = Gain(4, 1);
 const STEADY_GAIN: Gain = Gain(5, 4);
 const SEND_GAIN: Gain = Gain(2, 1);
 const LONGEST_CREDIT_LOOP: Gain = Gain(8, 1);
+const LEAST_STREAM_WINDOW: WindowSize = 32 * 1024;
 
 #[derive(Debug, Default)]
 pub(super) struct PathModel {
     round_start: Option<Instant>,
     round_bytes: u64,
     round_held: WindowSize,
+    gap: Option<(u64, Duration)>,
     held: WindowSize,
     rates: [u64; RATE_ROUNDS],
     next: usize,
@@ -50,7 +52,14 @@ impl PathModel {
         if elapsed < rtt {
             return None;
         }
-        let rate = u128::from(self.round_bytes) * 1_000_000_000 / elapsed.as_nanos().max(1);
+        let (bytes, span) = match self.gap.take() {
+            Some((bytes, span)) => (bytes + self.round_bytes, span + elapsed),
+            None => (self.round_bytes, elapsed),
+        };
+        if elapsed >= rtt * 2 {
+            self.gap = Some((self.round_bytes, elapsed));
+        }
+        let rate = u128::from(bytes) * 1_000_000_000 / span.as_nanos().max(1);
         self.rates[self.next] = rate.min(u128::from(u64::MAX)) as u64;
         self.next = (self.next + 1) % RATE_ROUNDS;
         self.round_start = Some(now);
@@ -150,7 +159,7 @@ impl Autotune {
         self.rtt.probe_due(now)
     }
 
-    pub(super) fn stream_growth(
+    pub(super) fn stream_window(
         &self,
         model: &mut PathModel,
         initial: WindowSize,
@@ -160,8 +169,10 @@ impl Autotune {
         let rtt = self.rtt.min()?;
         let rate = model.deliver(read, unclaimed, now, rtt)?;
         let window = window_for(rate, rtt, model.gain()).saturating_add(model.held);
-        let room = self.max_window.saturating_sub(initial);
-        Some(window.saturating_sub(initial).min(room))
+        Some(window.clamp(
+            initial.min(LEAST_STREAM_WINDOW),
+            initial.max(self.max_window),
+        ))
     }
 
     pub(super) fn connection_window(
@@ -310,26 +321,22 @@ mod tests {
         let mut model = PathModel::default();
         let mut now = Instant::now();
         model.begin(now);
-        assert_eq!(tune.stream_growth(&mut model, 65535, (65535, 0), now), None);
+        assert_eq!(tune.stream_window(&mut model, 65535, (65535, 0), now), None);
         now += RTT - Duration::from_millis(1);
-        assert_eq!(tune.stream_growth(&mut model, 65535, (1, 0), now), None);
+        assert_eq!(tune.stream_window(&mut model, 65535, (1, 0), now), None);
         now += Duration::from_millis(1);
-        let grown = tune.stream_growth(&mut model, 65535, (0, 0), now);
-        assert_eq!(grown, Some(4 * 65536 - 65535));
+        let grown = tune.stream_window(&mut model, 65535, (0, 0), now);
+        assert_eq!(grown, Some(4 * 65536));
         for _ in 1..FLAT_ROUNDS {
             now += RTT;
             let window = tune
-                .stream_growth(&mut model, 65535, (65536, 0), now)
-                .unwrap()
-                + 65535;
+                .stream_window(&mut model, 65535, (65536, 0), now)
+                .unwrap();
             assert!(window >= 2 * 65535, "{window}");
         }
         now += RTT;
-        let steady = tune
-            .stream_growth(&mut model, 65535, (65536, 0), now)
-            .unwrap()
-            + 65535;
-        assert_eq!(steady, 65536 * 5 / 4);
+        let steady = tune.stream_window(&mut model, 65535, (65536, 0), now);
+        assert_eq!(steady, Some(65536 * 5 / 4));
     }
 
     #[test]
@@ -343,16 +350,15 @@ mod tests {
         for _ in 0..5 {
             now += RTT;
             let window = tune
-                .stream_growth(&mut model, 65535, (read, 0), now)
-                .unwrap()
-                + 65535;
+                .stream_window(&mut model, 65535, (read, 0), now)
+                .unwrap();
             assert_eq!(window, read * 4);
             read = window;
         }
     }
 
     #[test]
-    fn a_slow_or_idle_reader_wants_no_growth_once_its_fast_rounds_age_out() {
+    fn a_slow_or_idle_reader_falls_to_the_least_window_once_its_fast_rounds_age_out() {
         let budget = GrowthBudget::new(1 << 30);
         let tune = autotune(1 << 30, &budget);
         let mut model = PathModel::default();
@@ -360,23 +366,78 @@ mod tests {
         model.begin(now);
         now += RTT;
         assert!(
-            tune.stream_growth(&mut model, 65535, (1 << 20, 0), now)
+            tune.stream_window(&mut model, 65535, (1 << 20, 0), now)
                 .unwrap()
-                > 0
+                > 65535
         );
         for _ in 0..RATE_ROUNDS - 1 {
             now += RTT * 20;
             assert!(
-                tune.stream_growth(&mut model, 65535, (100, 0), now)
+                tune.stream_window(&mut model, 65535, (100, 0), now)
                     .unwrap()
-                    > 0
+                    > 65535
             );
         }
         now += RTT * 20;
         assert_eq!(
-            tune.stream_growth(&mut model, 65535, (100, 0), now),
-            Some(0)
+            tune.stream_window(&mut model, 65535, (100, 0), now),
+            Some(LEAST_STREAM_WINDOW)
         );
+    }
+
+    #[test]
+    fn a_window_below_the_initial_one_follows_the_rate_down_to_32_kib() {
+        let budget = GrowthBudget::new(1 << 30);
+        let tune = autotune(1 << 30, &budget);
+        let mut model = PathModel::default();
+        let mut now = Instant::now();
+        model.begin(now);
+        let mut window = 0;
+        for _ in 0..FLAT_ROUNDS + 1 {
+            now += RTT;
+            window = tune
+                .stream_window(&mut model, 65535, (40_000, 0), now)
+                .unwrap();
+        }
+        assert_eq!(window, 50_000);
+        assert_eq!(
+            tune.stream_window(&mut model, 16_384, (40_000, 0), now + RTT),
+            Some(50_000)
+        );
+        let mut slow = PathModel::default();
+        slow.begin(now);
+        for _ in 0..FLAT_ROUNDS + 1 {
+            now += RTT;
+            window = tune
+                .stream_window(&mut slow, 65535, (10_000, 0), now)
+                .unwrap();
+        }
+        assert_eq!(window, LEAST_STREAM_WINDOW);
+        assert_eq!(
+            tune.stream_window(&mut slow, 16_384, (10_000, 0), now + RTT),
+            Some(16_384)
+        );
+    }
+
+    #[test]
+    fn a_burst_after_a_gap_is_measured_over_the_gap_too() {
+        let budget = GrowthBudget::new(1 << 30);
+        let tune = autotune(1 << 30, &budget);
+        let mut model = PathModel::default();
+        let mut now = Instant::now();
+        model.begin(now);
+        for _ in 0..FLAT_ROUNDS + 1 {
+            now += RTT;
+            tune.stream_window(&mut model, 65535, (10_000, 0), now);
+        }
+        now += RTT * 12;
+        tune.stream_window(&mut model, 65535, (10_000, 0), now);
+        now += RTT;
+        let burst = tune.stream_window(&mut model, 65535, (120_000, 0), now);
+        assert_eq!(burst, Some(LEAST_STREAM_WINDOW));
+        now += RTT;
+        let next = tune.stream_window(&mut model, 65535, (120_000, 0), now);
+        assert_eq!(next, Some(150_000));
     }
 
     #[test]
@@ -387,15 +448,12 @@ mod tests {
         let mut now = Instant::now();
         model.begin(now);
         assert_eq!(
-            tune.stream_growth(&mut model, 65535, (30_000, 30_000), now),
+            tune.stream_window(&mut model, 65535, (30_000, 30_000), now),
             None
         );
         now += RTT;
-        let window = tune
-            .stream_growth(&mut model, 65535, (35_536, 5_000), now)
-            .unwrap()
-            + 65535;
-        assert_eq!(window, 4 * 65536 + 30_000);
+        let window = tune.stream_window(&mut model, 65535, (35_536, 5_000), now);
+        assert_eq!(window, Some(4 * 65536 + 30_000));
     }
 
     #[test]
@@ -407,7 +465,7 @@ mod tests {
         model.begin(now);
         let later = now + Duration::from_secs(1);
         assert_eq!(
-            tune.stream_growth(&mut model, 65535, (65535, 0), later),
+            tune.stream_window(&mut model, 65535, (65535, 0), later),
             None
         );
     }
@@ -419,8 +477,8 @@ mod tests {
         let mut model = PathModel::default();
         let now = Instant::now();
         model.begin(now);
-        let grown = tune.stream_growth(&mut model, 65535, (1 << 24, 0), now + RTT);
-        assert_eq!(grown, Some(300_000 - 65535));
+        let grown = tune.stream_window(&mut model, 65535, (1 << 24, 0), now + RTT);
+        assert_eq!(grown, Some(300_000));
     }
 
     #[test]

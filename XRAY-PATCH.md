@@ -545,17 +545,23 @@ watch, so nothing parses the byte stream a second time.
   unless SETTINGS say otherwise) and only a WINDOW_UPDATE on that stream
   ever changes it; SETTINGS never change. Per stream, from its first DATA,
   rounds of at least one minimum round trip each measure what the reader
-  released (bytes over the round's length); the window is the highest of
+  released (bytes over the round's length; a round that follows one of at
+  least two minimum round trips, a gap in which the reader got nothing,
+  counts that one's bytes and length too, so what a stall held back and
+  then hands over at once is not taken for the path's rate); the window is
+  the highest of
   the last six rounds' rates times the minimum round trip, times 4 while
   that rate still rises (by a quarter within three rounds) and 1.25 once it
   has not, plus the most credit the stream held back by its own refresh
   rule in the last round (so a rule that coalesces credit, upstream's half
-  of the window left, does not starve the path). Growth above the
-  initial window is taken from the budget (up to `max_window`); a window
-  above its target is brought down by withholding credit the reader
-  releases, which goes back to the budget. A reader that is slow or stops
+  of the window left, does not starve the path), never below 32 KiB (or
+  the initial window, if smaller). Growth above the initial window is
+  taken from the budget (up to `max_window`); a window above its target is
+  brought down by withholding credit the reader releases, which goes back
+  to the budget above the initial window and stays the stream's own below
+  it, given back as the target rises. A reader that is slow or stops
   never grows (a stopped one ends no round), and a slow one's window falls
-  back to the initial one as its fast rounds age out. Closed receive halves
+  to its rate's, at least 32 KiB, as its fast rounds age out. Closed receive halves
   and dropped readers return the rest, and a dropped connection returns
   what its streams held. The connection window is four times the
   connection's rate (credit as it arrives with section 14) times the
@@ -611,7 +617,16 @@ watch, so nothing parses the byte stream a second time.
   receiving side: the path's delivery rate times its least round trip, with
   BBR's start-up and steady gains (its start-up's 2/ln 2 becomes 4: a
   window raised now carries its data a round later), so the sender's queue
-  stays within a quarter of a round trip.
+  stays within a quarter of a round trip. Held at the initial window, a Go
+  client uploading at 1.5 Mbit/s of a 2 Mbit/s uplink at 80 ms, beside a
+  download of the same connection, kept its 64 KiB queued in its socket,
+  about 300 ms; the download's ACKs, about 730 a second, then overflowed
+  the uplink's 100-packet queue behind it, and the client's retransmits
+  stalled the uplink for up to 0.6 s at a time. Those stalls handed the
+  server about 100 KB at once, which one round took for a rate several
+  times the link's, and the window grew to 195 KB until the gap rule.
+  With both, an echo beside the transfers took 90-130 ms up instead of
+  230 (`h2_slow_client.py` L2 S3, ferrum's PR #185).
 - Measured (`autotune_tests`, simulated 64 KiB/ms link, 20 ms RTT, paused
   time, upstream's half-window credit): one download reaches 32 MiB within
   1.25 times its link time, its window under twice the bandwidth-delay
@@ -622,7 +637,8 @@ watch, so nothing parses the byte stream a second time.
   16 KiB/ms whose round trip goes from 20 to 100 ms carries the link again
   within 15 s; a 20 min download at 1 KiB/ms and 200 ms keeps its queue
   under half a round trip and 90 % of the link.
-- Tests: `proto::streams::autotune::tests` (the rules at their edges),
+- Tests: `proto::streams::autotune::tests` (the rules at their edges, a
+  window below the initial one down to 32 KiB, a burst after a gap),
   `autotune_tests` (the above, shared budgets returned on drop, no
   SETTINGS, PING rate, the PING's payload and gate, the round trip step,
   the long download), xray-xhttp

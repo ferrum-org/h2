@@ -608,21 +608,34 @@ impl Recv {
         let available = stream.recv_flow.available().as_size();
         let unclaimed = available.saturating_sub(stream.recv_flow.window_size());
         let read = (released, unclaimed + released);
+        let initial = self.init_window_sz;
         let model = &mut stream.recv_model;
-        if let Some(wanted) = autotune.stream_growth(model, self.init_window_sz, read, now) {
+        let mut credit = released;
+        if let Some(window) = autotune.stream_window(model, initial, read, now) {
+            stream.recv_below = initial.saturating_sub(window);
+            let wanted = window.saturating_sub(initial);
             if wanted > stream.recv_growth {
                 stream.recv_shrink = 0;
                 let got = autotune.grow(wanted - stream.recv_growth);
                 stream.recv_growth += got;
-                return released + got;
+                credit += got;
+            } else {
+                stream.recv_shrink = stream.recv_growth - wanted;
             }
-            stream.recv_shrink = stream.recv_growth - wanted;
         }
-        let back = released.min(stream.recv_shrink);
+        let back = credit.min(stream.recv_shrink);
         stream.recv_shrink -= back;
         stream.recv_growth -= back;
         autotune.give_back(back);
-        released - back
+        credit -= back;
+        if stream.recv_withheld < stream.recv_below {
+            let hold = credit.min(stream.recv_below - stream.recv_withheld);
+            stream.recv_withheld += hold;
+            return credit - hold;
+        }
+        let back = stream.recv_withheld - stream.recv_below;
+        stream.recv_withheld -= back;
+        credit + back
     }
 
     fn grow_connection_window(&mut self, credited: WindowSize, task: &mut Option<Waker>) {
