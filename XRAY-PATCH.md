@@ -540,7 +540,9 @@ watch, so nothing parses the byte stream a second time.
   `recv_shrink`, `recv_model`), `proto/ping_pong.rs` (`send_rtt_probe`,
   the drain probe), `proto/settings.rs` and `proto/connection.rs` (the RTT
   samples), `recv.rs` and `prioritize.rs` (credit and the send cap held
-  for the drain probe).
+  for the drain probe), `proto/streams/flow_control.rs`
+  (`batched_threshold`, `unclaimed_connection`) and `lib.rs`
+  (`Refresh::Batched`, the credit cadence).
 - What: each stream's receive window starts at the initial window (65,535
   unless SETTINGS say otherwise) and only a WINDOW_UPDATE on that stream
   ever changes it; SETTINGS never change. Per stream, from its first DATA,
@@ -551,8 +553,8 @@ watch, so nothing parses the byte stream a second time.
   then hands over at once is not taken for the path's rate); the window is
   the highest of
   the last six rounds' rates times the minimum round trip, times 4 while
-  that rate still rises (by a quarter within three rounds) and 1.25 once it
-  has not, plus the most credit the stream held back by its own refresh
+  that rate still rises (by a quarter within three rounds) and 9/8 once it
+  has not (1 in the soft spell below), plus the most credit the stream held back by its own refresh
   rule in the last round (so a rule that coalesces credit, upstream's half
   of the window left, does not starve the path), never below 32 KiB (or
   the initial window, if smaller). Growth above the initial window is
@@ -575,9 +577,17 @@ watch, so nothing parses the byte stream a second time.
   so a grpc-go server, whose own DATA resets its strikes, never counts it
   toward `too_many_pings`. Until a sample exists nothing grows.
 - Drain probe (BBR's ProbeRTT): once no sample came within an eighth of the
-  least for 10 s, the next probe PING holds every WINDOW_UPDATE (and
-  section 25's sends) until its ACK, then sends a second PING at once and
-  holds until that one's ACK. By the first ACK the peer has sent what it
+  least for 10 s, a soft spell of 3 s sizes every steady window at gain 1,
+  one round trip of its rate, which drains what the 9/8 queued; a sample
+  within an eighth of the least in it confirms the least and ends it. If
+  none came, the next probe PING holds every WINDOW_UPDATE (and section
+  25's sends) until its ACK, then sends a second PING at once and holds
+  until that one's ACK. The probe goes only if, since the least was last
+  confirmed, a steady window was sized above 32 KiB (or a capped stream
+  with a steady credit rate met its cap, section 25): a connection whose
+  windows no round trip sized (an idle one, a slow reader's, a 2 Mbit/s
+  upload at 80 ms, whose window stays at 32 KiB) has nothing a stale least
+  could shrink, and a probe there would only stall it. By the first ACK the peer has sent what it
   was credited, so nothing of this connection's queues ahead of the second,
   whose time replaces the least sample. A path whose round trip rose (a
   route change, a handover) is followed within about 10 s; before, the
@@ -588,8 +598,17 @@ watch, so nothing parses the byte stream a second time.
   on a timer instead takes that queue in at every expiry: with 150 s
   buckets a 20 min download at 8 Mbit/s and 200 ms stood behind 900 ms of
   queue, here 81 ms. The probe stalls the connection for about two round
-  trips each 10 s of bulk transfer (1024 bytes/ms at 200 ms: 96 % of the
+  trips each 13 s of bulk transfer (1024 bytes/ms at 200 ms: 96 % of the
   link).
+- Credit cadence (`Refresh::Batched`): a server that would credit as x/net
+  does (every 4 KiB read) or at half the window, with autotune, credits a
+  stream once 8 KiB or a twelfth of its window (what is unread counted in)
+  is read, or the rest of a smaller window, and the connection in the same
+  write as any stream credit, alone only once 32 KiB or a twelfth of its
+  window is unclaimed. A Go client ACKs every segment that carries no data
+  of its own: per 4 KiB a stream and a connection WINDOW_UPDATE, written
+  apart, took 106-155 pure ACKs a second of a 2 Mbit/s uplink beside an
+  upload; written together, 4. A client keeps its own cadence.
 - PING payload and gate: `ReceiveAutotune::rtt_ping_payload` sends another
   payload than grpc-go's, `ReceiveAutotune::rtt_ping_after` sends none
   while its flag is false. XHTTP with `h2Flow` gives each connection a
@@ -615,9 +634,11 @@ watch, so nothing parses the byte stream a second time.
   echo beside the upload took 980 ms one way instead of the 223 ms of the
   fork's former governor. The window here is BBR's model, from the
   receiving side: the path's delivery rate times its least round trip, with
-  BBR's start-up and steady gains (its start-up's 2/ln 2 becomes 4: a
-  window raised now carries its data a round later), so the sender's queue
-  stays within a quarter of a round trip. Held at the initial window, a Go
+  BBR's start-up gain (its 2/ln 2 becomes 4: a window raised now carries
+  its data a round later) and a steady gain of 9/8, so the sender's queue
+  stays within an eighth of a round trip (with BBR's 1.25 an echo beside a
+  Go client's 10 Mbit/s upload at 100 ms took 131 ms, the fork's governor
+  122, this 120, at the same rate). Held at the initial window, a Go
   client uploading at 1.5 Mbit/s of a 2 Mbit/s uplink at 80 ms, beside a
   download of the same connection, kept its 64 KiB queued in its socket,
   about 300 ms; the download's ACKs, about 730 a second, then overflowed
@@ -638,10 +659,14 @@ watch, so nothing parses the byte stream a second time.
   within 15 s; a 20 min download at 1 KiB/ms and 200 ms keeps its queue
   under half a round trip and 90 % of the link.
 - Tests: `proto::streams::autotune::tests` (the rules at their edges, a
-  window below the initial one down to 32 KiB, a burst after a gap),
+  window below the initial one down to 32 KiB, a burst after a gap, the
+  soft spell and a sample that ends it, a probe only after a steady window
+  or a capped stream since the least was confirmed),
+  `flow_control::browser_tests::batched_credit_goes_at_8_kib_a_twelfth_or_the_rest_and_the_connection_beside_or_at_32_kib`,
   `autotune_tests` (the above, shared budgets returned on drop, no
   SETTINGS, PING rate, the PING's payload and gate, the round trip step,
-  the long download), xray-xhttp
+  the long download, an eager server's credit of 8 KiB or more with the
+  connection's beside it), xray-xhttp
   `listener::tests::an_h2_flow_server_pings_only_after_an_accepted_request`,
   xray-grpc `receive_autotune` (64 stalled tunnels
   on the gRPC server hold at most 64 initial windows and the 16 MiB budget),
