@@ -371,6 +371,49 @@ pub fn with_connection_window_on_receive_up_to<R>(limit: u32, f: impl FnOnce() -
     f()
 }
 
+/// XRAY PATCH: what a client connection's streams hold unread
+/// ([`client::Builder::receive_gauge`]), for a pool that keeps new
+/// requests off a connection whose readers hold its limit.
+#[derive(Clone, Debug, Default)]
+pub struct ReceiveGauge(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl ReceiveGauge {
+    /// A gauge at 0.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bytes received and not yet read.
+    pub fn unread(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn set(&self, unread: u64) {
+        self.0.store(unread, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+thread_local! {
+    static RECEIVE_GAUGE: std::cell::RefCell<Option<ReceiveGauge>> = const { std::cell::RefCell::new(None) };
+}
+
+/// XRAY PATCH: runs `f` with every `client::Builder` it creates on this
+/// thread showing its unread bytes on `gauge`. For hyper.
+pub fn with_receive_gauge<R>(gauge: ReceiveGauge, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<ReceiveGauge>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            RECEIVE_GAUGE.with(|g| *g.borrow_mut() = self.0.take());
+        }
+    }
+    let _reset = Reset(RECEIVE_GAUGE.with(|g| g.borrow_mut().replace(gauge)));
+    f()
+}
+
+pub(crate) fn receive_gauge_default() -> Option<ReceiveGauge> {
+    RECEIVE_GAUGE.with(|g| g.borrow().clone())
+}
+
 pub(crate) fn connection_window_on_receive_default() -> u64 {
     CONN_ON_RECEIVE.with(|c| c.get()) as u64
 }

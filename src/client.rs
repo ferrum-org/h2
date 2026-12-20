@@ -358,6 +358,9 @@ pub struct Builder {
     /// the streams hold no more than this unread (0: never).
     connection_window_on_receive: u64,
 
+    /// XRAY PATCH: [`crate::ReceiveGauge`].
+    receive_gauge: Option<crate::ReceiveGauge>,
+
     /// XRAY PATCH (section 23): [`crate::with_browser_receive`]'s.
     browser: Option<crate::BrowserReceive>,
 
@@ -700,6 +703,7 @@ impl Builder {
             data_frame_budget: proto::DataFrameBudget::Auto,
             window_updates: crate::window_updates_default(),
             connection_window_on_receive: crate::connection_window_on_receive_default(),
+            receive_gauge: crate::receive_gauge_default(),
             browser: crate::browser_default(),
             peer_sized_data_frames: false,
             receive_autotune: crate::receive_autotune_default(),
@@ -1228,6 +1232,13 @@ impl Builder {
         self
     }
 
+    /// XRAY PATCH: `gauge` shows what the connection's streams hold
+    /// unread, as [`Self::connection_window_on_receive_up_to`] counts it.
+    pub fn receive_gauge(&mut self, gauge: crate::ReceiveGauge) -> &mut Self {
+        self.receive_gauge = Some(gauge);
+        self
+    }
+
     /// XRAY PATCH (section 24): each stream's receive window starts at the
     /// initial window and follows, by stream WINDOW_UPDATE only, what the
     /// stream reads per least round trip; growth comes from the autotune's
@@ -1484,6 +1495,7 @@ where
                 data_frame_budget: builder.data_frame_budget,
                 window_updates: builder.window_updates,
                 connection_window_on_receive: builder.connection_window_on_receive,
+                receive_gauge: builder.receive_gauge.clone(),
                 stream_boost: builder.browser.map_or(0, |b| b.stream_boost),
                 peer_sized_data_frames: builder.peer_sized_data_frames,
                 receive_autotune: builder.receive_autotune.clone(),

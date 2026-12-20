@@ -91,6 +91,10 @@ pub struct Config {
     /// never (upstream), `u64::MAX` always.
     pub connection_window_on_receive: u64,
 
+    /// XRAY PATCH: [`crate::ReceiveGauge`] mirrors what the streams hold
+    /// unread.
+    pub receive_gauge: Option<crate::ReceiveGauge>,
+
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     pub stream_boost: crate::proto::WindowSize,
 

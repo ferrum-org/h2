@@ -1173,8 +1173,10 @@ impl Builder {
     /// XRAY PATCH (section 25): a stream sends no more than `floor` bytes
     /// the client has not credited, or more as the client credits faster,
     /// taking what it grows above `floor` from a budget of `growth` bytes
-    /// per connection when one is given; off for a client whose SETTINGS
-    /// carry a header table size.
+    /// per connection when one is given. Until the client credits a stream
+    /// with an eighth of its initial window or less, a stream may also be
+    /// sent half that window and a frame, so a client that credits only at
+    /// half its window never stalls.
     pub fn send_cap(&mut self, floor: u32, growth: Option<u32>) -> &mut Self {
         self.send_cap = Some((floor, growth));
         self
@@ -1693,6 +1695,7 @@ where
                             data_frame_budget: self.builder.data_frame_budget,
                             window_updates: self.builder.window_updates,
                             connection_window_on_receive: self.builder.connection_window_on_receive,
+                            receive_gauge: None,
                             stream_boost: 0,
                             peer_sized_data_frames: self.builder.peer_sized_data_frames,
                             receive_autotune: self.builder.receive_autotune.clone(),

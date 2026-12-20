@@ -117,7 +117,7 @@ impl Prioritize {
             wrote_data_or_headers: false,
             send_cap: config
                 .send_cap
-                .map(|(floor, growth)| SendCap::new(floor, growth)),
+                .map(|(floor, growth)| SendCap::new(floor, growth, config.remote_init_window_sz)),
             capped_data_sent: false,
             cap_held: false,
         }
@@ -133,6 +133,31 @@ impl Prioritize {
         self.send_cap
             .as_ref()
             .map_or(false, |cap| cap.rtt_probe_due(now))
+    }
+
+    /// The peer's SETTINGS_INITIAL_WINDOW_SIZE changed.
+    pub fn peer_initial_window(&mut self, size: WindowSize) {
+        if let Some(cap) = &mut self.send_cap {
+            cap.peer_initial_window(size);
+        }
+    }
+
+    /// Past the send cap's late-credit deadline, raises the caps of the
+    /// streams and gives them capacity; else the deadline, if any.
+    pub fn late_credit_check(
+        &mut self,
+        now: tokio::time::Instant,
+        store: &mut Store,
+    ) -> Option<tokio::time::Instant> {
+        let deadline = self.send_cap.as_ref()?.late_deadline()?;
+        if now < deadline {
+            return Some(deadline);
+        }
+        if let Some(cap) = &mut self.send_cap {
+            cap.credits_late();
+        }
+        store.for_each(|mut stream| self.try_assign_capacity(&mut stream));
+        None
     }
 
     pub fn take_capped_data_sent(&mut self) -> bool {
@@ -155,14 +180,6 @@ impl Prioritize {
         if std::mem::take(&mut self.cap_held) {
             store.for_each(|mut stream| self.try_assign_capacity(&mut stream));
         }
-    }
-
-    pub fn drop_send_cap(&mut self, store: &mut Store) {
-        if self.send_cap.take().is_none() {
-            return;
-        }
-        self.cap_held = false;
-        store.for_each(|mut stream| self.try_assign_capacity(&mut stream));
     }
 
     fn cap_room(&self, stream: &store::Ptr) -> WindowSize {
@@ -352,10 +369,14 @@ impl Prioritize {
         }
     }
 
+    /// `credit`: a WINDOW_UPDATE, with the peer's initial stream window;
+    /// `None` for a SETTINGS_INITIAL_WINDOW_SIZE increase, which opens the
+    /// window without anything having been read.
     pub fn recv_stream_window_update(
         &mut self,
         inc: WindowSize,
         stream: &mut store::Ptr,
+        credit: Option<WindowSize>,
     ) -> Result<(), Reason> {
         let span = tracing::trace_span!(
             "recv_stream_window_update",
@@ -373,8 +394,8 @@ impl Prioritize {
 
         // Update the stream level flow control.
         stream.send_flow.inc_window(inc)?;
-        if let Some(cap) = &self.send_cap {
-            cap.credited(stream, inc, tokio::time::Instant::now());
+        if let (Some(cap), Some(initial)) = (&mut self.send_cap, credit) {
+            cap.credited(stream, inc, initial, tokio::time::Instant::now());
         }
 
         // If the stream is waiting on additional capacity, then this will
@@ -502,11 +523,15 @@ impl Prioritize {
             // Can't assign more than what is available
             stream.send_flow.window_size() - stream.send_flow.available().as_size(),
         );
+        if let Some(cap) = &self.send_cap {
+            cap.boost(stream);
+        }
         let room = self.cap_room(stream);
         if room < additional && !self.cap_held {
             stream.send_limited = true;
             if let Some(cap) = &mut self.send_cap {
                 cap.capped(stream, tokio::time::Instant::now());
+                cap.limited(tokio::time::Instant::now());
             }
         }
         let additional = additional.min(room);
@@ -931,7 +956,9 @@ impl Prioritize {
                             }
                             (eos, len)
                         });
-                    if eos {
+                    // The last fragment, not the first of a split one: what
+                    // is still queued keeps the stream's growth.
+                    if frame.is_end_stream() {
                         if let Some(cap) = &self.send_cap {
                             cap.release(&mut stream);
                         }
@@ -957,6 +984,15 @@ impl Prioritize {
                         }
                     }
                     Frame::PushPromise(pp)
+                }
+                Some(Frame::Headers(headers)) => {
+                    // Trailers end the stream too.
+                    if headers.is_end_stream() {
+                        if let Some(cap) = &self.send_cap {
+                            cap.release(&mut stream);
+                        }
+                    }
+                    Frame::Headers(headers)
                 }
                 Some(frame) => frame.map(|_| {
                     unreachable!(

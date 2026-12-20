@@ -457,6 +457,10 @@ async fn capped_downloads_whose_readers_stop_or_crawl_hold_the_floor() {
     let link = link(64 * 1024, Duration::from_millis(10));
     serve_capped_downloads(link.server, 64 * MIB);
     let sender = xnet_client(link.client).await;
+    // A read credits early, so the client is capped from here on.
+    let mut first = open(&sender).await;
+    read(&mut first, CHUNK).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let mut stopped = Vec::new();
     for _ in 0..8 {
         stopped.push(open(&sender).await);
@@ -471,6 +475,78 @@ async fn capped_downloads_whose_readers_stop_or_crawl_hold_the_floor() {
         assert_eq!(body.flow_control().used_capacity(), FLOOR as usize);
     }
     assert!(slow.flow_control().used_capacity() <= FLOOR as usize);
+}
+
+/// Before any early credit a stopped reader and one that credits at half
+/// its window look alike: each is sent half its window and a frame, enough
+/// for the second to credit, and no more.
+#[tokio::test(start_paused = true)]
+async fn readers_that_stop_before_any_credit_hold_half_their_window_and_a_frame() {
+    let link = link(64 * 1024, Duration::from_millis(10));
+    serve_capped_downloads(link.server, 64 * MIB);
+    let sender = xnet_client(link.client).await;
+    let mut stopped = Vec::new();
+    for _ in 0..8 {
+        stopped.push(open(&sender).await);
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for body in &mut stopped {
+        assert_eq!(body.flow_control().used_capacity(), 2 * MIB + CHUNK);
+    }
+}
+
+/// SETTINGS_INITIAL_WINDOW_SIZE opens the window without crediting what
+/// was sent: a stopped reader still holds the floor.
+#[tokio::test(start_paused = true)]
+async fn a_larger_initial_window_is_no_credit() {
+    let link = link(64 * 1024, Duration::from_millis(10));
+    serve_capped_downloads(link.server, 64 * MIB);
+    let (sender, mut connection) = client::Builder::new()
+        .initial_window_size(MIB as u32)
+        .initial_connection_window_size(64 * MIB as u32)
+        .eager_window_updates(true)
+        .handshake::<_, Bytes>(link.client)
+        .await
+        .unwrap();
+    let mut first = open_on(&sender, &mut connection).await;
+    let drive = async {
+        read(&mut first, CHUNK).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    tokio::select! {
+        _ = &mut connection => unreachable!(),
+        _ = drive => {}
+    }
+    let mut stopped = open_on(&sender, &mut connection).await;
+    for grow in [false, true] {
+        if grow {
+            connection.set_initial_window_size(8 * MIB as u32).unwrap();
+        }
+        let wait = tokio::time::sleep(Duration::from_secs(2));
+        tokio::select! {
+            _ = &mut connection => unreachable!(),
+            _ = wait => {}
+        }
+        assert_eq!(
+            stopped.flow_control().used_capacity(),
+            FLOOR as usize,
+            "{grow}"
+        );
+    }
+}
+
+async fn open_on(
+    sender: &client::SendRequest<Bytes>,
+    connection: &mut client::Connection<DuplexStream, Bytes>,
+) -> RecvStream {
+    let open = open(sender);
+    tokio::pin!(open);
+    loop {
+        tokio::select! {
+            body = &mut open => return body,
+            _ = &mut *connection => unreachable!(),
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -534,18 +610,35 @@ async fn a_reader_crediting_at_half_its_window_is_not_capped_when_its_settings_s
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_cap_stalls_a_reader_crediting_at_half_its_window_that_says_no_header_table() {
+async fn a_reader_crediting_at_half_its_window_without_a_header_table_is_not_stalled() {
     let link = link(64 * 1024, Duration::from_millis(10));
     serve_capped_downloads(link.server, 64 * MIB);
     let sender = browser_client(link.client, None).await;
     let mut body = open(&sender).await;
-    let mut read = 0;
-    while let Ok(chunk) = tokio::time::timeout(Duration::from_secs(60), body.data()).await {
-        let chunk = chunk.unwrap().unwrap();
-        body.flow_control().release_capacity(chunk.len()).unwrap();
-        read += chunk.len();
-    }
-    assert_eq!(read, FLOOR as usize);
+    read(&mut body, 16 * MIB).await;
+}
+
+/// Upstream h2's own receiving (hyper's too): credit once half the window
+/// is unclaimed, no header table.
+#[tokio::test(start_paused = true)]
+async fn an_h2_reader_with_its_default_credit_is_not_stalled() {
+    let link = link(64 * 1024, Duration::from_millis(10));
+    serve_capped_downloads(link.server, 64 * MIB);
+    let (sender, connection) = client::Builder::new()
+        .initial_window_size(4 * MIB as u32)
+        .initial_connection_window_size(16 * MIB as u32)
+        .handshake::<_, Bytes>(link.client)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let mut body = open(&sender).await;
+    let start = Instant::now();
+    read(&mut body, 16 * MIB).await;
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -738,6 +831,79 @@ async fn capped_downloads_that_stop_hold_their_floors_and_the_growth_budget() {
     );
 }
 
+/// The raise before early credit comes from the budget: twenty readers
+/// that stop before any credit hold their floors and the budget, not half
+/// a window each.
+#[tokio::test(start_paused = true)]
+async fn readers_that_stop_before_any_credit_hold_their_floors_and_the_budget() {
+    const STREAMS: usize = 20;
+    const GROWTH: usize = 4 * MIB;
+    let link = link(64 * 1024, Duration::from_millis(10));
+    serve_budgeted_downloads(link.server, GROWTH, usize::MAX);
+    let sender = xnet_client(link.client).await;
+    let mut stopped = Vec::new();
+    for _ in 0..STREAMS {
+        stopped.push(open(&sender).await);
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let held: usize = stopped
+        .iter_mut()
+        .map(|body| body.flow_control().used_capacity())
+        .sum();
+    assert!(
+        held <= STREAMS * FLOOR as usize + GROWTH,
+        "{held} bytes held past {STREAMS} floors and the budget"
+    );
+}
+
+/// A reader that credits at half its window gets its half from the
+/// budget: with 4 MiB it reads a Chromium window's worth on.
+#[tokio::test(start_paused = true)]
+async fn a_reader_crediting_at_half_its_window_is_not_stalled_within_the_budget() {
+    let link = link(64 * 1024, Duration::from_millis(10));
+    serve_budgeted_downloads(link.server, 4 * MIB, 64 * MIB);
+    let sender = browser_client(link.client, None).await;
+    let mut body = open(&sender).await;
+    read(&mut body, 16 * MIB).await;
+}
+
+/// Once the peer credits early, streams raised before it fall back to
+/// what they earn and give the raise back to the budget.
+#[tokio::test(start_paused = true)]
+async fn early_credit_returns_the_raise_to_the_budget() {
+    const STREAMS: usize = 4;
+    const GROWTH: usize = 4 * MIB;
+    let link = link(64 * 1024, Duration::from_millis(10));
+    serve_budgeted_downloads(link.server, GROWTH, usize::MAX);
+    let sender = xnet_client(link.client).await;
+    let mut early = Vec::new();
+    for _ in 0..STREAMS {
+        early.push(open(&sender).await);
+    }
+    // One reads a little: x/net credits it at once.
+    read(&mut early[0], CHUNK).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The raise went back: a stream opened now and stopped holds a floor
+    // and what the budget has left, all of it.
+    let mut late = Vec::new();
+    for _ in 0..STREAMS {
+        late.push(open(&sender).await);
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let held: usize = early
+        .iter_mut()
+        .chain(late.iter_mut())
+        .map(|body| body.flow_control().used_capacity())
+        .sum();
+    assert!(
+        held <= 2 * STREAMS * FLOOR as usize + GROWTH,
+        "{held} bytes held"
+    );
+    for body in &mut late {
+        assert!(body.flow_control().used_capacity() >= FLOOR as usize);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_capped_download_that_ended_returns_its_growth_to_the_next() {
     const RATE: usize = 64 * 1024;
@@ -833,4 +999,77 @@ async fn an_eager_autotuned_server_credits_8_kib_or_more_and_the_connection_besi
             _ => assert!(*incr >= 8 << 10, "{incr} bytes of stream credit at {i}"),
         }
     }
+}
+fn serve_final_frames(io: DuplexStream, growth: u32, trailers: bool) {
+    tokio::spawn(async move {
+        let mut server = server::Builder::new()
+            .send_cap(FLOOR, Some(growth))
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        while let Some(Ok((_, mut respond))) = server.accept().await {
+            let mut send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            tokio::spawn(async move {
+                if !trailers {
+                    send.send_data(Bytes::from(vec![7; 32 * MIB]), true)
+                        .unwrap();
+                    return;
+                }
+                let mut left = 32 * MIB;
+                while left > 0 {
+                    send.reserve_capacity(left.min(4 * CHUNK));
+                    let Some(Ok(capacity)) =
+                        std::future::poll_fn(|cx| send.poll_capacity(cx)).await
+                    else {
+                        return;
+                    };
+                    let n = capacity.min(left);
+                    left -= n;
+                    send.send_data(Bytes::from(vec![7; n]), false).unwrap();
+                }
+                let mut t = http::HeaderMap::new();
+                t.insert("grpc-status", "0".parse().unwrap());
+                send.send_trailers(t).unwrap();
+            });
+        }
+    });
+}
+#[tokio::test(start_paused = true)]
+async fn send_growth_returns_on_trailers() {
+    const RATE: usize = 64 * 1024;
+    let link = link(RATE, Duration::from_millis(10));
+    serve_final_frames(link.server, 2 << 20, true);
+    let sender = xnet_client(link.client).await;
+    for _ in 0..3 {
+        let mut body = open(&sender).await;
+        let start = Instant::now();
+        read(&mut body, 32 * MIB).await;
+        assert!(body.data().await.is_none());
+        assert!(body.trailers().await.unwrap().is_some());
+        let ideal = Duration::from_millis((32 * MIB / RATE) as u64);
+        assert!(start.elapsed() < ideal * 5 / 4, "{:?}", start.elapsed());
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn send_growth_stays_charged_until_the_last_data_fragment() {
+    let link = link(64 * 1024, Duration::from_millis(10));
+    serve_final_frames(link.server, FLOOR, false);
+    let sender = xnet_client(link.client).await;
+    let mut bodies = Vec::new();
+    for _ in 0..4 {
+        let mut body = open(&sender).await;
+        read(&mut body, 8 * MIB).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        bodies.push(body);
+    }
+    let held: usize = bodies
+        .iter_mut()
+        .map(|body| body.flow_control().used_capacity())
+        .sum();
+    assert!(
+        held <= (bodies.len() + 1) * FLOOR as usize,
+        "{held} bytes held"
+    );
 }

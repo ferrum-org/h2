@@ -313,8 +313,10 @@ watch, so nothing parses the byte stream a second time.
   `proto/streams/stream.rs` (`conn_owed`), `proto/streams/flow_control.rs`
   (`check_short`), `proto/connection.rs`,
   `client.rs`/`server.rs` (`Builder::connection_window_on_receive`,
-  client `Builder::connection_window_on_receive_up_to`), `lib.rs`
-  (`with_connection_window_on_receive_up_to`, for hyper): with it,
+  client `Builder::connection_window_on_receive_up_to`,
+  `Builder::receive_gauge`), `lib.rs`
+  (`with_connection_window_on_receive_up_to`, `ReceiveGauge`,
+  `with_receive_gauge`, for hyper): with it,
   `recv_data` returns the connection part of a DATA frame's credit as soon
   as it is accepted, and releasing (or dropping) the data returns only the
   stream part. Each stream is still bounded by its own window. With a
@@ -329,7 +331,9 @@ watch, so nothing parses the byte stream a second time.
   owe takes from the window the peer gets, so credit short of that rule
   would never go. That holds past the limit and after it too, as streams
   that went free the unread count but not what the others owe.
-  Off by default; `xray_grpc` enables it (no limit) on its
+  A `ReceiveGauge` shows the application what the streams hold unread, so
+  a pool can keep new requests off a connection past its limit (the XHTTP
+  client does). Off by default; `xray_grpc` enables it (no limit) on its
   client and server, the XHTTP server with `h2Flow` (no limit, beside
   section 24), the XHTTP client with its connection window as the limit
   (with `h2Flow`, section 24's budget), browser receive rules or not.
@@ -678,13 +682,15 @@ watch, so nothing parses the byte stream a second time.
 - `server.rs` (`Builder::send_cap`), `proto/streams/autotune.rs`
   (`SendCap`, its growth budget), `proto/streams/prioritize.rs` (`try_assign_capacity`,
   `pop_frame`, `recv_stream_window_update`, `reclaim_all_capacity`,
-  `drop_send_cap`, `rtt_probed`),
-  `proto/streams/send.rs` (`apply_remote_settings`),
+  `rtt_probed`),
+  `proto/streams/send.rs` (`apply_remote_settings`,
+  `settings_window_increase`),
   `proto/streams/stream.rs` (`send_unacked`, `send_cap`, `send_growth`,
-  `send_model`, `send_paid`, `send_limited`).
+  `send_boosted`, `send_model`, `send_paid`, `send_limited`).
 - What: a stream's DATA the client has not credited (sent less the stream
-  WINDOW_UPDATEs, a signed count: credit past what was sent, a window the
-  client grew, lets as much more go) stays within the stream's cap as well
+  WINDOW_UPDATEs, a signed count: credit past what was sent lets as much
+  more go; a SETTINGS_INITIAL_WINDOW_SIZE increase opens the window but is
+  no credit) stays within the stream's cap as well
   as the client's window. The cap starts at `floor` and follows section
   24's model on the sending side: rounds of at least a minimum round trip
   (section 24's samples and drain probe; its RTT PING goes out after DATA
@@ -704,21 +710,37 @@ watch, so nothing parses the byte stream a second time.
 - Growth budget: `send_cap(floor, Some(growth))` takes what each stream's
   cap grows above `floor` from `growth` bytes per connection (a
   `GrowthBudget`, as section 24's), and gives it back as the cap falls,
-  when the stream's END_STREAM is written and when it is reset; the
+  when the frame that carries the stream's END_STREAM is written (the last
+  fragment of a split DATA, or trailers) and when it is reset; the
   streams still open on a connection then hold no more than one `floor`
   each plus `growth` uncredited, and every stream keeps its floor, so
   streams whose readers stopped never stall the others. Without it a cap
   grows as far as its credit rate takes it (8 downloads read at 64 KiB/ms
   and then stopped held 18 MiB; with a 256 KiB budget 2.25 MiB). XHTTP's
   `maxConnectionSendWindow` sets it.
-- Off for a client whose SETTINGS carry SETTINGS_HEADER_TABLE_SIZE:
-  Chromium and Firefox (and ferrum's client receiving as them, section 23)
-  send 65536 and credit a stream only once half its window, or 4 MiB, is
-  read, so a cap below that would stall them for good; x/net (Go Xray,
-  sing-box, mihomo) sends none and credits every 4 KiB read. A proxy's h2
-  (nginx's `grpc_pass` credits after a quarter of 2^31 is used) is not
-  told apart, so the cap is for servers whose clients are known: ferrum
-  sets it only behind REALITY.
+- Early credit: RFC 9113 (section 5.2.1) lets the receiver choose when to
+  credit. Chromium and Firefox (and ferrum's client receiving as them,
+  section 23) credit a stream past half its window, upstream h2 and hyper
+  once a third of it is read (half of what is left), nginx's `grpc_pass`
+  after a quarter of 2^31; a cap below that would stall a reader that keeps
+  reading, for good. x/net (Go Xray, sing-box, mihomo) credits every 4 KiB
+  read. So until a stream WINDOW_UPDATE of an eighth of the client's
+  initial stream window or less comes on the connection, a stream's cap is
+  raised to half that window and a frame (16 KiB), enough for any of those
+  to credit, and the raise is growth: it comes from the budget, so the
+  connection still has no more out than the floors and `growth`. Once the
+  client credits early, a raised stream drops back to what its credit
+  earns and the raise goes back to the budget. The client's own
+  WINDOW_UPDATEs tell them apart, not its SETTINGS
+  (SETTINGS_HEADER_TABLE_SIZE did before: an h2 or hyper client without it
+  stalled at the floor). The limits: a stopped reader and one that
+  credits only at half its window look the same until the second credits,
+  so with a budget, readers of the second kind that start together go on
+  only while their half windows fit in it (4 MiB fits one Chromium
+  stream, two at their floors); a Go client's downloads that stop in the
+  first round trip of a connection take the budget, not more. A
+  SETTINGS_INITIAL_WINDOW_SIZE increase is no WINDOW_UPDATE here. ferrum
+  still sets the cap only behind REALITY.
 - Why: x/net gives every stream a 4 MiB window; 128 downloads whose app
   stopped reading held 544 MiB in a stock Go client (iOS Network
   Extensions die at about 50 MB) once the fork's governor, which bounded
@@ -730,8 +752,12 @@ watch, so nothing parses the byte stream a second time.
   capped download grows its cap to fill the link, one whose credit queues
   behind an upload takes 1.25 s for 8 MiB of 0.5 s link time (2.3 s at the
   floor), an autotuned reader that
-  withholds credit never stalls, a Chromium-crediting client with a header
-  table completes and one without stalls at the floor, a capped download
+  withholds credit never stalls, a client crediting at half its window
+  completes with or without a header table and so does upstream h2's own
+  credit, readers that stop before any credit hold half their window and a
+  frame without a budget and their floors and the budget with one, a
+  reader crediting at half its window goes on within a 4 MiB budget, early
+  credit gives the raise back, a larger initial window is no credit, a capped download
   carries the link again within 15 s of its round trip going from 20 to
   100 ms, stopped downloads hold their floors and the growth budget, and a
   download that ended or was cancelled gives its growth to the next),

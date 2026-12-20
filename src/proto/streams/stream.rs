@@ -109,6 +109,10 @@ pub(super) struct Stream {
 
     pub send_growth: WindowSize,
 
+    /// XRAY PATCH: `send_cap` was raised to half the peer's window before
+    /// the peer showed it credits early (autotune `SendCap::boost`).
+    pub send_boosted: bool,
+
     pub send_model: super::autotune::PathModel,
 
     pub send_paid: u64,
@@ -225,6 +229,7 @@ impl Stream {
             send_unacked: 0,
             send_cap: 0,
             send_growth: 0,
+            send_boosted: false,
             send_model: Default::default(),
             send_paid: 0,
             send_limited: false,

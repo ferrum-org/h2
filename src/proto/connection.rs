@@ -9,6 +9,7 @@ use super::ping_pong::ReceivedPing;
 
 use bytes::Bytes;
 use futures_core::Stream;
+use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -59,6 +60,10 @@ where
     /// Stream state handler
     streams: Streams<B, P>,
 
+    /// XRAY PATCH (section 25): wakes the connection at the send cap's
+    /// late-credit deadline.
+    late_credit: Option<Pin<Box<tokio::time::Sleep>>>,
+
     /// A `tracing` span tracking the lifetime of the connection.
     span: tracing::Span,
 
@@ -91,6 +96,7 @@ pub(crate) struct Config {
     pub data_frame_budget: DataFrameBudget,
     pub window_updates: crate::Refresh,
     pub connection_window_on_receive: u64,
+    pub receive_gauge: Option<crate::ReceiveGauge>,
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     pub stream_boost: WindowSize,
     pub peer_sized_data_frames: bool,
@@ -164,6 +170,7 @@ where
                 data_frame_budget: config.data_frame_budget,
                 window_updates: config.window_updates,
                 connection_window_on_receive: config.connection_window_on_receive,
+                receive_gauge: config.receive_gauge.clone(),
                 stream_boost: config.stream_boost,
                 peer_sized_data_frames: config.peer_sized_data_frames,
                 receive_autotune: config.receive_autotune.clone(),
@@ -189,6 +196,7 @@ where
                 ping_pong,
                 settings: Settings::new(config.settings, config.settings_sent),
                 streams,
+                late_credit: None,
                 span,
                 _phantom: PhantomData,
             },
@@ -272,6 +280,21 @@ where
             .send_rtt_probe(cx, &mut self.codec, due))?
         {
             self.inner.streams.hold_for_rtt_probe();
+        }
+        match self.inner.streams.late_credit_check() {
+            Some(deadline) => {
+                let timer = self
+                    .inner
+                    .late_credit
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
+                if timer.deadline() != deadline {
+                    timer.as_mut().reset(deadline);
+                }
+                if timer.as_mut().poll(cx).is_ready() {
+                    cx.waker().wake_by_ref();
+                }
+            }
+            None => self.inner.late_credit = None,
         }
         ready!(self
             .inner

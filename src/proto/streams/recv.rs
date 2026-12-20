@@ -67,6 +67,9 @@ pub(super) struct Recv {
     /// XRAY PATCH (§14): what the streams hold unread.
     unread: u64,
 
+    /// XRAY PATCH: shows `unread` to the application.
+    receive_gauge: Option<crate::ReceiveGauge>,
+
     autotune: Option<Autotune>,
 
     credit_held: bool,
@@ -106,6 +109,12 @@ pub(crate) enum Open {
 }
 
 impl Recv {
+    fn show_unread(&self) {
+        if let Some(gauge) = &self.receive_gauge {
+            gauge.set(self.unread);
+        }
+    }
+
     pub fn new(peer: peer::Dyn, config: &Config) -> Self {
         let next_stream_id = if peer.is_server() { 1 } else { 2 };
 
@@ -140,6 +149,7 @@ impl Recv {
             },
             connection_window_on_receive: config.connection_window_on_receive,
             unread: 0,
+            receive_gauge: config.receive_gauge.clone(),
             autotune: config.receive_autotune.as_ref().map(Autotune::new),
             credit_held: false,
             stream_credits_sent: 0,
@@ -566,6 +576,7 @@ impl Recv {
             self.release_connection_capacity(owed, task);
         }
         self.unread -= capacity as u64;
+        self.show_unread();
 
         // Decrement in-flight data
         stream.in_flight_recv_data -= capacity;
@@ -683,6 +694,7 @@ impl Recv {
                 self.release_connection_capacity(owed, task);
             }
             self.unread -= stream.in_flight_recv_data as u64;
+            self.show_unread();
             stream.in_flight_recv_data = 0;
         }
 
@@ -924,6 +936,7 @@ impl Recv {
             stream.recv_model.begin(tokio::time::Instant::now());
         }
         self.unread += sz as u64;
+        self.show_unread();
         if self.unread <= self.connection_window_on_receive {
             self.release_connection_capacity(sz, &mut None);
         } else {
@@ -1167,6 +1180,7 @@ impl Recv {
         if to_release > 0 {
             stream.in_flight_recv_data -= to_release;
             self.unread -= to_release as u64;
+            self.show_unread();
             let owed = to_release.min(stream.conn_owed);
             if owed > 0 {
                 stream.conn_owed -= owed;
@@ -1537,6 +1551,7 @@ mod tests {
             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
             window_updates: crate::Refresh::Half,
             connection_window_on_receive: 0,
+            receive_gauge: None,
             stream_boost: 0,
             peer_sized_data_frames: false,
             receive_autotune: None,

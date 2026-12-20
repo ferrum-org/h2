@@ -235,16 +235,57 @@ pub(super) struct SendCap {
     budget: Option<GrowthBudget>,
     rtt: MinRtt,
     bound: Option<Instant>,
+    /// The peer returned an eighth of its initial stream window or less at
+    /// once: it credits what it reads (x/net every 4 KiB). Peers that wait
+    /// return a quarter or more each time: upstream h2 once a third of the
+    /// window is read (half of what is left), Chromium past half of it.
+    /// A peer that credits only at half its window (RFC 9113 section 5.2.1
+    /// leaves the moment to it) would never credit at the floor: once a
+    /// stream held at its cap got no early credit for two least round trips
+    /// and [`LATE_SLACK`] (`late_credit`), streams' caps are raised to half
+    /// the peer's initial stream window and a frame ([`Self::boost`]), the
+    /// raise taken from the growth budget like any growth, so the
+    /// connection never has more out than the floors and the budget.
+    early_credit: bool,
+    /// No early credit came in time: the peer credits late.
+    late_credit: bool,
+    /// When a stream was first held at its cap before either.
+    first_capped: Option<Instant>,
+    /// The peer's SETTINGS_INITIAL_WINDOW_SIZE.
+    peer_initial: WindowSize,
 }
 
+/// What a peer that credits at half its window must have been sent before
+/// it credits: Chromium credits only past the half.
+const PAST_HALF: WindowSize = 16 * 1024;
+
+/// Beyond two least round trips, how long early credit may take: an x/net
+/// reader's own delay, ferrum's client summing its credit for 10 ms.
+const LATE_SLACK: Duration = Duration::from_millis(50);
+
+/// The round trip taken before any sample.
+const LATE_UNSAMPLED_RTT: Duration = Duration::from_millis(100);
+
 impl SendCap {
-    pub(super) fn new(floor: WindowSize, growth: Option<WindowSize>) -> Self {
+    pub(super) fn new(
+        floor: WindowSize,
+        growth: Option<WindowSize>,
+        peer_initial: WindowSize,
+    ) -> Self {
         SendCap {
             floor,
             budget: growth.map(|bytes| GrowthBudget::new(bytes as usize)),
             rtt: MinRtt::default(),
             bound: None,
+            early_credit: false,
+            late_credit: false,
+            first_capped: None,
+            peer_initial,
         }
+    }
+
+    pub(super) fn peer_initial_window(&mut self, size: WindowSize) {
+        self.peer_initial = size;
     }
 
     fn cap(&self, stream: &store::Ptr) -> WindowSize {
@@ -265,6 +306,48 @@ impl SendCap {
             budget.put((stream.send_growth - want) as usize);
             stream.send_growth = want;
         }
+    }
+
+    /// Before the peer credits early, raises `stream`'s cap to half the
+    /// peer's initial window and a frame, from the budget; after, drops a
+    /// raise the stream still has back to what it earned.
+    pub(super) fn boost(&self, stream: &mut store::Ptr) {
+        if self.early_credit {
+            if std::mem::take(&mut stream.send_boosted) {
+                stream.send_cap = 0;
+                self.fund(stream);
+            }
+            return;
+        }
+        if !self.late_credit {
+            return;
+        }
+        let half = (self.peer_initial / 2).saturating_add(PAST_HALF);
+        if stream.send_cap < half {
+            stream.send_cap = half;
+            stream.send_boosted = true;
+            self.fund(stream);
+        }
+    }
+
+    /// A stream was held at its cap at `now`.
+    pub(super) fn limited(&mut self, now: Instant) {
+        if !self.early_credit && !self.late_credit && self.first_capped.is_none() {
+            self.first_capped = Some(now);
+        }
+    }
+
+    /// When the peer is taken to credit late unless early credit comes.
+    pub(super) fn late_deadline(&self) -> Option<Instant> {
+        if self.early_credit || self.late_credit {
+            return None;
+        }
+        let rtt = self.rtt.min().unwrap_or(LATE_UNSAMPLED_RTT);
+        Some(self.first_capped? + rtt * 2 + LATE_SLACK)
+    }
+
+    pub(super) fn credits_late(&mut self) {
+        self.late_credit = true;
     }
 
     pub(super) fn release(&self, stream: &mut store::Ptr) {
@@ -302,9 +385,19 @@ impl SendCap {
         stream.send_model.begin(now);
     }
 
-    pub(super) fn credited(&self, stream: &mut store::Ptr, credit: WindowSize, now: Instant) {
+    /// A WINDOW_UPDATE of `credit` for `stream`, whose window the peer's
+    /// SETTINGS opened at `initial`.
+    pub(super) fn credited(
+        &mut self,
+        stream: &mut store::Ptr,
+        credit: WindowSize,
+        initial: WindowSize,
+        now: Instant,
+    ) {
         let acked = i64::from(credit).min(stream.send_unacked.max(0)) as WindowSize;
         stream.send_unacked -= i64::from(credit);
+        self.early_credit |= credit <= initial / 8;
+        self.boost(stream);
         let Some(rtt) = self.rtt.min() else {
             return;
         };
