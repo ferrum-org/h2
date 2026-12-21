@@ -23,7 +23,7 @@ const SEND_GAIN: Gain = Gain(2, 1);
 const LONGEST_CREDIT_LOOP: Gain = Gain(8, 1);
 const LEAST_STREAM_WINDOW: WindowSize = 32 * 1024;
 const PAST_HALF: WindowSize = 16 * 1024;
-const CREDIT_SLACK: Duration = Duration::from_millis(50);
+const CREDIT_SLACK: Duration = Duration::from_millis(500);
 const UNSAMPLED_RTT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Default)]

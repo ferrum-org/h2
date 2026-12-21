@@ -727,7 +727,7 @@ watch, so nothing parses the byte stream a second time.
 - Before that a stream may have out half the client's initial window and a
   frame (`floor` where that is more), or `floor` once another stream of the
   connection showed small steps. One that has all of it out and gets no
-  credit for two least round trips and 50 ms (`poll_credit_deadline`, one
+  credit for two least round trips and 500 ms (`poll_credit_deadline`, one
   timer per connection) gets the window the client opened, and so does one
   whose client credits more than `floor` at once; the connection's later
   streams then start with it. No reader is held for good, whatever it reads
