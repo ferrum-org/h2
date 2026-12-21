@@ -589,6 +589,7 @@ impl Send {
                                 .send_flow
                                 .claim_capacity(reclaim)
                                 .map_err(proto::Error::library_go_away)?;
+                            self.prioritize.count_out(stream);
                             total_reclaimed += reclaim;
                             reclaim
                         } else {

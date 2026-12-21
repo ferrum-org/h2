@@ -172,22 +172,10 @@ impl Prioritize {
         }
     }
 
-    /// Lends what the send cap's budget got back to the streams waiting
-    /// for it.
-    fn lend_to_waiting(&mut self, store: &mut Store) {
-        while let Some(cap) = &mut self.send_cap {
-            let Some(id) = cap.next_waiting() else {
-                return;
-            };
-            let Some(mut stream) = store.find_mut(&id) else {
-                continue;
-            };
-            // Reset or done since it was queued.
-            if stream.send_flow.available() >= stream.requested_send_capacity as usize {
-                continue;
-            }
-            cap.lend(&mut stream);
-            self.try_assign_capacity(&mut stream);
+    /// Counts what `stream` has out, after its assigned capacity changed.
+    pub fn count_out(&mut self, stream: &mut Stream) {
+        if let Some(cap) = &mut self.send_cap {
+            cap.count(stream);
         }
     }
 
@@ -355,6 +343,7 @@ impl Prioritize {
                     // TODO: proper error handling
                     let _res = stream.send_flow.claim_capacity(diff);
                     debug_assert!(_res.is_ok());
+                    self.count_out(stream);
 
                     self.assign_connection_capacity(diff, stream, counts);
                 }
@@ -431,6 +420,7 @@ impl Prioritize {
             // TODO: proper error handling
             let _res = stream.send_flow.claim_capacity(available);
             debug_assert!(_res.is_ok());
+            self.count_out(stream);
             // Re-assign all capacity to the connection
             self.assign_connection_capacity(available, stream, counts);
         }
@@ -450,6 +440,7 @@ impl Prioritize {
                 .send_flow
                 .claim_capacity(reserved)
                 .expect("window size should be greater than reserved");
+            self.count_out(stream);
 
             self.assign_connection_capacity(reserved, stream, counts);
         }
@@ -525,15 +516,13 @@ impl Prioritize {
             // Can't assign more than what is available
             stream.send_flow.window_size() - stream.send_flow.available().as_size(),
         );
-        if let Some(cap) = self.send_cap.as_mut().filter(|_| !self.cap_held) {
-            if cap.room(stream) < additional {
-                cap.borrow(stream);
-            }
-            if cap.room(stream) < additional {
+        let room = self.cap_room(stream);
+        if room < additional && !self.cap_held {
+            if let Some(cap) = &mut self.send_cap {
                 cap.capped(stream, tokio::time::Instant::now());
             }
         }
-        let additional = additional.min(self.cap_room(stream));
+        let additional = additional.min(room);
         let span = tracing::trace_span!("try_assign_capacity", ?stream.id);
         let _e = span.enter();
         tracing::trace!(
@@ -567,6 +556,7 @@ impl Prioritize {
 
             // Assign the capacity to the stream
             stream.assign_capacity(assign, self.max_buffer_size);
+            self.count_out(stream);
 
             // Claim the capacity from the connection
             // TODO: proper error handling
@@ -835,7 +825,6 @@ impl Prioritize {
         let _e = span.enter();
 
         loop {
-            self.lend_to_waiting(store);
             let mut stream = self.pending_send.pop(store)?;
             let span = tracing::trace_span!("popped", ?stream.id, ?stream.state);
             let _e = span.enter();

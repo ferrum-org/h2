@@ -681,7 +681,7 @@ watch, so nothing parses the byte stream a second time.
 
 - `server.rs` (`Builder::send_cap`), `proto/streams/autotune.rs`
   (`SendCap`, its growth budget), `proto/streams/prioritize.rs` (`try_assign_capacity`,
-  `pop_frame`, `lend_to_waiting`, `credited`, `reclaim_all_capacity`,
+  `pop_frame`, `credited`, `count_out` wherever assigned capacity changes,
   `rtt_probed`),
   `proto/streams/streams.rs` (`recv_window_update`),
   `proto/streams/send.rs` (`apply_remote_settings`),
@@ -707,36 +707,34 @@ watch, so nothing parses the byte stream a second time.
   the loop is within eight least round trips; the cap falls back to the
   model when the credit rate halves. A stream whose reader stops keeps
   what it was sent, no more than its cap.
-- Growth budget: a stream always has its floor, and `send_cap(floor,
-  Some(growth))` lends it what it sends past the floor from `growth` bytes
-  per connection. A stream borrows when its cap holds it back, returns what
-  it no longer wants as credit comes, and the rest when the frame with its
-  END_STREAM is written (the last fragment of a split DATA, or trailers)
-  or when it is reset. What it still has out past its floor stays lent, so
-  the open streams never hold more uncredited than a floor each and
-  `growth`. Without `growth` a cap grows as far as its credit rate takes it
-  (8 downloads read at 64 KiB/ms and then stopped held 18 MiB; with a
-  256 KiB budget 2.25 MiB). XHTTP's `maxConnectionSendWindow` sets it.
-- Late credit: RFC 9113 (section 5.2.1) lets the receiver choose when to
+- Growth budget: with `send_cap(floor, Some(growth))` the streams of a
+  connection have no more than a `floor` each and `growth` together out.
+  What a stream has out (sent and not credited, or assigned to be sent) past
+  its floor counts, no more and no less, until it is credited, the frame
+  with the stream's END_STREAM is written (the last fragment of a split
+  DATA, or trailers) or the stream is reset. Nothing is reserved: a stream
+  that is idle or gave its capacity back takes nothing, and every stream
+  keeps its floor, so streams whose readers stopped never stall the others.
+  Without `growth` a cap grows as far as its credit rate takes it (8
+  downloads read at 64 KiB/ms and then stopped held 18 MiB; with a 256 KiB
+  budget 2.25 MiB). XHTTP's `maxConnectionSendWindow` sets it.
+- Early credit: RFC 9113 (section 5.2.1) lets the receiver choose when to
   credit. x/net (Go Xray, sing-box, mihomo) credits every 4 KiB read;
   Chromium and Firefox (and ferrum's client receiving as them, section 23)
   past half the window, upstream h2 and hyper once a third of it is read.
   Until then a reader looks like one that stopped, and a cap below that
   would hold it for good. So until the client has credited sent DATA by an
-  eighth of its initial stream window or less at once, a stream borrows at
-  least half that window and a frame (16 KiB), whole or not at all; one the
-  budget does not cover waits, and a stream that was credited back to its
-  floor goes behind those waiting. After an early credit, which is a fact
-  about the client and holds for the connection, any part of the budget
-  will do and nothing waits. Neither a WINDOW_UPDATE past what was sent
-  (Chromium's, right after its HEADERS) nor a larger
-  SETTINGS_INITIAL_WINDOW_SIZE is a credit.
-- The limits: when nothing else is lent, a stream gets that half window
-  even from a smaller budget (and a stream that has borrowed is topped up
-  to it if the client raises its SETTINGS), so the bound is then half the
-  client's window rather than `growth`. With a budget, late-crediting
-  readers that stop keep their half windows lent, and once those fill the
-  budget the others wait at their floors until one reads on or ends.
+  eighth of its initial stream window or less at once, every stream may
+  have half that window and a frame (16 KiB) out, whatever the budget; that
+  counts, so from the first early credit on the budget holds for all. No
+  early credit are a WINDOW_UPDATE past what was sent (Chromium's, right
+  after its HEADERS), a larger SETTINGS_INITIAL_WINDOW_SIZE, and one that
+  goes by the smaller window before such a SETTINGS (hyper's adaptive one).
+- The limit of this: `growth` does not bound a client that credits late.
+  Its connection has at most half its initial window and a frame out per
+  stream, or what its credit earns within the budget, and its own
+  connection window. A shared budget cannot do better: one that holds back
+  a stream below the point where its client credits stalls it for good.
   ferrum still sets the cap only behind REALITY.
 - Why: x/net gives every stream a 4 MiB window; 128 downloads whose app
   stopped reading held 544 MiB in a stock Go client (iOS Network
@@ -751,11 +749,11 @@ watch, so nothing parses the byte stream a second time.
   floor), an autotuned reader that
   withholds credit never stalls, a client crediting at half its window
   completes with or without a header table and so does upstream h2's own
-  credit, three of them take turns at a budget for one and at one below
-  that, readers that stop before any credit hold half their window and a
-  frame without a budget and their floors and the budget with one, a
-  stopped stream stays charged for what it has out, a window opened with
-  the request and a larger initial window are no credit, a capped download
+  credit, no budget stalls three of them, readers that stop before any
+  credit hold half their window and a frame, which counts against the budget
+  once one credits early, an idle stream takes none of it, a window opened
+  with the request, a larger initial window and credit by the smaller one
+  before it are no early credit, a capped download
   carries the link again within 15 s of its round trip going from 20 to
   100 ms, stopped downloads hold their floors and the growth budget, and a
   download that ended or was cancelled gives its growth to the next),
