@@ -1173,10 +1173,9 @@ impl Builder {
     /// XRAY PATCH (section 25): a stream sends no more than `floor` bytes
     /// the client has not credited, or more as the client credits faster;
     /// with `growth`, the streams of a connection together no more than
-    /// that past their floors. Until the client credits a stream with an
-    /// eighth of its initial window or less at once, every stream may be
-    /// sent half that window and a frame, so a client that credits only at
-    /// half its window never stalls.
+    /// that past their floors. Until the client shows that it credits as it
+    /// reads, every stream may be sent half its initial window and a frame,
+    /// so a client that credits only at half its window never stalls.
     pub fn send_cap(&mut self, floor: u32, growth: Option<u32>) -> &mut Self {
         self.send_cap = Some((floor, growth));
         self

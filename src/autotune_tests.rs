@@ -457,9 +457,9 @@ async fn capped_downloads_whose_readers_stop_or_crawl_hold_the_floor() {
     let link = link(64 * 1024, Duration::from_millis(10));
     serve_capped_downloads(link.server, 64 * MIB);
     let sender = xnet_client(link.client).await;
-    // A read credits early, so the client is capped from here on.
+    // Reads credit early, so the client is capped from here on.
     let mut first = open(&sender).await;
-    read(&mut first, CHUNK).await;
+    read(&mut first, 4 * CHUNK).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let mut stopped = Vec::new();
     for _ in 0..8 {
@@ -514,7 +514,7 @@ async fn a_larger_initial_window_is_no_credit() {
         .unwrap();
     let mut first = open_on(&sender, &mut connection).await;
     let drive = async {
-        read(&mut first, CHUNK).await;
+        read(&mut first, 4 * CHUNK).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
     tokio::select! {
@@ -1173,4 +1173,61 @@ async fn a_client_raising_its_initial_window_is_not_taken_to_credit_early() {
             _ = read(&mut body, 24 * MIB) => {}
         }
     }
+}
+
+/// Chromium credits whatever is read once its last credit is 5 s old, and
+/// upstream h2 a little at a time once its window is almost used up. Both
+/// still wait for half a window, or a third, on the next download.
+#[tokio::test(start_paused = true)]
+async fn small_credit_of_a_late_crediting_client_is_no_early_credit() {
+    // Chromium: a stream that moves little.
+    let link_a = link(64 * 1024, Duration::from_millis(10));
+    let io = link_a.server;
+    tokio::spawn(async move {
+        let mut server = server::Builder::new()
+            .send_cap(FLOOR, None)
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        let mut slow = true;
+        while let Some(Ok((_, mut respond))) = server.accept().await {
+            let mut send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            if std::mem::take(&mut slow) {
+                tokio::spawn(async move {
+                    loop {
+                        send.send_data(Bytes::from(vec![7; CHUNK]), false).unwrap();
+                        tokio::time::sleep(Duration::from_secs(6)).await;
+                    }
+                });
+            } else {
+                tokio::spawn(send_whole_body(send, 8 * MIB));
+            }
+        }
+    });
+    let sender = browser_client(link_a.client, None).await;
+    let mut slow = open(&sender).await;
+    read(&mut slow, 4 * CHUNK).await;
+    let mut body = open(&sender).await;
+    read(&mut body, 8 * MIB).await;
+
+    // Upstream h2: a fast reader that slows down.
+    let link_b = link(64 * 1024, Duration::from_millis(10));
+    serve_capped_downloads(link_b.server, 64 * MIB);
+    let (sender, connection) = client::Builder::new()
+        .initial_window_size(MIB as u32)
+        .initial_connection_window_size(64 * MIB as u32)
+        .handshake::<_, Bytes>(link_b.client)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let mut slowed = open(&sender).await;
+    read(&mut slowed, 16 * MIB).await;
+    for _ in 0..400 {
+        read(&mut slowed, 1).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let mut body = open(&sender).await;
+    read(&mut body, 16 * MIB).await;
 }

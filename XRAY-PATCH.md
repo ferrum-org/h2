@@ -686,7 +686,7 @@ watch, so nothing parses the byte stream a second time.
   `proto/streams/streams.rs` (`recv_window_update`),
   `proto/streams/send.rs` (`apply_remote_settings`),
   `proto/streams/stream.rs` (`send_unacked`, `send_cap`, `send_growth`,
-  `send_model`, `send_paid`, `send_limited`).
+  `send_credited`, `send_model`, `send_paid`, `send_limited`).
 - What: a stream's DATA the client has not credited (sent less the stream
   WINDOW_UPDATEs, a signed count: credit past what was sent lets as much
   more go; a SETTINGS_INITIAL_WINDOW_SIZE increase opens the window but is
@@ -723,13 +723,17 @@ watch, so nothing parses the byte stream a second time.
   Chromium and Firefox (and ferrum's client receiving as them, section 23)
   past half the window, upstream h2 and hyper once a third of it is read.
   Until then a reader looks like one that stopped, and a cap below that
-  would hold it for good. So until the client has credited sent DATA by an
-  eighth of its initial stream window or less at once, every stream may
-  have half that window and a frame (16 KiB) out, whatever the budget; that
-  counts, so from the first early credit on the budget holds for all. No
-  early credit are a WINDOW_UPDATE past what was sent (Chromium's, right
-  after its HEADERS), a larger SETTINGS_INITIAL_WINDOW_SIZE, and one that
-  goes by the smaller window before such a SETTINGS (hyper's adaptive one).
+  would hold it for good. So until the client has shown early credit, every
+  stream may have half its initial window and a frame (16 KiB) out,
+  whatever the budget; that counts, so from then on the budget holds for all.
+  Early credit is what no late-crediting client sends: an eighth of its
+  initial window or less at once, with about half the window or more left
+  and within a second of the stream's last credit. Not so are Chromium's
+  WINDOW_UPDATE right after its HEADERS (one per stream) and the one it
+  sends for whatever was read 5 s after the last, upstream h2's
+  small ones once its window is almost used up, a larger
+  SETTINGS_INITIAL_WINDOW_SIZE, and credit that goes by the smaller window
+  before such a SETTINGS (hyper's adaptive one).
 - The limit of this: `growth` does not bound a client that credits late.
   Its connection has at most half its initial window and a frame out per
   stream, or what its credit earns within the budget, and its own
@@ -752,8 +756,9 @@ watch, so nothing parses the byte stream a second time.
   credit, no budget stalls three of them, readers that stop before any
   credit hold half their window and a frame, which counts against the budget
   once one credits early, an idle stream takes none of it, a window opened
-  with the request, a larger initial window and credit by the smaller one
-  before it are no early credit, a capped download
+  with the request, a larger initial window, credit by the smaller one
+  before it, Chromium's after 5 s and h2's from a used up window are no
+  early credit, a capped download
   carries the link again within 15 s of its round trip going from 20 to
   100 ms, stopped downloads hold their floors and the growth budget, and a
   download that ended or was cancelled gives its growth to the next),

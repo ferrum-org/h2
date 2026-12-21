@@ -253,6 +253,10 @@ pub(super) struct SendCap {
 /// What a peer that credits past half its window must be sent past the half.
 const PAST_HALF: WindowSize = 16 * 1024;
 
+/// How soon a peer that credits as it reads credits a stream again. Well
+/// below Chromium's 5 s.
+const EARLY_CREDIT_WITHIN: Duration = Duration::from_secs(1);
+
 impl SendCap {
     pub(super) fn new(
         floor: WindowSize,
@@ -346,15 +350,33 @@ impl SendCap {
     /// A WINDOW_UPDATE of `credit` for `stream`.
     pub(super) fn credited(&mut self, stream: &mut store::Ptr, credit: WindowSize, now: Instant) {
         let sent = stream.send_unacked.clamp(0, i64::from(MAX_WINDOW_SIZE)) as WindowSize;
-        // Peers that credit late return a quarter of the window or more at
-        // once, x/net every 4 KiB. An increment past what was sent opens
-        // the window (Chromium's, right after its HEADERS): nothing was read.
-        // One after a larger SETTINGS may still go by the window before it.
-        let window = self.peer_initial.min(self.peer_smallest);
-        self.early_credit |= credit <= sent && credit <= window / 8;
+        let last = stream.send_credited.replace(now);
+        self.early_credit |= self.shows_early_credit(credit, sent, last, now);
         stream.send_unacked -= i64::from(credit);
         self.follow_rate(stream, credit.min(sent), now);
         self.count(stream);
+    }
+
+    /// Whether `credit` for a stream with `sent` bytes not credited, whose
+    /// `last` credit came before, could not be a late-crediting peer's.
+    /// With half its window left such a peer returns more than an eighth of
+    /// it at once (upstream h2 credits half of what is left, Chromium half
+    /// of all). Chromium sends less only once per stream after its HEADERS
+    /// and 5 s after the last credit. After a larger SETTINGS credit may
+    /// still go by the window before.
+    fn shows_early_credit(
+        &self,
+        credit: WindowSize,
+        sent: WindowSize,
+        last: Option<Instant>,
+        now: Instant,
+    ) -> bool {
+        let window = self.peer_initial.min(self.peer_smallest);
+        credit <= window / 8
+            && sent <= self.least()
+            && last.map_or(false, |at| {
+                now.saturating_duration_since(at) < EARLY_CREDIT_WITHIN
+            })
     }
 
     /// Moves `stream.send_cap`, what the stream's credit earns, after
