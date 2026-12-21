@@ -458,11 +458,7 @@ impl Send {
         counts: &mut Counts,
         task: &mut Option<Waker>,
     ) -> Result<(), Reason> {
-        let initial = self.init_window_sz;
-        if let Err(e) = self
-            .prioritize
-            .recv_stream_window_update(sz, stream, Some(initial))
-        {
+        if let Err(e) = self.prioritize.recv_stream_window_update(sz, stream) {
             tracing::debug!("recv_stream_window_update !!; err={:?}", e);
 
             self.send_reset(
@@ -477,30 +473,6 @@ impl Send {
             return Err(e);
         }
 
-        Ok(())
-    }
-
-    /// A SETTINGS_INITIAL_WINDOW_SIZE increase on an open stream: its window
-    /// grows as by a WINDOW_UPDATE, but no credit came for what was sent.
-    fn settings_window_increase<B>(
-        &mut self,
-        sz: WindowSize,
-        buffer: &mut Buffer<Frame<B>>,
-        stream: &mut store::Ptr,
-        counts: &mut Counts,
-        task: &mut Option<Waker>,
-    ) -> Result<(), Reason> {
-        if let Err(e) = self.prioritize.recv_stream_window_update(sz, stream, None) {
-            self.send_reset(
-                Reason::FLOW_CONTROL_ERROR,
-                Initiator::Library,
-                buffer,
-                stream,
-                counts,
-                task,
-            );
-            return Err(e);
-        }
         Ok(())
     }
 
@@ -645,7 +617,7 @@ impl Send {
                     let inc = val - old_val;
 
                     store.try_for_each(|mut stream| {
-                        self.settings_window_increase(inc, buffer, &mut stream, counts, task)
+                        self.recv_stream_window_update(inc, buffer, &mut stream, counts, task)
                             .map_err(Error::library_go_away)
                     })?;
                 }

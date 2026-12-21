@@ -160,17 +160,6 @@ where
         (due || me.actions.recv.rtt_probe_due(now), sent)
     }
 
-    /// [`Prioritize::late_credit_check`].
-    pub fn late_credit_check(&mut self) -> Option<tokio::time::Instant> {
-        let now = tokio::time::Instant::now();
-        let mut me = self.inner.lock().unwrap();
-        let me = &mut *me;
-        me.actions
-            .send
-            .prioritize
-            .late_credit_check(now, &mut me.store)
-    }
-
     pub fn hold_for_rtt_probe(&mut self) {
         let mut me = self.inner.lock().unwrap();
         me.actions.recv.hold_credit();
@@ -850,6 +839,10 @@ impl Inner {
                     return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
                 }
 
+                self.actions
+                    .send
+                    .prioritize
+                    .credited(frame.size_increment(), &mut stream);
                 let res = self
                     .actions
                     .send
