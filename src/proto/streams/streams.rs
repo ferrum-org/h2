@@ -160,6 +160,21 @@ where
         (due || me.actions.recv.rtt_probe_due(now), sent)
     }
 
+    pub fn next_credit_deadline(&self) -> Option<tokio::time::Instant> {
+        let me = self.inner.lock().unwrap();
+        me.actions.send.prioritize.next_credit_deadline()
+    }
+
+    pub fn uncap_overdue_streams(&mut self) {
+        let now = tokio::time::Instant::now();
+        let mut me = self.inner.lock().unwrap();
+        let me = &mut *me;
+        me.actions
+            .send
+            .prioritize
+            .uncap_overdue_streams(now, &mut me.store);
+    }
+
     pub fn hold_for_rtt_probe(&mut self) {
         let mut me = self.inner.lock().unwrap();
         me.actions.recv.hold_credit();
