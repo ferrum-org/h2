@@ -592,6 +592,12 @@ where
         self.inner.is_extended_connect_protocol_enabled()
     }
 
+    /// XRAY PATCH (section 26): whether a request would go out now, not wait
+    /// for a stream to end.
+    pub fn has_room(&self) -> bool {
+        self.inner.has_room()
+    }
+
     /// Returns the current max send streams
     pub fn current_max_send_streams(&self) -> usize {
         self.inner.current_max_send_streams()
