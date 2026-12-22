@@ -654,11 +654,6 @@ does the same, so it must tell its probes apart and drop a lost one.
   counted twice.
 - DATA behind 64 KiB of unread is copied into a buffer of its size: a frame
   left in the read buffer keeps 3 to 4 bytes of heap for each of its own.
-- `proto/settings.rs`, `streams.rs` (`raise_initial_window`): an
-  INITIAL_WINDOW_SIZE raised by `set_initial_window_size` counts from when its
-  SETTINGS go out, a lowered one from the ack, as before. x/net uses a raised
-  window before it writes the ack, and upstream resets such a stream with
-  FLOW_CONTROL_ERROR.
 - Tests: `receive_budget_tests` (a link with a delay, in virtual time).
 
 ## Build manifest
