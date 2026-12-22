@@ -131,6 +131,9 @@ pub mod ext;
 pub mod server;
 mod share;
 
+#[cfg(test)]
+mod late_reset_tests;
+
 #[cfg(fuzzing)]
 #[cfg_attr(feature = "unstable", allow(missing_docs))]
 pub mod fuzz_bridge;
