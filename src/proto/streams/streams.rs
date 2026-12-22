@@ -151,6 +151,10 @@ where
         Ok(())
     }
 
+    pub fn poll_receive(&self, cx: &Context<'_>) -> Poll<()> {
+        self.inner.lock().unwrap().actions.recv.poll_receive(cx)
+    }
+
     pub fn grow_receive_windows(&self, growth: crate::WindowGrowth) {
         self.inner.lock().unwrap().actions.recv.growth = Some(growth);
     }

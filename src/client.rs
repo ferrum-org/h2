@@ -147,6 +147,7 @@ use http::{uri, HeaderMap, Method, Request, Response, Version};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -356,7 +357,7 @@ pub struct Builder {
 
     /// XRAY PATCH: return connection credit on receipt, like grpc-go, while
     /// the streams hold no more than this unread (0: never).
-    connection_window_on_receive: u64,
+    receive_pool: Option<Arc<crate::MemoryPool>>,
 
     /// XRAY PATCH (section 23): [`crate::with_browser_receive`]'s.
     browser: Option<crate::BrowserReceive>,
@@ -694,7 +695,7 @@ impl Builder {
             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
             data_frame_budget: proto::DataFrameBudget::Auto,
             window_updates: crate::window_updates_default(),
-            connection_window_on_receive: crate::connection_window_on_receive_default(),
+            receive_pool: crate::receive_pool_default(),
             browser: crate::browser_default(),
             peer_sized_data_frames: false,
             pseudo_header_order: match crate::browser_default().map(|b| b.credit) {
@@ -1205,23 +1206,12 @@ impl Builder {
         self
     }
 
-    /// XRAY PATCH: return connection-window credit as DATA arrives, as
-    /// grpc-go does, instead of when the application releases it. Each
-    /// stream stays bounded by its own window, and a stream whose reader
-    /// stalls no longer starves the others of connection credit. Off by
+    /// XRAY PATCH (section 14): connection credit goes back as DATA arrives
+    /// while `pool` has room, so that a stream whose reader stopped does not
+    /// hold the others, and as the application releases it otherwise. Off by
     /// default.
-    pub fn connection_window_on_receive(&mut self, enabled: bool) -> &mut Self {
-        self.connection_window_on_receive = if enabled { u64::MAX } else { 0 };
-        self
-    }
-
-    /// XRAY PATCH: [`Self::connection_window_on_receive`] while the streams
-    /// hold no more than `limit` bytes unread; past it a stream's DATA gets
-    /// connection credit when it is read, as upstream's. Readers that stall
-    /// then hold the connection's credit only once they hold `limit`, and
-    /// the client buffers at most about `limit` plus the connection window.
-    pub fn connection_window_on_receive_up_to(&mut self, limit: u32) -> &mut Self {
-        self.connection_window_on_receive = limit as u64;
+    pub fn receive_pool(&mut self, pool: &Arc<crate::MemoryPool>) -> &mut Self {
+        self.receive_pool = Some(pool.clone());
         self
     }
 
@@ -1452,7 +1442,8 @@ where
                 settings: builder.settings,
                 data_frame_budget: builder.data_frame_budget,
                 window_updates: builder.window_updates,
-                connection_window_on_receive: builder.connection_window_on_receive,
+                receive_pool: builder.receive_pool,
+                uncredited: u32::MAX,
                 stream_boost: builder.browser.map_or(0, |b| b.stream_boost),
                 answer_malformed: false,
                 nginx: None,

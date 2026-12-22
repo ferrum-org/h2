@@ -172,42 +172,61 @@ pub enum BrowserCredit {
 }
 
 /// XRAY PATCH (section 18): how far receive windows grow.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct WindowGrowth {
     /// The most one stream's window grows to.
     pub stream: u32,
     /// The connection's window from the first read on.
     pub connection: u32,
-    /// What unread DATA past the streams' first windows is counted in, for
-    /// every connection given it.
-    pub pool: std::sync::Arc<GrowthPool>,
 }
 
-/// XRAY PATCH (section 18): the memory streams may take past their first
-/// limits, counted by what they hold and not by what they were promised.
+/// XRAY PATCH (sections 14, 18): memory for DATA, shared by the connections
+/// given it and counted by what their streams hold.
 #[derive(Debug)]
-pub struct GrowthPool {
+pub struct MemoryPool {
     size: usize,
     used: std::sync::atomic::AtomicUsize,
+    waiting: std::sync::Mutex<Vec<std::sync::Arc<PoolWaiter>>>,
 }
 
-impl GrowthPool {
+#[derive(Debug, Default)]
+pub(crate) struct PoolWaiter {
+    waker: atomic_waker::AtomicWaker,
+    queued: std::sync::atomic::AtomicBool,
+}
+
+impl MemoryPool {
     /// A pool of `size` bytes.
     pub fn new(size: usize) -> std::sync::Arc<Self> {
-        let used = Default::default();
-        std::sync::Arc::new(GrowthPool { size, used })
+        std::sync::Arc::new(MemoryPool {
+            size,
+            used: Default::default(),
+            waiting: Default::default(),
+        })
     }
 
     /// The bytes nobody holds.
     pub fn free(&self) -> usize {
-        let used = self.used.load(std::sync::atomic::Ordering::Relaxed);
-        self.size.saturating_sub(used)
+        self.size.saturating_sub(self.used.load(SeqCst))
     }
 
     fn replace(&self, old: u32, new: u32) {
         let change = (new as usize).wrapping_sub(old as usize);
-        self.used
-            .fetch_add(change, std::sync::atomic::Ordering::Relaxed);
+        let before = self.used.fetch_add(change, SeqCst);
+        if before < self.size || before.wrapping_add(change) >= self.size {
+            return;
+        }
+        for waiter in std::mem::take(&mut *self.waiting.lock().unwrap()) {
+            waiter.queued.store(false, SeqCst);
+            waiter.waker.wake();
+        }
+    }
+
+    fn wait(&self, waiter: &std::sync::Arc<PoolWaiter>, waker: &std::task::Waker) {
+        waiter.waker.register(waker);
+        if !waiter.queued.swap(true, SeqCst) {
+            self.waiting.lock().unwrap().push(waiter.clone());
+        }
     }
 }
 
@@ -231,7 +250,7 @@ pub struct BrowserReceive {
 std::thread_local! {
     static WINDOW_UPDATES: std::cell::Cell<Refresh> = const { std::cell::Cell::new(Refresh::Half) };
     static BROWSER: std::cell::Cell<Option<BrowserReceive>> = const { std::cell::Cell::new(None) };
-    static CONN_ON_RECEIVE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static RECEIVE_POOL: std::cell::RefCell<Option<std::sync::Arc<MemoryPool>>> = const { std::cell::RefCell::new(None) };
     static ANSWER_MALFORMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -287,22 +306,21 @@ pub fn with_browser_receive<R>(browser: BrowserReceive, f: impl FnOnce() -> R) -
 }
 
 /// XRAY PATCH (section 14): runs `f` with every `client::Builder` it
-/// creates on this thread defaulting to
-/// [`client::Builder::connection_window_on_receive_up_to`] `limit`. For
-/// stacks such as hyper that build h2 themselves.
-pub fn with_connection_window_on_receive_up_to<R>(limit: u32, f: impl FnOnce() -> R) -> R {
-    struct Reset(u32);
+/// creates on this thread defaulting to [`client::Builder::receive_pool`]
+/// `pool`. For stacks such as hyper that build h2 themselves.
+pub fn with_receive_pool<R>(pool: &std::sync::Arc<MemoryPool>, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<std::sync::Arc<MemoryPool>>);
     impl Drop for Reset {
         fn drop(&mut self) {
-            CONN_ON_RECEIVE.with(|c| c.set(self.0));
+            RECEIVE_POOL.with(|p| p.replace(self.0.take()));
         }
     }
-    let _reset = Reset(CONN_ON_RECEIVE.with(|c| c.replace(limit)));
+    let _reset = Reset(RECEIVE_POOL.with(|p| p.replace(Some(pool.clone()))));
     f()
 }
 
-pub(crate) fn connection_window_on_receive_default() -> u64 {
-    CONN_ON_RECEIVE.with(|c| c.get()) as u64
+pub(crate) fn receive_pool_default() -> Option<std::sync::Arc<MemoryPool>> {
+    RECEIVE_POOL.with(|p| p.borrow().clone())
 }
 
 pub(crate) fn window_updates_default() -> Refresh {
@@ -341,6 +359,7 @@ pub use codec::{Codec, SendError, UserError};
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::Ordering::SeqCst;
 use std::task::{Context, Poll};
 
 /// Creates a future from a function that returns `Poll`.

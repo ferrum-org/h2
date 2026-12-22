@@ -269,56 +269,39 @@ does the same, so it must tell its probes apart and drop a lost one.
   (the gRPC server tests) still send `host` fields. Test:
   xray-transport-hysteria `masquerade_https_upstream`.
 
-## 14. Connection credit on receipt (gRPC, XHTTP client)
+## 14. Connection credit on receipt while memory lasts (gRPC, XHTTP)
 
-- `proto/streams/recv.rs` (`recv_data`, `release_capacity`,
-  `release_closed_capacity`, `clear_recv_buffer`), `proto/streams/mod.rs`,
-  `proto/streams/stream.rs` (`conn_owed`), `proto/streams/flow_control.rs`
-  (`check_short`), `proto/connection.rs`,
-  `client.rs`/`server.rs` (`Builder::connection_window_on_receive`,
-  client `Builder::connection_window_on_receive_up_to`), `lib.rs`
-  (`with_connection_window_on_receive_up_to`, for hyper): with it,
-  `recv_data` returns the connection part of a DATA frame's credit as soon
-  as it is accepted, and releasing (or dropping) the data returns only the
-  stream part. Each stream is still bounded by its own window. With a
-  limit, a frame gets its connection credit on receipt only while the
-  streams hold no more than the limit unread, counting it; past it the
-  stream owes the connection that frame's credit (`conn_owed`), paid as its
-  data is released, so the connection holds at most the limit plus its
-  window unread. While streams owe the connection credit, a browser's
-  receive rule (section 23) sends it once more of it is unclaimed than the
-  peer has left (`FlowControl::check_short`), as DATA comes and as it is
-  read: Chromium's rule waits for half the full window, and what streams
-  owe takes from the window the peer gets, so credit short of that rule
-  would never go. That holds past the limit and after it too, as streams
-  that went free the unread count but not what the others owe.
-  Off by default; `xray_grpc` enables it (no limit) on its
-  client and server, the XHTTP client without `h2Flow` with its connection
-  window as the limit, browser receive rules or not.
-- Why: upstream returns connection credit only when the application reads,
-  and gRPC's connection window equals its stream window. One tunnel whose
-  reader stalls (a frozen Android app, a paused player, a slow upload
-  target) held the whole connection window, so every other tunnel on the
-  h2 connection stopped until it read again or connIdle closed it
-  (audit 12 carriers-1). grpc-go sends connection WINDOW_UPDATEs on receipt
-  (`http2_client.go` / `http2_server.go` `handleData`) for the same reason.
-  WINDOW_UPDATE frames per GB (256 MiB loopback transfers on one tunnel,
-  BDP on, 5 runs each, medians; the BDP ramp makes single runs vary 10x):
-  download 676 -> 444 connection updates, upload 1160 -> 1408; about one
-  connection update per stream update either way. Tests: xray-grpc
-  `vendor_patches::connection_credit_returns_on_receipt_while_the_stream_window_holds`
-  and `stalled_tunnel_isolation`.
-- Why the limit: the XHTTP client keeps a 16 MiB connection window (Go's is
-  1 GiB) to bound what a server can make it buffer, and a browser credits
-  the connection as it reads (Chromium; Firefox counts received bytes).
-  Four stopped 4 MiB tunnels, three stopped Chrome ones or one stopped
-  Firefox one held the whole window and stalled every other tunnel on the
-  connection. Unbounded, gRPC's way, the client would buffer every
-  stream's window. Tests: xray-grpc
-  `vendor_patches::connection_credit_on_receipt_stops_at_the_unread_limit`,
-  `flow_control::browser_tests::past_the_limit_credit_goes_once_more_than_the_peer_has_left`,
-  xray-xhttp `browser_receive_tests::a_download_goes_on_past_stopped_readers`
-  (stopped tunnels that read nothing and ones that read a megabyte each).
+- `lib.rs` (`MemoryPool`, `with_receive_pool` for hyper),
+  `proto/streams/recv.rs` (`recv_data`, `pay`, `settle`, `poll_receive`),
+  `proto/connection.rs` (`poll2`), `proto/streams/flow_control.rs`
+  (`check_short`), `client.rs`/`server.rs` (`Builder::receive_pool`).
+- A pool counts the unread DATA of every connection given it. While it has
+  room, a DATA frame's connection credit goes back as it arrives and each
+  stream is bounded by its own window. Once it is full, credit goes back as
+  the application reads, as upstream's. What is not credited is the
+  connection's `in_flight_data`: any read pays it off, whichever stream it
+  was, and when the pool has room again, whoever made it, the connections
+  that wait are woken and get all of it back.
+- So the process holds at most the pool and, for each connection, what its
+  peer may still send: a connection window. A server that greets as nginx
+  announces 2^31-1, which bounds nothing, so a server stops reading a
+  connection from 1 MiB not credited on until it is read or the pool has
+  room. Writes go on; the peer's WINDOW_UPDATEs and PINGs wait with the rest.
+- While there is something not credited, a browser's receive rule (section
+  23) sends credit once more of it is unclaimed than the peer has left
+  (`FlowControl::check_short`): Chromium's rule waits for half the full
+  window, and what is held back takes from the window the peer gets.
+- Why: upstream returns connection credit only when the application reads.
+  One tunnel whose reader stalls (a frozen Android app, a paused player, a
+  slow upload target) held the whole connection window, so every other
+  tunnel on the connection stopped until it read again or connIdle closed it.
+  grpc-go returns it on receipt for the same reason, and bounds nothing: 128
+  stopped streams of one client then hold 128 windows.
+- Tests: `growth_tests`, xray-grpc
+  `vendor_patches::connection_credit_returns_on_receipt_while_the_stream_window_holds`,
+  `vendor_patches::connection_credit_on_receipt_stops_once_the_pool_is_full`,
+  `stalled_tunnel_isolation`, xray-xhttp
+  `browser_receive_tests::a_download_goes_on_past_stopped_readers`.
 
 ## 15. Go's HPACK encoding choices
 
@@ -387,14 +370,13 @@ does the same, so it must tell its probes apart and drop a lost one.
 - `proto/streams/growth.rs` (`Reader`, the rule; `Cap`, its sending side),
   `prioritize.rs` (`try_assign_capacity`, `Cap::hold` where capacity
   changes), `recv.rs` (`release_capacity`, `recv_data`), `stream.rs`
-  (`send_reader`, `recv_reader`), `lib.rs` (`WindowGrowth`, `GrowthPool`),
+  (`send_reader`, `recv_reader`), `lib.rs` (`WindowGrowth`, `MemoryPool`),
   `server.rs` (`Builder::go_send_growth`,
   `Connection::grow_receive_windows`), `client.rs`
   (`Connection::grow_receive_windows`).
 - The rule, one for both directions: a stream starts with a small limit; once
   its reader takes a whole limit within 1 s, the limit doubles, up to a
-  maximum. A pool counts what streams hold past their first limits, not what
-  they were promised: a stream that was read and went quiet counts nothing.
+  maximum. A pool counts what streams hold, not what they were promised: a stream that was read and went quiet counts nothing.
   No stream may go past its first limit by more than 16 times what the pool
   has free (the dynamic threshold of shared-memory switches, Choudhury and
   Hahne): one stream may take nearly all of it, several that read settle at
@@ -402,16 +384,14 @@ does the same, so it must tell its probes apart and drop a lost one.
   streams.
 - Receiving (`grow_receive_windows`): the limit is the stream's window, from
   the initial one, raised by WINDOW_UPDATEs on that stream. SETTINGS never
-  change. What a stream holds is its unread DATA; the pool is shared by
-  connections. A stream allowed less than it was promised gets no credit for
-  what it reads until the two meet. A window cannot be taken back at once, so
-  the pool is no hard bound: streams that all grew and all stopped hold a
-  whole window each. The first
-  read raises the connection's window once, to `connection`. With credit on
-  receipt (section 14) stopped streams do not hold it.
+  change. The pool is the one of section 14, which also bounds streams that
+  all grew and all stopped: a window once given cannot be taken back. A
+  stream allowed less than it was promised gets no credit for what it reads
+  until the two meet. The first read raises the connection's window once, to
+  `connection`.
 - Sending (`go_send_growth`): the limit is what the stream has sent and got
-  no credit for, from 256 KiB to 4 MiB; the pool is the connection's and is
-  a hard bound, since the sender takes from it before it sends. A stream
+  no credit for, from 256 KiB to 4 MiB; the pool is the connection's own,
+  counts what is past 256 KiB on each stream and is a hard bound, since the sender takes from it before it sends. A stream
   that waits for the pool has 256 KiB with its client, whose reads credit
   it, so nothing has to wake it.
 - Only clients with the windows of Go's x/net are held (4 MiB per stream in

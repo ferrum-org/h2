@@ -1,5 +1,5 @@
 use super::*;
-use crate::{GrowthPool, WindowGrowth};
+use crate::{MemoryPool, WindowGrowth};
 use std::sync::Arc;
 use tokio::time::Instant;
 
@@ -17,7 +17,7 @@ pub(super) struct Reader {
     since: Option<Instant>,
     promised: WindowSize,
     held: WindowSize,
-    pool: Option<Arc<GrowthPool>>,
+    pool: Option<Arc<MemoryPool>>,
 }
 
 impl Reader {
@@ -44,7 +44,7 @@ impl Reader {
         }
     }
 
-    fn allowed(&self, pool: &GrowthPool) -> WindowSize {
+    fn allowed(&self, pool: &MemoryPool) -> WindowSize {
         let most = pool.free().saturating_mul(SHARE);
         most.min(self.grown as usize) as WindowSize
     }
@@ -53,16 +53,17 @@ impl Reader {
         &mut self,
         start: WindowSize,
         growth: &WindowGrowth,
+        pool: &MemoryPool,
         read: WindowSize,
     ) -> WindowSize {
         self.read(start, growth.stream, read);
-        let allowed = self.allowed(&growth.pool);
+        let allowed = self.allowed(pool);
         let credit = (read + allowed).saturating_sub(self.promised);
         self.promised = self.promised + credit - read;
         credit
     }
 
-    pub(super) fn hold(&mut self, pool: &Arc<GrowthPool>, bytes: WindowSize) {
+    pub(super) fn hold(&mut self, pool: &Arc<MemoryPool>, bytes: WindowSize) {
         if bytes != self.held {
             pool.replace(self.held, bytes);
             self.held = bytes;
@@ -81,7 +82,7 @@ impl Drop for Reader {
 
 #[derive(Debug)]
 pub(super) struct Cap {
-    pool: Option<Arc<GrowthPool>>,
+    pool: Option<Arc<MemoryPool>>,
     initial: WindowSize,
     xnet: bool,
 }
@@ -89,7 +90,7 @@ pub(super) struct Cap {
 impl Cap {
     pub(super) fn new(config: &Config) -> Self {
         Cap {
-            pool: config.go_send_growth.map(|n| GrowthPool::new(n as usize)),
+            pool: config.go_send_growth.map(|n| MemoryPool::new(n as usize)),
             initial: config.remote_init_window_sz,
             xnet: false,
         }
@@ -103,7 +104,7 @@ impl Cap {
         self.xnet |= inc == XNET_CONNECTION;
     }
 
-    fn pool(&self) -> Option<&Arc<GrowthPool>> {
+    fn pool(&self) -> Option<&Arc<MemoryPool>> {
         (self.pool.as_ref()).filter(|_| self.xnet && self.initial == XNET_STREAM)
     }
 

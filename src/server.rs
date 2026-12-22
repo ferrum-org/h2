@@ -124,11 +124,14 @@ use bytes::{Buf, Bytes};
 use http::{HeaderMap, Method, Request, Response};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use std::{fmt, io};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::instrument::{Instrument, Instrumented};
+
+const UNCREDITED: u32 = 1 << 20;
 
 /// In progress HTTP/2 connection handshake future.
 ///
@@ -287,7 +290,7 @@ pub struct Builder {
 
     /// XRAY PATCH: return connection credit on receipt, like grpc-go
     /// (`u64::MAX`), or never (0).
-    connection_window_on_receive: u64,
+    receive_pool: Option<Arc<crate::MemoryPool>>,
 
     /// XRAY PATCH: DATA frames sized by the peer's limit, not a TLS record.
     peer_sized_data_frames: bool,
@@ -758,7 +761,7 @@ impl Builder {
             window_updates: crate::window_updates_default(),
             answer_malformed: crate::answer_malformed_default(),
             nginx: None,
-            connection_window_on_receive: 0,
+            receive_pool: None,
             peer_sized_data_frames: false,
             go_send_growth: None,
             unadvertised_header_list_size: None,
@@ -1191,13 +1194,12 @@ impl Builder {
         self
     }
 
-    /// XRAY PATCH: return connection-window credit as DATA arrives, as
-    /// grpc-go does, instead of when the application releases it. Each
-    /// stream stays bounded by its own window, and a stream whose reader
-    /// stalls no longer starves the others of connection credit. Off by
+    /// XRAY PATCH (section 14): connection credit goes back as DATA arrives
+    /// while `pool` has room, so that a stream whose reader stopped does not
+    /// hold the others, and as the application releases it otherwise. Off by
     /// default.
-    pub fn connection_window_on_receive(&mut self, enabled: bool) -> &mut Self {
-        self.connection_window_on_receive = if enabled { u64::MAX } else { 0 };
+    pub fn receive_pool(&mut self, pool: &Arc<crate::MemoryPool>) -> &mut Self {
+        self.receive_pool = Some(pool.clone());
         self
     }
 
@@ -1722,7 +1724,8 @@ where
                             settings: self.builder.settings.clone(),
                             data_frame_budget: self.builder.data_frame_budget,
                             window_updates: self.builder.window_updates,
-                            connection_window_on_receive: self.builder.connection_window_on_receive,
+                            receive_pool: self.builder.receive_pool.take(),
+                            uncredited: UNCREDITED,
                             stream_boost: 0,
                             answer_malformed: self.builder.answer_malformed,
                             nginx: self.builder.nginx,
