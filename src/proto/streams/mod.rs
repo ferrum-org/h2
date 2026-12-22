@@ -95,6 +95,9 @@ pub struct Config {
     /// XRAY PATCH (section 24): [`crate::server::Builder::answer_malformed`].
     pub answer_malformed: bool,
 
+    /// XRAY PATCH (section 24): the browser a client sends its requests as.
+    pub browser: Option<crate::BrowserCredit>,
+
     /// XRAY PATCH: DATA frames up to the peer's `SETTINGS_MAX_FRAME_SIZE`
     /// instead of one TLS record (§8).
     pub peer_sized_data_frames: bool,

@@ -527,7 +527,29 @@ does the same, so it must tell its probes apart and drop a lost one.
   the server marked `ext::Malformed`, without that authority, and so does a
   CONNECT with `:scheme` and `:path`, where h2 resets the stream. nginx
   answers these with its 400 and 405 pages. Off by default.
+- A request under `with_browser_receive` carries the priority its browser
+  gives a page's `fetch()`: Chromium weight 220, exclusive, on the last
+  stream still open; Firefox weight 22 on stream 0.
 - Tests: `xray-transport-factory` `nginx_answers` and `browser_h2`.
+
+## 25. A stranger served as nginx serves it
+
+- `server::Builder::as_nginx(Nginx { max_field, max_headers, max_requests })`,
+  off by default, implies `answer_malformed` and keeps nginx's limits: a
+  header string longer than `max_field` as sent, or names and values past
+  `max_headers`, end the connection (ENHANCE_YOUR_CALM); the last of
+  `max_requests` requests comes with GOAWAY; the 130th refused stream ends
+  the connection (NO_ERROR). HPACK errors are COMPRESSION_ERROR or, for a cut
+  block, FRAME_SIZE_ERROR. No GOAWAY has debug data, and h2's own flood
+  counters say NO_ERROR.
+- A request with a header nginx answers 400 to (a wrong name or value, an
+  unknown, repeated or missing pseudo-header) reaches the server marked
+  `ext::Malformed`; connection headers are ordinary ones. No 431. At most
+  4096 fields are kept.
+- Responses use no dynamic table whatever table the peer allows.
+- `Connection::admit(max_streams)` lifts the request limit and sets how many
+  streams the peer may open, whatever SETTINGS said.
+- Tests: `xray-transport-factory` `nginx_answers`.
 
 ## Build manifest
 

@@ -394,6 +394,10 @@ impl<T, B> FramedWrite<T, B> {
         self.encoder.hpack.update_max_size(val);
     }
 
+    pub(crate) fn without_header_table(&mut self) {
+        self.encoder.hpack.without_table();
+    }
+
     /// XRAY PATCH: the request pseudo-header order.
     pub fn set_pseudo_header_order(&mut self, order: frame::PseudoHeaderOrder) {
         self.encoder.hpack.pseudo_header_order = order;

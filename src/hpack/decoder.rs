@@ -20,6 +20,9 @@ pub struct Decoder {
     last_max_update: usize,
     table: Table,
     buffer: BytesMut,
+    /// XRAY PATCH (section 25).
+    pub(crate) nginx: Option<crate::server::Nginx>,
+    pub(crate) malformed: bool,
 }
 
 /// Represents all errors that can be encountered while performing the decoding
@@ -35,6 +38,7 @@ pub enum DecoderError {
     InvalidPseudoheader,
     InvalidMaxDynamicSize,
     IntegerOverflow,
+    StringTooLong,
     NeedMore(NeedMore),
 }
 
@@ -143,6 +147,8 @@ struct Table {
     max_size: usize,
 }
 
+pub(crate) const MALFORMED: &str = "x-malformed";
+
 struct StringMarker {
     offset: usize,
     len: usize,
@@ -159,6 +165,8 @@ impl Decoder {
             last_max_update: size,
             table: Table::new(size),
             buffer: BytesMut::with_capacity(4096),
+            nginx: None,
+            malformed: false,
         }
     }
 
@@ -301,12 +309,30 @@ impl Decoder {
             // Read the name as a literal
             let name = name_marker.consume(buf);
             let value = value_marker.consume(buf);
-            Header::new(name, value)
+            let entry = Header::new(name, value);
+            self.or_malformed(entry)
         } else {
             let e = self.table.get(table_idx)?;
             let value = self.decode_string(buf)?;
 
-            e.name().into_entry(value)
+            let entry = e.name().into_entry(value);
+            self.or_malformed(entry)
+        }
+    }
+
+    fn or_malformed(
+        &mut self,
+        entry: Result<Header, DecoderError>,
+    ) -> Result<Header, DecoderError> {
+        match entry {
+            Err(_) if self.nginx.is_some() => {
+                self.malformed = true;
+                Ok(Header::Field {
+                    name: http::HeaderName::from_static(MALFORMED),
+                    value: http::HeaderValue::from_static(""),
+                })
+            }
+            entry => entry,
         }
     }
 
@@ -325,6 +351,10 @@ impl Decoder {
 
         // Decode the string length using 7 bit prefix
         let len = decode_int(buf, 7)?;
+
+        if self.nginx.is_some_and(|nginx| len > nginx.max_field) {
+            return Err(DecoderError::StringTooLong);
+        }
 
         if len > buf.remaining() {
             tracing::trace!(len, remaining = buf.remaining(), "decode_string underflow",);

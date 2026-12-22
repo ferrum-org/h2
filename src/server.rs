@@ -197,6 +197,17 @@ pub struct Connection<T, B: Buf> {
     connection: proto::Connection<T, Peer, B>,
 }
 
+/// XRAY PATCH (section 25): nginx's limits for [`Builder::as_nginx`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Nginx {
+    /// A header's name or value as it is sent.
+    pub max_field: usize,
+    /// A request's names and values together.
+    pub max_headers: usize,
+    /// Requests of a connection; its GOAWAY comes with the last.
+    pub max_requests: usize,
+}
+
 /// Builds server connections with custom configuration values.
 ///
 /// Methods can be chained in order to set the configuration values.
@@ -270,6 +281,9 @@ pub struct Builder {
 
     /// XRAY PATCH (section 24).
     answer_malformed: bool,
+
+    /// XRAY PATCH (section 25).
+    nginx: Option<Nginx>,
 
     /// XRAY PATCH: return connection credit on receipt, like grpc-go
     /// (`u64::MAX`), or never (0).
@@ -433,6 +447,10 @@ where
 
         if let Some(max) = builder.unadvertised_header_list_size {
             codec.set_max_recv_header_list_size(max as usize);
+        }
+
+        if let Some(nginx) = builder.nginx {
+            codec.set_nginx(nginx);
         }
 
         // Send initial settings frame.
@@ -604,6 +622,12 @@ where
         self.connection.go_away_gracefully();
     }
 
+    /// XRAY PATCH (section 25): the peer is no stranger. Lifts the limits on
+    /// requests [`Builder::as_nginx`] set and takes `max_streams` at once.
+    pub fn admit(&mut self, max_streams: usize) {
+        self.connection.admit(max_streams);
+    }
+
     /// Observe peer non-ACK PINGs after preceding frames updated stream state.
     #[cfg(feature = "unstable")]
     pub fn set_ping_observer(&mut self, observer: impl Fn(usize) + Send + 'static) {
@@ -725,6 +749,7 @@ impl Builder {
             data_frame_budget: proto::DataFrameBudget::Auto,
             window_updates: crate::window_updates_default(),
             answer_malformed: crate::answer_malformed_default(),
+            nginx: None,
             connection_window_on_receive: 0,
             peer_sized_data_frames: false,
             unadvertised_header_list_size: None,
@@ -1133,6 +1158,15 @@ impl Builder {
     /// [`crate::with_answered_malformed`].
     pub fn answer_malformed(&mut self, enabled: bool) -> &mut Self {
         self.answer_malformed = enabled;
+        self
+    }
+
+    /// XRAY PATCH (section 25): serve a stranger as nginx does, until
+    /// [`Connection::admit`]: its limits on a request's headers, on requests
+    /// and on refused streams, its error codes without debug data, responses
+    /// without a dynamic table; and [`Self::answer_malformed`].
+    pub fn as_nginx(&mut self, nginx: Nginx) -> &mut Self {
+        self.nginx = Some(nginx);
         self
     }
 
@@ -1673,6 +1707,8 @@ where
                             connection_window_on_receive: self.builder.connection_window_on_receive,
                             stream_boost: 0,
                             answer_malformed: self.builder.answer_malformed,
+                            nginx: self.builder.nginx,
+                            browser: None,
                             peer_sized_data_frames: self.builder.peer_sized_data_frames,
                         },
                     );

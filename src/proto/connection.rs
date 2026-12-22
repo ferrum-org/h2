@@ -48,6 +48,9 @@ where
     /// A refused stream to reset before receiving another frame.
     pending_refusal: Option<StreamId>,
 
+    /// XRAY PATCH (section 25).
+    nginx: Option<NginxLimits>,
+
     /// Ping/pong handler
     ping_pong: PingPong,
 
@@ -74,6 +77,8 @@ struct DynConnection<'a, B: Buf = Bytes> {
     error: &'a mut Option<frame::GoAway>,
 
     ping_pong: &'a mut PingPong,
+
+    nginx: &'a mut Option<NginxLimits>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +98,10 @@ pub(crate) struct Config {
     pub stream_boost: WindowSize,
     /// XRAY PATCH (section 24): [`crate::server::Builder::answer_malformed`].
     pub answer_malformed: bool,
+    /// XRAY PATCH (section 25).
+    pub nginx: Option<crate::server::Nginx>,
+    /// XRAY PATCH (section 24): the browser a client sends its requests as.
+    pub browser: Option<crate::BrowserCredit>,
     pub peer_sized_data_frames: bool,
 }
 
@@ -162,10 +171,12 @@ where
                 window_updates: config.window_updates,
                 connection_window_on_receive: config.connection_window_on_receive,
                 stream_boost: config.stream_boost,
-                answer_malformed: config.answer_malformed,
+                answer_malformed: config.answer_malformed || config.nginx.is_some(),
+                browser: config.browser,
                 peer_sized_data_frames: config.peer_sized_data_frames,
             }
         }
+        let nginx = config.nginx.map(NginxLimits::new);
         let streams = Streams::new(streams_config(&config));
         let span = tracing::debug_span!(parent: None, "Connection", peer = %P::NAME);
         span.follows_from(tracing::Span::current());
@@ -176,6 +187,7 @@ where
                 error: None,
                 go_away: GoAway::new(),
                 pending_refusal: None,
+                nginx,
                 ping_pong: PingPong::new(),
                 settings: Settings::new(config.settings),
                 streams,
@@ -250,7 +262,13 @@ where
         if let Some(id) = self.inner.pending_refusal {
             // Keep the refusal pending if making room requires socket progress.
             ready!(self.codec.poll_ready(cx))?;
-            self.inner.streams.count_pending_refusal()?;
+            match &mut self.inner.nginx {
+                Some(nginx) if nginx.refusals == 0 => {
+                    return Poll::Ready(Err(Error::library_go_away(Reason::NO_ERROR)));
+                }
+                Some(nginx) => nginx.refusals -= 1,
+                None => self.inner.streams.count_pending_refusal()?,
+            }
             self.codec
                 .buffer(frame::Reset::new(id, Reason::REFUSED_STREAM).into())
                 .expect("invalid RST_STREAM frame");
@@ -438,6 +456,22 @@ where
     }
 }
 
+/// XRAY PATCH (section 25): what is left to a stranger.
+#[derive(Debug)]
+struct NginxLimits {
+    requests: usize,
+    refusals: usize,
+}
+
+impl NginxLimits {
+    fn new(nginx: crate::server::Nginx) -> Self {
+        NginxLimits {
+            requests: nginx.max_requests,
+            refusals: 129,
+        }
+    }
+}
+
 impl<P, B> ConnectionInner<P, B>
 where
     P: Peer,
@@ -450,6 +484,7 @@ where
             streams,
             error,
             ping_pong,
+            nginx,
             ..
         } = self;
         let streams = streams.as_dyn();
@@ -459,6 +494,7 @@ where
             streams,
             error,
             ping_pong,
+            nginx,
         }
     }
 }
@@ -471,6 +507,15 @@ where
         let frame = frame::GoAway::new(id, e);
         self.streams.send_go_away(id);
         self.go_away.go_away(frame);
+    }
+
+    /// XRAY PATCH (section 25): nginx's GOAWAY with its last request.
+    fn count_request(&mut self, id: StreamId) {
+        let Some(nginx) = self.nginx else { return };
+        nginx.requests = nginx.requests.saturating_sub(1);
+        if nginx.requests == 0 && !self.go_away.is_going_away() {
+            self.go_away(id, Reason::NO_ERROR);
+        }
     }
 
     fn go_away_now(&mut self, e: Reason) {
@@ -562,6 +607,13 @@ where
     }
 
     fn handle_go_away(&mut self, reason: Reason, debug_data: Bytes, initiator: Initiator) {
+        // XRAY PATCH (section 25): nginx explains nothing, and what h2 counts
+        // is a flood to it.
+        let (reason, debug_data) = match &debug_data[..] {
+            _ if self.nginx.is_none() => (reason, debug_data),
+            b"" | b"header_list_way_too_large" => (reason, Bytes::new()),
+            _ => (Reason::NO_ERROR, Bytes::new()),
+        };
         let e = Error::GoAway(debug_data.clone(), reason, initiator);
         tracing::debug!(error = ?e, "Connection::poll; connection error");
 
@@ -587,7 +639,10 @@ where
         match frame {
             Some(Headers(frame)) => {
                 tracing::trace!(?frame, "recv HEADERS");
+                let id = frame.stream_id();
+                let opened = id > self.streams.last_processed_id();
                 match self.streams.recv_headers(frame)? {
+                    streams::RecvOutcome::Processed if opened => self.count_request(id),
                     streams::RecvOutcome::Processed => (),
                     streams::RecvOutcome::Refused(id) => return Ok(ReceivedFrame::Refused(id)),
                 }
@@ -681,6 +736,15 @@ where
 {
     pub fn next_incoming(&mut self) -> Option<StreamRef<B>> {
         self.inner.streams.next_incoming()
+    }
+
+    /// XRAY PATCH (section 25).
+    pub(crate) fn admit(&mut self, max_streams: usize) {
+        self.inner.streams.set_max_recv_streams(max_streams);
+        if let Some(nginx) = &mut self.inner.nginx {
+            nginx.requests = usize::MAX;
+            nginx.refusals = super::DEFAULT_LOCAL_RESET_COUNT_MAX;
+        }
     }
 
     // Graceful shutdown only makes sense for server peers.

@@ -114,6 +114,11 @@ impl Store {
         }
     }
 
+    /// The last opened of the streams still open, or 0.
+    pub fn last_id(&self) -> StreamId {
+        self.ids.keys().copied().max().unwrap_or(StreamId::ZERO)
+    }
+
     pub fn find_entry(&mut self, id: StreamId) -> Entry<'_> {
         use self::indexmap::map::Entry::*;
 

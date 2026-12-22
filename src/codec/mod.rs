@@ -104,6 +104,12 @@ impl<T, B> Codec<T, B> {
         self.framed_write().set_pseudo_header_order(order)
     }
 
+    /// XRAY PATCH (section 25).
+    pub(crate) fn set_nginx(&mut self, nginx: crate::server::Nginx) {
+        self.inner.set_nginx(nginx);
+        self.framed_write().without_header_table();
+    }
+
     /// Set the decoder header table size size.
     pub fn set_recv_header_table_size(&mut self, val: usize) {
         self.inner.set_header_table_size(val)

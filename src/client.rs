@@ -1456,6 +1456,8 @@ where
                 connection_window_on_receive: builder.connection_window_on_receive,
                 stream_boost: builder.browser.map_or(0, |b| b.stream_boost),
                 answer_malformed: false,
+                nginx: None,
+                browser: builder.browser.map(|b| b.credit),
                 peer_sized_data_frames: builder.peer_sized_data_frames,
             },
         );

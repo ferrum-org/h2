@@ -214,6 +214,11 @@ impl<T> FramedRead<T> {
     pub fn set_header_table_size(&mut self, val: usize) {
         self.decoder.set_header_table_size(val);
     }
+
+    /// XRAY PATCH (section 25).
+    pub(crate) fn set_nginx(&mut self, nginx: crate::server::Nginx) {
+        self.decoder.hpack.nginx = Some(nginx);
+    }
 }
 
 fn calc_max_continuation_frames(header_max: usize, frame_max: usize) -> usize {
@@ -253,6 +258,16 @@ impl FrameDecoder {
         self.hpack.queue_size_update(val);
     }
 
+    fn hpack_reason(&self, error: &frame::Error) -> Reason {
+        use hpack::DecoderError::{NeedMore, StringTooLong};
+        match error {
+            _ if self.hpack.nginx.is_none() => Reason::PROTOCOL_ERROR,
+            frame::Error::Hpack(NeedMore(_)) => Reason::FRAME_SIZE_ERROR,
+            frame::Error::Hpack(StringTooLong) => Reason::ENHANCE_YOUR_CALM,
+            _ => Reason::COMPRESSION_ERROR,
+        }
+    }
+
     fn decode(&mut self, bytes: BytesMut) -> Result<Option<Frame>, Error> {
         decode_frame(self, bytes)
     }
@@ -287,7 +302,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
             // Parse the header frame w/o parsing the payload
             let (mut frame, mut payload) = match frame::$frame::load($head, $bytes) {
                 Ok(res) => res,
-                Err(frame::Error::InvalidDependencyId) => {
+                Err(frame::Error::InvalidDependencyId) if decoder.hpack.nginx.is_none() => {
                     proto_err!(stream: "invalid HEADERS dependency ID");
                     // A stream cannot depend on itself. An endpoint MUST
                     // treat this as a stream error (Section 5.4.2) of type
@@ -320,7 +335,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
                 },
                 Err(e) => {
                     proto_err!(conn: "failed HPACK decoding; err={:?}", e);
-                    return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+                    return Err(Error::library_go_away(decoder.hpack_reason(&e)));
                 }
             }
 
@@ -406,7 +421,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
 
             match frame::Priority::load(head, &bytes[frame::HEADER_LEN..]) {
                 Ok(frame) => frame.into(),
-                Err(frame::Error::InvalidDependencyId) => {
+                Err(frame::Error::InvalidDependencyId) if decoder.hpack.nginx.is_none() => {
                     // A stream cannot depend on itself. An endpoint MUST
                     // treat this as a stream error (Section 5.4.2) of type
                     // `PROTOCOL_ERROR`.
@@ -442,7 +457,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
                 partial.continuation_frames_count = 0;
             } else {
                 let cnt = partial.continuation_frames_count + 1;
-                if cnt > decoder.max_continuation_frames {
+                if decoder.hpack.nginx.is_none() && cnt > decoder.max_continuation_frames {
                     tracing::debug!(
                         "too_many_continuations, max = {}",
                         decoder.max_continuation_frames
@@ -474,7 +489,9 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
                     // Instead, we use a simple heuristic to determine if
                     // we should continue to ignore decoding, or to tell
                     // the attacker to go away.
-                    if partial.buf.len() + bytes.len() > decoder.max_header_list_size {
+                    if decoder.hpack.nginx.is_none()
+                        && partial.buf.len() + bytes.len() > decoder.max_header_list_size
+                    {
                         proto_err!(conn: "CONTINUATION frame header block size over ignorable limit");
                         return Err(Error::library_go_away(Reason::COMPRESSION_ERROR));
                     }
@@ -503,7 +520,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
                 }
                 Err(e) => {
                     proto_err!(conn: "failed HPACK decoding; err={:?}", e);
-                    return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+                    return Err(Error::library_go_away(decoder.hpack_reason(&e)));
                 }
             }
 

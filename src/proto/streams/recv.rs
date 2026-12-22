@@ -211,7 +211,7 @@ impl Recv {
             }
         }
 
-        let mut malformed = false;
+        let mut malformed = self.answer_malformed && frame.is_malformed();
         {
             use super::stream::ContentLength;
             use http::header;
@@ -282,6 +282,22 @@ impl Recv {
 
         let stream_id = frame.stream_id();
         let (mut pseudo, fields) = frame.into_parts();
+
+        if self.answer_malformed && counts.peer().is_server() {
+            let path = pseudo.path.as_ref().map(|path| path.as_str());
+            malformed |= pseudo.protocol.take().is_some()
+                | pseudo.status.take().is_some()
+                | pseudo.method.is_none()
+                | pseudo.scheme.is_none()
+                | path.map_or(true, |path| {
+                    path.parse::<http::uri::PathAndQuery>().is_err()
+                });
+            if malformed {
+                pseudo.method.get_or_insert(http::Method::GET);
+                pseudo.scheme = Some(frame::BytesStr::from_static("https"));
+                pseudo.path = Some(frame::BytesStr::from_static("/"));
+            }
+        }
 
         if pseudo.protocol.is_some()
             && counts.peer().is_server()
@@ -1142,6 +1158,11 @@ impl Recv {
     /// Get the max ID of streams we can receive.
     ///
     /// This gets lowered if we send a GOAWAY frame.
+    /// XRAY PATCH (section 25): nginx passes over what a closed stream gets.
+    pub fn answers_malformed(&self) -> bool {
+        self.answer_malformed
+    }
+
     pub fn max_stream_id(&self) -> StreamId {
         self.max_stream_id
     }
@@ -1474,6 +1495,7 @@ mod tests {
             connection_window_on_receive: 0,
             stream_boost: 0,
             answer_malformed: false,
+            browser: None,
             peer_sized_data_frames: false,
         };
         let mut recv = Recv::new(peer::Dyn::Server, &config);

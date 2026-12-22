@@ -15,6 +15,8 @@ use std::ops::ControlFlow;
 type EncodeBuf<'a> = bytes::buf::Limit<&'a mut BytesMut>;
 
 const MAX_HEADER_LIST_ABUSE_MULTIPLIER: usize = 4;
+/// XRAY PATCH (section 25): the fields kept of a request nginx answers.
+const MAX_NGINX_FIELDS: usize = 4096;
 
 /// Header frame
 ///
@@ -114,6 +116,11 @@ struct HeaderBlock {
     /// Set to true if decoding went over the max header list size.
     is_over_size: bool,
 
+    /// XRAY PATCH (section 25): names and values so far, and whether nginx
+    /// answers 400 to them.
+    nginx_size: usize,
+    malformed: bool,
+
     /// Pseudo headers, these are broken out as they must be sent as part of the
     /// headers frame.
     pseudo: Pseudo,
@@ -142,6 +149,8 @@ impl Headers {
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
+                nginx_size: 0,
+                malformed: false,
                 pseudo,
             },
             flags: HeadersFlag::default(),
@@ -159,6 +168,8 @@ impl Headers {
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
+                nginx_size: 0,
+                malformed: false,
                 pseudo: Pseudo::default(),
             },
             flags,
@@ -224,6 +235,8 @@ impl Headers {
                 fields: HeaderMap::new(),
                 field_size: 0,
                 is_over_size: false,
+                nginx_size: 0,
+                malformed: false,
                 pseudo: Pseudo::default(),
             },
             flags,
@@ -265,6 +278,16 @@ impl Headers {
         self.header_block.is_over_size
     }
 
+    pub(crate) fn is_malformed(&self) -> bool {
+        self.header_block.malformed
+    }
+
+    /// XRAY PATCH (section 24): the priority a browser gives its request.
+    pub(crate) fn set_dependency(&mut self, dependency: StreamDependency) {
+        self.flags.0 |= PRIORITY;
+        self.stream_dep = Some(dependency);
+    }
+
     pub fn into_parts(self) -> (Pseudo, HeaderMap) {
         (self.header_block.pseudo, self.header_block.fields)
     }
@@ -301,10 +324,15 @@ impl Headers {
 
         // Get the HEADERS frame head
         let head = self.head();
+        let stream_dep = self.stream_dep;
 
         self.header_block
             .into_encoding(encoder)
-            .encode(&head, dst, Some(encoder), |_| {})
+            .encode(&head, dst, Some(encoder), |dst| {
+                if let Some(dependency) = &stream_dep {
+                    dependency.encode(dst);
+                }
+            })
     }
 
     fn head(&self) -> Head {
@@ -390,6 +418,8 @@ impl PushPromise {
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
+                nginx_size: 0,
+                malformed: false,
                 pseudo,
             },
             promised_id,
@@ -481,6 +511,8 @@ impl PushPromise {
                 fields: HeaderMap::new(),
                 field_size: 0,
                 is_over_size: false,
+                nginx_size: 0,
+                malformed: false,
                 pseudo: Pseudo::default(),
             },
             promised_id,
@@ -894,9 +926,19 @@ impl HeaderBlock {
         let max_header_list_abuse_size =
             max_header_list_size.saturating_mul(MAX_HEADER_LIST_ABUSE_MULTIPLIER);
 
+        let nginx = decoder.nginx;
+        let mut nginx_size = self.nginx_size;
+
         macro_rules! check_size {
             () => {{
-                if headers_size > max_header_list_abuse_size {
+                if let Some(nginx) = nginx {
+                    if nginx_size > nginx.max_headers {
+                        header_list_way_too_large = true;
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                } else if headers_size > max_header_list_abuse_size {
                     tracing::trace!("load_hpack; header list size over abuse max");
                     header_list_way_too_large = true;
                     ControlFlow::Break(())
@@ -920,6 +962,7 @@ impl HeaderBlock {
                     malformed = true;
                 } else {
                     let __val = $val;
+                    nginx_size += stringify!($field).len() + 1 + __val.as_str().len();
                     headers_size +=
                         decoded_header_size(stringify!($field).len() + 1, __val.as_str().len());
                     if check_size!().is_break() {
@@ -946,7 +989,16 @@ impl HeaderBlock {
                     // Connection level header fields are not supported and must
                     // result in a protocol error.
 
-                    if name == header::CONNECTION
+                    if nginx.is_some() {
+                        reg = true;
+                        nginx_size += name.as_str().len() + value.len();
+                        if check_size!().is_break() {
+                            return ControlFlow::Break(());
+                        }
+                        if name != hpack::MALFORMED && self.fields.len() < MAX_NGINX_FIELDS {
+                            let _ = self.fields.try_append(name, value);
+                        }
+                    } else if name == header::CONNECTION
                         || name == header::TRANSFER_ENCODING
                         || name == header::UPGRADE
                         || name == "keep-alive"
@@ -989,6 +1041,12 @@ impl HeaderBlock {
 
             ControlFlow::Continue(())
         });
+
+        if nginx.is_some() {
+            self.nginx_size = nginx_size;
+            self.malformed |= malformed | std::mem::take(&mut decoder.malformed);
+            malformed = false;
+        }
 
         match res {
             Ok(()) => {}

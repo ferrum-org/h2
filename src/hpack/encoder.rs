@@ -23,7 +23,6 @@ pub struct Encoder {
     /// Its size in HPACK's accounting.
     size: usize,
     max_size: usize,
-    max_allowed_size: usize,
     /// The smallest size set since the last size update (Go `minSize`).
     min_size: Option<usize>,
     size_update: bool,
@@ -36,6 +35,8 @@ pub struct Encoder {
     scratch: BytesMut,
     /// XRAY PATCH: this connection's request pseudo-header order.
     pub(crate) pseudo_header_order: crate::frame::PseudoHeaderOrder,
+    /// XRAY PATCH (section 25): the largest table, whatever the peer allows.
+    max_allowed_size: usize,
 }
 
 impl Encoder {
@@ -65,6 +66,12 @@ impl Encoder {
     /// Returns a fully-written header block buffer for reuse.
     pub(crate) fn return_scratch(&mut self, scratch: BytesMut) {
         self.scratch = scratch;
+    }
+
+    /// XRAY PATCH (section 25): no dynamic table, as nginx's responses.
+    pub(crate) fn without_table(&mut self) {
+        (self.max_size, self.max_allowed_size) = (0, 0);
+        self.evict(0);
     }
 
     /// The peer's table size (Go `SetMaxDynamicTableSize`): capped at the
@@ -276,10 +283,7 @@ fn encode_size_update(val: usize, dst: &mut BytesMut) {
 /// A string literal, Huffman coded only when that is shorter (Go
 /// `appendHpackString`).
 fn encode_str(val: &[u8], dst: &mut BytesMut) {
-    let bits: usize = val
-        .iter()
-        .map(|&b| huffman::code_length(b) as usize)
-        .sum();
+    let bits: usize = val.iter().map(|&b| huffman::code_length(b) as usize).sum();
     let huffman_len = bits.div_ceil(8);
     if huffman_len < val.len() {
         encode_int(huffman_len, 7, 0x80, dst);
@@ -321,7 +325,6 @@ fn encode_int<B: BufMut>(
 fn encode_int_one_byte(value: usize, prefix_bits: usize) -> bool {
     value < (1 << prefix_bits) - 1
 }
-
 
 #[cfg(test)]
 mod test {

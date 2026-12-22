@@ -50,6 +50,10 @@ pub(crate) struct DynStreams<'a, B> {
 }
 
 /// Outcome of receiving a frame that can open a stream.
+/// XRAY PATCH (section 24): what a page's `fetch()` is sent with (captured).
+const CHROME_FETCH_WEIGHT: u8 = 219;
+const FIREFOX_FETCH_WEIGHT: u8 = 21;
+
 #[derive(Debug)]
 #[must_use = "a refused stream must be reset by the connection"]
 pub(crate) enum RecvOutcome {
@@ -89,6 +93,9 @@ struct Inner {
 
     /// The number of stream refs to this shared state.
     refs: usize,
+
+    /// XRAY PATCH (section 24): the browser requests go out as.
+    browser: Option<crate::BrowserCredit>,
 }
 
 #[derive(Debug)]
@@ -187,6 +194,11 @@ where
         }
         me.counts.inc_num_local_error_resets();
         Ok(())
+    }
+
+    /// XRAY PATCH (section 25).
+    pub fn set_max_recv_streams(&mut self, max: usize) {
+        self.inner.lock().unwrap().counts.set_max_recv_streams(max);
     }
 
     pub fn clear_expired_reset_streams(&mut self) {
@@ -345,8 +357,18 @@ where
         }
 
         // Convert the message
-        let headers =
+        let mut headers =
             client::Peer::convert_send_message(stream_id, request, protocol, end_of_stream)?;
+        if let Some(browser) = me.browser {
+            headers.set_dependency(match browser {
+                crate::BrowserCredit::Chrome => {
+                    frame::StreamDependency::new(me.store.last_id(), CHROME_FETCH_WEIGHT, true)
+                }
+                crate::BrowserCredit::Firefox => {
+                    frame::StreamDependency::new(StreamId::ZERO, FIREFOX_FETCH_WEIGHT, false)
+                }
+            });
+        }
 
         let mut stream = me.store.insert(stream.id, stream);
 
@@ -511,6 +533,7 @@ impl Inner {
             },
             store: Store::new(),
             refs: 1,
+            browser: config.browser,
         }))
     }
 
@@ -685,6 +708,9 @@ impl Inner {
                     let sz = sz as WindowSize;
                     self.actions.recv.ignore_data(sz)?;
 
+                    if self.actions.recv.answers_malformed() {
+                        return Ok(());
+                    }
                     return Err(Error::library_reset(id, Reason::STREAM_CLOSED));
                 }
 

@@ -194,6 +194,11 @@ impl Counts {
         self.max_local_error_reset_streams
     }
 
+    /// XRAY PATCH (section 25).
+    pub fn set_max_recv_streams(&mut self, max: usize) {
+        self.max_recv_streams = max;
+    }
+
     /// Returns true if the receive stream concurrency can be incremented
     pub fn can_inc_num_recv_streams(&self) -> bool {
         self.max_recv_streams > self.num_recv_streams
@@ -405,6 +410,7 @@ mod tests {
             connection_window_on_receive: 0,
             stream_boost: 0,
             answer_malformed: false,
+            browser: None,
             peer_sized_data_frames: false,
         }
     }
