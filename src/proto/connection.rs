@@ -103,6 +103,7 @@ pub(crate) struct Config {
     /// XRAY PATCH (section 24): the browser a client sends its requests as.
     pub browser: Option<crate::BrowserCredit>,
     pub peer_sized_data_frames: bool,
+    pub send_cap: Option<crate::SendCap>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -174,6 +175,7 @@ where
                 answer_malformed: config.answer_malformed || config.nginx.is_some(),
                 browser: config.browser,
                 peer_sized_data_frames: config.peer_sized_data_frames,
+                send_cap: config.send_cap,
             }
         }
         let nginx = config.nginx.map(NginxLimits::new);
@@ -202,6 +204,10 @@ where
         let _res = self.inner.streams.set_target_connection_window_size(size);
         // TODO: proper error handling
         debug_assert!(_res.is_ok());
+    }
+
+    pub(crate) fn grow_receive_windows(&self, growth: crate::WindowGrowth) {
+        self.inner.streams.grow_receive_windows(growth);
     }
 
     pub(crate) fn connection_window_update_sent(&mut self, incr: WindowSize) -> Result<(), Reason> {

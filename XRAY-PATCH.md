@@ -382,29 +382,41 @@ does the same, so it must tell its probes apart and drop a lost one.
   able to cancel the stream.
 - Test: `xray_grpc::stream` server head tests.
 
-## 18. Stream window growth from a shared pool (gRPC client on iOS)
+## 18. A stream may hold what it reads (gRPC both ways, XHTTP server's downloads)
 
-- `client.rs` (`Connection::set_stream_window_growth`),
-  `proto/streams/streams.rs` (`set_stream_window_growth`),
-  `proto/streams/stream.rs` (`recv_growth`),
-  `proto/streams/recv.rs` (`window_growth`, `resize_window` called from
-  `release_capacity`, the return in `clear_recv_buffer`).
-- What: once set on a connection, a stream's window can grow above the
-  initial window only by WINDOW_UPDATE credit taken from a byte pool
-  (`&'static AtomicUsize`) shared with other connections, up to
-  `max_window`. On each release of n bytes a stream borrows up to n more,
-  unless more than half of its window (initial + growth) is still unread
-  after the release (a slow or parked reader): then it withholds up to n bytes of its growth from the
-  WINDOW_UPDATE and returns them to the pool. Dropping the
-  receiver (or the last stream ref) returns the rest. Opening a stream never
-  touches the pool. Not set: no change.
-- Why: the iOS Network Extension is killed at about 50 MB. With BDP raising
-  every stream's window by SETTINGS, parked gRPC readers held up to 18.7 MiB
-  of unread DATA. With the pool, unread DATA stays below the initial window
-  per stream plus the pool. `xray_grpc` sets it on iOS only, and there
-  announces no `INITIAL_WINDOW_SIZE` (docs/deviations.md).
-- Tests: xray-grpc `stream_window_pool` (h2 level) and
-  `outbound::tests::an_empty_window_pool_never_delays_opens_and_lent_growth_returns`.
+- `proto/streams/growth.rs` (`Reader`, the rule; `Cap`, its sending side),
+  `prioritize.rs` (`try_assign_capacity`), `recv.rs` (`release_capacity`),
+  `stream.rs` (`send_reader`, `recv_reader`), `lib.rs` (`WindowGrowth`,
+  `SendCap`), `server.rs` (`Builder::send_cap`,
+  `Connection::grow_receive_windows`), `client.rs`
+  (`Connection::grow_receive_windows`).
+- The rule, one for both directions: a stream starts with a small limit; once
+  its reader takes a whole limit within 1 s, the limit doubles, up to a
+  maximum and as far as a budget for growth lasts. No round trips, PINGs or
+  rates.
+- Receiving (`grow_receive_windows`): the limit is the stream's window, from
+  the initial one, raised by WINDOW_UPDATEs on that stream. SETTINGS never
+  change. The budget is a byte pool (`&'static AtomicUsize`) shared by
+  connections; a stream needs none of it for its first window, so an empty
+  pool never blocks one. A reader that took less than half its limit in a
+  second, with more than half of it unread, gives its growth back by
+  withheld credit; a stream that ends or is dropped gives back the rest. The
+  first read raises the connection's window once, to `connection`. With
+  credit on receipt (section 14) stopped streams do not hold it.
+- Sending (`send_cap`): the limit is what the stream has sent and got no
+  credit for, from 256 KiB to 4 MiB, the budget is `shared` per connection,
+  and a limit never falls. `SendCap::XNet` holds only clients with the
+  windows of Go's x/net (4 MiB per stream in SETTINGS, a first connection
+  WINDOW_UPDATE of 1 GiB), which credit every 4 KiB read: one that credits
+  late (browsers, hyper, h2) would stop for good at a limit below its own
+  threshold. `SendCap::HalfWindow`, for gRPC, starts at half the client's
+  window and a frame, past where grpc-go (a quarter), h2 (a third) and
+  Chromium (half) credit.
+- Why: a stock Go client gives every stream 4 MiB, so 12 stopped downloads
+  end an iOS Network Extension (about 50 MB). grpc-go's BDP estimate raises
+  every stream's window at once, so one fast upload let each stopped one hold
+  16 MiB on the server.
+- Tests: `growth_tests`.
 
 ## 19. The client preface shares its write with SETTINGS
 

@@ -147,7 +147,6 @@ use http::{uri, HeaderMap, Method, Request, Response, Version};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::AtomicUsize;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -1459,6 +1458,7 @@ where
                 nginx: None,
                 browser: builder.browser.map(|b| b.credit),
                 peer_sized_data_frames: builder.peer_sized_data_frames,
+                send_cap: None,
             },
         );
         let send_request = SendRequest {
@@ -1497,16 +1497,10 @@ where
         self.inner.set_target_window_size(size);
     }
 
-    /// XRAY PATCH (§18): grow stream receive windows above the initial
-    /// window, up to `max_window`, only with credit taken from `pool` (bytes,
-    /// shared by every connection given it). A stream whose reader keeps up
-    /// borrows; one that lags or is dropped returns its growth. Calling it
-    /// again changes `max_window` for later growth.
-    pub fn set_stream_window_growth(&mut self, pool: &'static AtomicUsize, max_window: u32) {
-        assert!(max_window <= proto::MAX_WINDOW_SIZE);
-        self.inner
-            .streams()
-            .set_stream_window_growth(pool, max_window);
+    /// XRAY PATCH (section 18): from now on the window of a stream whose
+    /// reader keeps up grows, by WINDOW_UPDATEs on that stream.
+    pub fn grow_receive_windows(&mut self, growth: crate::WindowGrowth) {
+        self.inner.grow_receive_windows(growth);
     }
 
     /// Set a new `INITIAL_WINDOW_SIZE` setting (in octets) for stream-level

@@ -1,5 +1,6 @@
 use crate::Reason;
 
+use super::growth::Reader;
 use super::*;
 
 use std::fmt;
@@ -40,6 +41,8 @@ pub(super) struct Stream {
 
     /// Send data flow control
     pub send_flow: FlowControl,
+
+    pub send_reader: Reader,
 
     /// Amount of send capacity that has been requested, but not yet allocated.
     pub requested_send_capacity: WindowSize,
@@ -93,8 +96,7 @@ pub(super) struct Stream {
     /// credit went back for only once it is read.
     pub conn_owed: WindowSize,
 
-    /// XRAY PATCH (§18): window above the initial one, borrowed from the pool.
-    pub recv_growth: WindowSize,
+    pub recv_reader: Reader,
 
     /// Next node in the linked list of streams waiting to send window updates.
     pub next_window_update: Option<store::Key>,
@@ -180,6 +182,7 @@ impl Stream {
             next_pending_send: None,
             is_pending_send: false,
             send_flow,
+            send_reader: Reader::default(),
             requested_send_capacity: 0,
             buffered_send_data: 0,
             send_task: None,
@@ -198,7 +201,7 @@ impl Stream {
             recv_flow,
             in_flight_recv_data: 0,
             conn_owed: 0,
-            recv_growth: 0,
+            recv_reader: Reader::default(),
             next_window_update: None,
             is_pending_window_update: false,
             reset_at: None,

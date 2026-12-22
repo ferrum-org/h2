@@ -1,3 +1,4 @@
+use super::growth::Cap;
 use super::store::Resolve;
 use super::*;
 
@@ -59,6 +60,8 @@ pub(super) struct Prioritize {
 
     /// XRAY PATCH: DATA frames up to the peer's limit, not a TLS record.
     peer_sized_data_frames: bool,
+
+    cap: Cap,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -105,6 +108,7 @@ impl Prioritize {
             in_flight_data_frame: InFlightData::Nothing,
             max_buffer_size: config.local_max_buffer_size,
             peer_sized_data_frames: config.peer_sized_data_frames,
+            cap: Cap::new(config),
         }
     }
 
@@ -316,6 +320,14 @@ impl Prioritize {
         Ok(())
     }
 
+    pub fn initial_window(&mut self, size: WindowSize) {
+        self.cap.set_initial(size);
+    }
+
+    pub fn credit(&self, inc: WindowSize, stream: &mut store::Ptr) {
+        self.cap.credit(inc, stream);
+    }
+
     pub fn recv_connection_window_update(
         &mut self,
         inc: WindowSize,
@@ -324,6 +336,7 @@ impl Prioritize {
     ) -> Result<(), Reason> {
         // Update the connection's window
         self.flow.inc_window(inc)?;
+        self.cap.connection_credit(inc);
 
         self.assign_connection_capacity(inc, store, counts);
         Ok(())
@@ -426,10 +439,11 @@ impl Prioritize {
 
         // The amount of additional capacity that the stream requests.
         // Don't assign more than the window has available!
+        let window = self.cap.window(stream);
         let additional = cmp::min(
             total_requested - stream.send_flow.available().as_size(),
             // Can't assign more than what is available
-            stream.send_flow.window_size() - stream.send_flow.available().as_size(),
+            window.saturating_sub(stream.send_flow.available().as_size()),
         );
         let span = tracing::trace_span!("try_assign_capacity", ?stream.id);
         let _e = span.enter();
@@ -479,7 +493,7 @@ impl Prioritize {
         );
 
         if stream.send_flow.available() < stream.requested_send_capacity as usize
-            && stream.send_flow.has_unavailable()
+            && stream.send_flow.available() < window as usize
         {
             // The stream requires additional capacity and the stream's
             // window has available capacity, but the connection window

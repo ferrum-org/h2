@@ -412,6 +412,7 @@ mod tests {
             answer_malformed: false,
             browser: None,
             peer_sized_data_frames: false,
+            send_cap: None,
         }
     }
 

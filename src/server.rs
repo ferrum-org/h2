@@ -292,6 +292,8 @@ pub struct Builder {
     /// XRAY PATCH: DATA frames sized by the peer's limit, not a TLS record.
     peer_sized_data_frames: bool,
 
+    send_cap: Option<crate::SendCap>,
+
     unadvertised_header_list_size: Option<u32>,
 }
 
@@ -537,6 +539,12 @@ where
         self.connection.set_target_window_size(size);
     }
 
+    /// XRAY PATCH (section 18): from now on the window of a stream whose
+    /// reader keeps up grows, by WINDOW_UPDATEs on that stream.
+    pub fn grow_receive_windows(&mut self, growth: crate::WindowGrowth) {
+        self.connection.grow_receive_windows(growth);
+    }
+
     /// Set a new `INITIAL_WINDOW_SIZE` setting (in octets) for stream-level
     /// flow control for received data.
     ///
@@ -752,6 +760,7 @@ impl Builder {
             nginx: None,
             connection_window_on_receive: 0,
             peer_sized_data_frames: false,
+            send_cap: None,
             unadvertised_header_list_size: None,
         }
     }
@@ -1197,6 +1206,13 @@ impl Builder {
     /// each (XRAY-PATCH §8). Off by default.
     pub fn peer_sized_data_frames(&mut self, enabled: bool) -> &mut Self {
         self.peer_sized_data_frames = enabled;
+        self
+    }
+
+    /// XRAY PATCH (section 18): bounds what each stream has sent and got no
+    /// credit for. Off by default.
+    pub fn send_cap(&mut self, cap: crate::SendCap) -> &mut Self {
+        self.send_cap = Some(cap);
         self
     }
 
@@ -1710,6 +1726,7 @@ where
                             nginx: self.builder.nginx,
                             browser: None,
                             peer_sized_data_frames: self.builder.peer_sized_data_frames,
+                            send_cap: self.builder.send_cap,
                         },
                     );
 

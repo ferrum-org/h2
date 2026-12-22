@@ -1,3 +1,4 @@
+use super::growth::Reader;
 use super::*;
 use crate::codec::UserError;
 use crate::frame::{PushPromiseHeaderError, Reason, DEFAULT_INITIAL_WINDOW_SIZE};
@@ -7,7 +8,6 @@ use http::{HeaderMap, Request, Response};
 
 use std::cmp::Ordering;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
@@ -67,9 +67,7 @@ pub(super) struct Recv {
     /// XRAY PATCH (§14): what the streams hold unread.
     unread: u64,
 
-    /// XRAY PATCH (§18): the shared pool of window growth and the window a
-    /// stream may grow to. `None`: windows stay at the initial size.
-    pub(super) window_growth: Option<(&'static AtomicUsize, WindowSize)>,
+    pub(super) growth: Option<crate::WindowGrowth>,
 
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     stream_boost: WindowSize,
@@ -137,7 +135,7 @@ impl Recv {
             window_updates: config.window_updates,
             connection_window_on_receive: config.connection_window_on_receive,
             unread: 0,
-            window_growth: None,
+            growth: None,
             stream_boost: config.stream_boost,
             answer_malformed: config.answer_malformed,
         }
@@ -592,7 +590,14 @@ impl Recv {
 
         // Assign capacity to stream
         // TODO: proper error handling
-        let capacity = self.resize_window(capacity, stream);
+        let unread = stream.in_flight_recv_data;
+        let capacity = match self.growth {
+            Some(growth) if stream.state.is_recv_streaming() => {
+                let start = self.init_window_sz;
+                (stream.recv_reader).credit(start, growth, capacity, unread)
+            }
+            _ => capacity,
+        };
         let _res = stream.recv_flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
         let in_flight = stream.in_flight_recv_data;
@@ -619,32 +624,6 @@ impl Recv {
         }
 
         Ok(())
-    }
-
-    /// XRAY PATCH (§18): returns the credit to hand back for `released` bytes.
-    /// A reader that keeps up borrows as much again from the pool, up to the
-    /// maximum window; one that still has more than half its window unread
-    /// (a slow or parked reader) hands that much of its growth back instead.
-    fn resize_window(&self, released: WindowSize, stream: &mut Stream) -> WindowSize {
-        let Some((pool, max_window)) = self.window_growth else {
-            return released;
-        };
-        if !stream.state.is_recv_streaming() {
-            return released;
-        }
-        if stream.in_flight_recv_data > (self.init_window_sz + stream.recv_growth) / 2 {
-            let back = released.min(stream.recv_growth);
-            stream.recv_growth -= back;
-            pool.fetch_add(back as usize, Relaxed);
-            return released - back;
-        }
-        let room = max_window.saturating_sub(self.init_window_sz + stream.recv_growth);
-        let want = released.min(room) as usize;
-        let got = pool
-            .try_update(Relaxed, Relaxed, |free| Some(free - free.min(want)))
-            .map_or(0, |free| free.min(want)) as WindowSize;
-        stream.recv_growth += got;
-        released + got
     }
 
     /// Release any unclaimed capacity for a closed stream.
@@ -1138,10 +1117,7 @@ impl Recv {
                     .min(stream.in_flight_recv_data);
             }
         }
-        // XRAY PATCH (§18): the receiver is gone; later DATA is discarded.
-        if let Some((pool, _)) = self.window_growth {
-            pool.fetch_add(std::mem::take(&mut stream.recv_growth) as usize, Relaxed);
-        }
+        stream.recv_reader = Reader::default();
         // Release flow control capacity. Cases:
         // * User read data but hasn't released: buf=0, in_flight>0 -> release 0
         // * User released without reading: buf>0, in_flight=0 -> release 0
@@ -1499,6 +1475,7 @@ mod tests {
             answer_malformed: false,
             browser: None,
             peer_sized_data_frames: false,
+            send_cap: None,
         };
         let mut recv = Recv::new(peer::Dyn::Server, &config);
         let mut store = Store::new();

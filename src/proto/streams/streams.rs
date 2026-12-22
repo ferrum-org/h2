@@ -12,7 +12,6 @@ use http::{HeaderMap, Request, Response};
 use std::task::{Context, Poll, Waker};
 use tokio::io::AsyncWrite;
 
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::{fmt, io};
 
@@ -152,9 +151,8 @@ where
         Ok(())
     }
 
-    /// XRAY PATCH (§18).
-    pub fn set_stream_window_growth(&self, pool: &'static AtomicUsize, max_window: WindowSize) {
-        self.inner.lock().unwrap().actions.recv.window_growth = Some((pool, max_window));
+    pub fn grow_receive_windows(&self, growth: crate::WindowGrowth) {
+        self.inner.lock().unwrap().actions.recv.growth = Some(growth);
     }
 
     pub fn next_incoming(&mut self) -> Option<StreamRef<B>> {
@@ -824,6 +822,9 @@ impl Inner {
                     return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
                 }
 
+                self.actions
+                    .send
+                    .credit(frame.size_increment(), &mut stream);
                 let res = self
                     .actions
                     .send
@@ -1655,7 +1656,17 @@ impl OpaqueStreamRef {
 
         me.actions
             .recv
-            .release_capacity(capacity, &mut stream, &mut me.actions.task)
+            .release_capacity(capacity, &mut stream, &mut me.actions.task)?;
+        if let Some(growth) = &mut me.actions.recv.growth {
+            let size = std::mem::take(&mut growth.connection);
+            if size > 0 {
+                let _res =
+                    (me.actions.recv).set_target_connection_window(size, &mut me.actions.task);
+                debug_assert!(_res.is_ok());
+                me.counts.set_target_connection_window_size(size);
+            }
+        }
+        Ok(())
     }
 
     /// Clear the receive queue and set the status to no longer receive data frames.
