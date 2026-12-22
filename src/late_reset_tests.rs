@@ -137,3 +137,25 @@ async fn a_closed_stream_that_waited_for_the_connections_window_is_forgotten() {
     connection.await.unwrap().unwrap();
     server.await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_longer_than_the_window_to_an_unread_post_ends_with_its_connection() {
+    let (near, far) = tokio::io::duplex(1 << 20);
+    let client = tokio::spawn(async move {
+        let (sender, connection) = client::handshake(near).await.unwrap();
+        let connection = tokio::spawn(connection);
+        let mut sender = sender.ready().await.unwrap();
+        let (_response, mut body) = sender.send_request(post(), false).unwrap();
+        body.send_data(Bytes::from(vec![0; 1000]), false).unwrap();
+        tokio::time::sleep(SETTLED).await;
+        connection.abort();
+    });
+    let mut connection = server::handshake(far).await.unwrap();
+    let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+    let answer = respond.send_response(http::Response::new(()), false);
+    let body = Bytes::from(vec![0; 100_000]);
+    answer.unwrap().send_data(body, true).unwrap();
+    drop((request, respond));
+    while matches!(connection.accept().await, Some(Ok(_))) {}
+    client.await.unwrap();
+}
