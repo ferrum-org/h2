@@ -500,6 +500,11 @@ impl Send {
         Ok(())
     }
 
+    /// XRAY PATCH (section 26): a request left waiting once all else is out.
+    pub fn pop_over_limit<'s>(&mut self, store: &'s mut Store) -> Option<store::Ptr<'s>> {
+        self.prioritize.pop_over_limit(store)
+    }
+
     pub fn handle_error<B>(
         &mut self,
         buffer: &mut Buffer<Frame<B>>,

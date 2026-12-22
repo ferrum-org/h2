@@ -1715,7 +1715,8 @@ async fn invalid_connect_protocol_enabled_setting() {
         let (response, _) = client.send_request(request, true).unwrap();
 
         let error = h2.drive(response).await.unwrap_err();
-        assert_eq!(error.reason(), Some(Reason::PROTOCOL_ERROR));
+        // XRAY PATCH (section 26): the request had not left.
+        assert_eq!(error.reason(), Some(Reason::REFUSED_STREAM));
     };
 
     join(srv, h2).await;
