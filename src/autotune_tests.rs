@@ -751,6 +751,37 @@ async fn a_capped_download_fills_the_link_again_after_its_round_trip_rises() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_reader_that_slows_down_holds_no_more_than_the_floor() {
+    for one_way in [10, 50] {
+        let link = link(STEP_RATE, Duration::from_millis(one_way));
+        serve_budgeted_downloads(link.server, 4 * MIB, usize::MAX);
+        let sender = xnet_client(link.client).await;
+        let mut body = open(&sender).await;
+        read(&mut body, 32 * MIB).await;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            read(&mut body, CHUNK).await;
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        }
+        let held = body.flow_control().used_capacity();
+        assert!(held <= FLOOR as usize, "{one_way} ms: {held} bytes held");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cap_that_fell_with_a_longer_round_trip_is_probed_at_once() {
+    let link = link(STEP_RATE, STEP_FROM);
+    serve_budgeted_downloads(link.server, 4 * MIB, usize::MAX);
+    let sender = xnet_client(link.client).await;
+    let mut body = open(&sender).await;
+    read(&mut body, 32 * MIB).await;
+    link.one_way.set(STEP_TO);
+    read_for(&mut body, Duration::from_secs(5)).await;
+    let rate = read_for(&mut body, Duration::from_secs(5)).await / 5000;
+    assert!(rate >= STEP_RATE * 9 / 10, "{rate} bytes/ms of {STEP_RATE}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_long_download_keeps_its_queue_within_half_a_round_trip() {
     const RATE: usize = 1024;
     const ONE_WAY: Duration = Duration::from_millis(100);

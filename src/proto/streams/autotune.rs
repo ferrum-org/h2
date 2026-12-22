@@ -11,6 +11,8 @@ use tokio::time::Instant;
 const RTT_FLOOR: Duration = Duration::from_millis(1);
 const RTT_PROBE_AFTER: Duration = Duration::from_secs(10);
 const RTT_SOFT_FOR: Duration = Duration::from_secs(3);
+/// How long the least round trip may go unconfirmed once a cap fell.
+const RTT_DOUBT_AFTER: Duration = Duration::from_secs(1);
 const RATE_ROUNDS: usize = 6;
 const FLAT_ROUNDS: u8 = 3;
 
@@ -269,6 +271,9 @@ pub(super) struct SendCap {
     credit_deadlines: BTreeSet<(Instant, StreamId)>,
     rtt: MinRtt,
     bound: Option<Instant>,
+    /// A credit rate halved, by a slower reader or a longer round trip,
+    /// and no sample or probe has told since.
+    fell: bool,
 }
 
 impl SendCap {
@@ -287,6 +292,7 @@ impl SendCap {
             credit_deadlines: BTreeSet::new(),
             rtt: MinRtt::default(),
             bound: None,
+            fell: false,
         }
     }
 
@@ -385,14 +391,17 @@ impl SendCap {
 
     pub(super) fn rtt_sample(&mut self, rtt: Duration, now: Instant) {
         self.rtt.sample(rtt, now);
+        self.fell &= self.rtt.unconfirmed_for(now) > Duration::ZERO;
     }
 
     pub(super) fn rtt_probed(&mut self, rtt: Duration, now: Instant) {
         self.rtt.probed(rtt, now);
+        self.fell = false;
     }
 
     pub(super) fn rtt_probe_due(&self, now: Instant) -> bool {
-        self.rtt.sized_since(self.bound) && self.rtt.probe_due(now)
+        self.fell && self.rtt.unconfirmed_for(now) >= RTT_DOUBT_AFTER
+            || self.rtt.sized_since(self.bound) && self.rtt.probe_due(now)
     }
 
     /// `stream` wants more than its cap.
@@ -461,7 +470,7 @@ impl SendCap {
 
     /// Moves `stream.send_cap`, what the stream's credit earns, after
     /// `acked` bytes of it.
-    fn follow_rate(&self, stream: &mut store::Ptr, acked: WindowSize, now: Instant) {
+    fn follow_rate(&mut self, stream: &mut store::Ptr, acked: WindowSize, now: Instant) {
         let Some(rtt) = self.rtt.min() else {
             return;
         };
@@ -477,12 +486,14 @@ impl SendCap {
         if rate < stream.send_paid / 2 {
             stream.send_cap = model;
             stream.send_paid = rate;
+            self.fell = true;
         } else if limited && rate >= stream.send_paid.saturating_add(stream.send_paid / 4) {
             let doubled = cap.saturating_mul(2);
             stream.send_cap = model.max(doubled.min(MAX_WINDOW_SIZE));
             stream.send_paid = rate;
-        } else {
-            stream.send_cap = stream.send_cap.max(model);
+        } else if model > stream.send_cap {
+            stream.send_cap = model;
+            stream.send_paid = stream.send_paid.max(rate);
         }
     }
 }

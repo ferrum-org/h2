@@ -590,7 +590,8 @@ watch, so nothing parses the byte stream a second time.
   25's sends) until its ACK, then sends a second PING at once and holds
   until that one's ACK. The probe goes only if, since the least was last
   confirmed, a steady window was sized above 32 KiB (or a capped stream
-  with a steady credit rate met its cap, section 25): a connection whose
+  with a steady credit rate met its cap, section 25; a cap that fell does
+  not wait the 13 s): a connection whose
   windows no round trip sized (an idle one, a slow reader's, a 2 Mbit/s
   upload at 80 ms, whose window stays at 32 KiB) has nothing a stale least
   could shrink, and a probe there would only stall it. By the first ACK the peer has sent what it
@@ -707,10 +708,14 @@ watch, so nothing parses the byte stream a second time.
   queue behind its own upload on a slow uplink: 20/2 Mbit/s at 80 ms,
   the credit loop is three round trips), a round the cap held the stream
   back doubles it, while the credit rate still rises (by a quarter since
-  the last doubling, before it has stopped rising for three rounds) and
-  the loop is within eight least round trips; the cap falls back to the
-  model when the credit rate halves. A stream whose reader stops keeps
-  what it was sent, no more than its cap.
+  the cap last rose, before it has stopped rising for three rounds) and
+  the loop is within eight least round trips. The cap falls back to the
+  model when the credit rate drops below half of the highest since the cap
+  last fell, however the cap rose: a reader that was fast only while a
+  socket buffer behind it filled keeps no large cap. A longer round trip
+  halves the rate too, so a cap that fell sends the drain probe at once,
+  unless a sample near the least comes first or came within a second. A
+  stream whose reader stops keeps what it was sent, no more than its cap.
 - Who is capped: RFC 9113 (section 5.2.1) lets the receiver choose when to
   credit, and until it does, a reader that credits late looks like one that
   stopped. x/net credits every 4 KiB read; Chromium past half the window,
@@ -772,7 +777,8 @@ watch, so nothing parses the byte stream a second time.
   opened with the request and a larger initial window are no credit, a capped
   download
   carries the link again within 15 s of its round trip going from 20 to
-  100 ms, stopped downloads hold their floors and the growth budget, and a
+  100 ms, within 5 s with the probe a fallen cap
+  sends, a reader that slows down holds its floor, stopped downloads hold their floors and the growth budget, and a
   download that ended or was cancelled gives its growth to the next),
   xray-xhttp
   `listener::tests::an_h2_flow_server_behind_reality_caps_what_stopped_downloads_hold`
