@@ -538,8 +538,28 @@ where
         request: Request<()>,
         end_of_stream: bool,
     ) -> Result<(ResponseFuture, SendStream<B>), crate::Error> {
+        self.send(request, end_of_stream, true)
+    }
+
+    /// XRAY PATCH (section 26): [`Self::send_request`], but a request over the
+    /// peer's `MAX_CONCURRENT_STREAMS` fails with `REFUSED_STREAM` at once
+    /// instead of waiting for a stream to end.
+    pub fn try_send_request(
+        &mut self,
+        request: Request<()>,
+        end_of_stream: bool,
+    ) -> Result<(ResponseFuture, SendStream<B>), crate::Error> {
+        self.send(request, end_of_stream, false)
+    }
+
+    fn send(
+        &mut self,
+        request: Request<()>,
+        end_of_stream: bool,
+        wait: bool,
+    ) -> Result<(ResponseFuture, SendStream<B>), crate::Error> {
         self.inner
-            .send_request(request, end_of_stream, self.pending.as_ref())
+            .send_request(request, end_of_stream, self.pending.as_ref(), wait)
             .map_err(Into::into)
             .map(|(stream, is_full)| {
                 if stream.is_pending_open() && is_full {

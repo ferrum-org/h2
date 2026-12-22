@@ -290,6 +290,7 @@ where
         mut request: Request<()>,
         end_of_stream: bool,
         pending: Option<&OpaqueStreamRef>,
+        wait: bool,
     ) -> Result<(StreamRef<B>, bool), SendError> {
         use super::stream::ContentLength;
         use http::Method;
@@ -342,6 +343,11 @@ where
         if me.counts.peer().is_server() {
             // Servers cannot open streams. PushPromise must first be reserved.
             return Err(UserError::UnexpectedFrameType.into());
+        }
+
+        if !wait && !me.counts.can_inc_num_send_streams() {
+            let refused = Error::Reset(StreamId::ZERO, Reason::REFUSED_STREAM, Initiator::Library);
+            return Err(refused.into());
         }
 
         let stream_id = me.actions.send.open()?;
