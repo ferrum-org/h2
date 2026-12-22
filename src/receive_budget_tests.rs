@@ -4,7 +4,7 @@ use crate::{client, server, ReceiveBudget, RecvStream, SendStream};
 use bytes::Bytes;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -484,4 +484,139 @@ async fn drain(body: &mut RecvStream) -> usize {
         body.flow_control().release_capacity(n).unwrap();
     }
     got
+}
+
+struct Raw {
+    io: DuplexStream,
+    window: i64,
+    lowered: bool,
+    gone: Option<u32>,
+}
+
+impl Raw {
+    async fn dial(io: DuplexStream) -> Self {
+        let mut raw = Raw {
+            io,
+            window: 65_535,
+            lowered: false,
+            gone: None,
+        };
+        raw.io
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .await
+            .unwrap();
+        raw.frame(4, 0, 0, &[]).await;
+        raw
+    }
+
+    async fn frame(&mut self, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
+        let mut head = (payload.len() as u32).to_be_bytes()[1..].to_vec();
+        head.extend([kind, flags]);
+        head.extend(stream.to_be_bytes());
+        head.extend(payload);
+        self.io.write_all(&head).await.unwrap();
+    }
+
+    async fn post(&mut self, stream: u32) {
+        self.frame(1, 4, stream, &[0x83, 0x84, 0x86, 0x41, 1, b'a'])
+            .await;
+    }
+
+    async fn data(&mut self, stream: u32, len: usize) {
+        self.window -= len as i64;
+        self.frame(0, 0, stream, &vec![0; len]).await;
+    }
+
+    async fn hear(&mut self, wait: Duration) {
+        while let Ok(Ok(head)) = tokio::time::timeout(wait, async {
+            let mut head = [0; 9];
+            self.io.read_exact(&mut head).await.map(|_| head)
+        })
+        .await
+        {
+            let mut payload = vec![0; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
+            self.io.read_exact(&mut payload).await.unwrap();
+            let word = |at: usize| u32::from_be_bytes(payload[at..at + 4].try_into().unwrap());
+            match head[3] {
+                4 if head[4] == 0 => self.lowered |= payload == [0, 4, 0, 0, 0, 0],
+                3 => self.gone = Some(word(0)),
+                7 => panic!("GOAWAY {}", word(4)),
+                8 if head[5..] == [0; 4] => self.window += i64::from(word(0)),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn listen_holding(io: DuplexStream, held: usize) -> mpsc::UnboundedReceiver<Accepted> {
+    let (accepted, streams) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut connection = server::Builder::new()
+            .initial_window_size(MIB as u32)
+            .initial_connection_window_size(MIB as u32)
+            .max_concurrent_streams(250)
+            .receive_budget(&ReceiveBudget::new(1024 * MIB))
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        connection.grow_receive_windows(MAX as u32);
+        connection.hold_new_streams_past(held as u32);
+        while let Some(Ok(stream)) = connection.accept().await {
+            let _ = accepted.send(stream);
+        }
+    });
+    streams
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_frame_taken_from_a_window_before_it_was_lowered_is_let_in_and_no_more() {
+    let (client, server) = tokio::io::duplex(4 * MIB);
+    let _streams = listen_holding(server, 4 * MIB);
+    let mut raw = Raw::dial(client).await;
+    raw.hear(SETTLED).await;
+    raw.frame(4, 1, 0, &[]).await;
+    let mut stream = 1;
+    while !raw.lowered {
+        raw.post(stream).await;
+        for _ in 0..32 {
+            raw.data(stream, 16 * KIB).await;
+        }
+        raw.hear(SETTLED).await;
+        stream += 2;
+    }
+    raw.frame(4, 1, 0, &[]).await;
+    for _ in 0..32 {
+        raw.data(1, 16 * KIB).await;
+    }
+    raw.hear(SETTLED).await;
+    assert_eq!(raw.gone, None);
+    raw.data(1, 1).await;
+    raw.hear(SETTLED).await;
+    assert_eq!(raw.gone, Some(3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_never_acknowledges_the_lowered_window_stops_itself() {
+    const HELD: usize = 4 * MIB;
+    let (client, server) = tokio::io::duplex(4 * MIB);
+    let _streams = listen_holding(server, HELD);
+    let mut raw = Raw::dial(client).await;
+    raw.hear(SETTLED).await;
+    raw.frame(4, 1, 0, &[]).await;
+    let mut sent = 0;
+    'streams: for stream in 0..250 {
+        raw.post(2 * stream + 1).await;
+        for _ in 0..64 {
+            if raw.window < 16 * KIB as i64 {
+                raw.hear(SETTLED).await;
+            }
+            if raw.window < 16 * KIB as i64 {
+                break 'streams;
+            }
+            raw.data(2 * stream + 1, 16 * KIB).await;
+            sent += 16 * KIB;
+        }
+    }
+    assert!(raw.lowered);
+    assert!(sent <= 3 * HELD + 2 * MIB, "{sent}");
 }
