@@ -252,8 +252,11 @@ impl Recv {
                         .status
                         .map_or(true, |status| status != 204 && status != 304)
                 {
-                    proto_err!(stream: "recv_headers with END_STREAM: content-length is not zero; stream={:?};", stream.id);
-                    return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
+                    if !self.answer_malformed {
+                        proto_err!(stream: "recv_headers with END_STREAM: content-length is not zero; stream={:?};", stream.id);
+                        return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
+                    }
+                    malformed = true;
                 }
             }
         }

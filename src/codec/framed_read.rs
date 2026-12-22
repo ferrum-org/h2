@@ -259,10 +259,11 @@ impl FrameDecoder {
     }
 
     fn hpack_reason(&self, error: &frame::Error) -> Reason {
-        use hpack::DecoderError::{NeedMore, StringTooLong};
+        use hpack::DecoderError::{EmptyName, NeedMore, StringTooLong};
         match error {
             _ if self.hpack.nginx.is_none() => Reason::PROTOCOL_ERROR,
             frame::Error::Hpack(NeedMore(_)) => Reason::FRAME_SIZE_ERROR,
+            frame::Error::Hpack(EmptyName) => Reason::PROTOCOL_ERROR,
             frame::Error::Hpack(StringTooLong) => Reason::ENHANCE_YOUR_CALM,
             _ => Reason::COMPRESSION_ERROR,
         }
@@ -400,7 +401,10 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
             })?
             .into()
         }
-        Kind::Headers => header_block!(Headers, head, bytes),
+        Kind::Headers => {
+            decoder.hpack.begin_block();
+            header_block!(Headers, head, bytes)
+        }
         Kind::Reset => {
             let res = frame::Reset::load(head, &bytes[frame::HEADER_LEN..]);
             res.map_err(|e| {

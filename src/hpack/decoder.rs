@@ -23,6 +23,8 @@ pub struct Decoder {
     /// XRAY PATCH (section 25).
     pub(crate) nginx: Option<crate::server::Nginx>,
     pub(crate) malformed: bool,
+    pub(crate) fatal: bool,
+    block: NginxBlock,
 }
 
 /// Represents all errors that can be encountered while performing the decoding
@@ -36,6 +38,7 @@ pub enum DecoderError {
     InvalidUtf8,
     InvalidStatusCode,
     InvalidPseudoheader,
+    EmptyName,
     InvalidMaxDynamicSize,
     IntegerOverflow,
     StringTooLong,
@@ -47,6 +50,33 @@ pub enum NeedMore {
     UnexpectedEndOfStream,
     IntegerUnderflow,
     StringUnderflow,
+}
+
+#[derive(Debug)]
+struct NginxBlock {
+    failed: bool,
+    pseudo: u8,
+    empty_string: bool,
+}
+
+impl Default for NginxBlock {
+    fn default() -> Self {
+        NginxBlock {
+            failed: false,
+            pseudo: 0,
+            empty_string: true,
+        }
+    }
+}
+
+fn nginx_method(method: &str) -> bool {
+    let known = |c: u8| c.is_ascii_uppercase() || c == b'_' || c == b'-';
+    !method.is_empty() && method.bytes().all(known)
+}
+
+fn nginx_scheme(scheme: &str) -> bool {
+    let inner = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.');
+    scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.bytes().all(inner)
 }
 
 enum Representation {
@@ -167,6 +197,8 @@ impl Decoder {
             buffer: BytesMut::with_capacity(4096),
             nginx: None,
             malformed: false,
+            fatal: false,
+            block: NginxBlock::default(),
         }
     }
 
@@ -285,9 +317,10 @@ impl Decoder {
         Ok(())
     }
 
-    fn decode_indexed(&self, buf: &mut Cursor<&mut BytesMut>) -> Result<Header, DecoderError> {
+    fn decode_indexed(&mut self, buf: &mut Cursor<&mut BytesMut>) -> Result<Header, DecoderError> {
         let index = decode_int(buf, 7)?;
-        self.table.get(index)
+        let entry = self.table.get(index)?;
+        self.or_malformed(Ok(entry))
     }
 
     fn decode_literal(
@@ -309,12 +342,21 @@ impl Decoder {
             // Read the name as a literal
             let name = name_marker.consume(buf);
             let value = self.printable(value_marker.consume(buf));
+            self.string(name.is_empty(), index);
+            if self.nginx.is_some() && self.block.empty_string {
+                if !self.block.failed {
+                    return Err(DecoderError::EmptyName);
+                }
+                self.fatal = true;
+            }
+            self.string(value.is_empty(), index);
             let entry = Header::new(name, value);
             self.or_malformed(entry)
         } else {
             let e = self.table.get(table_idx)?;
             let value = self.decode_string(buf)?;
             let value = self.printable(value);
+            self.string(value.is_empty(), index);
 
             let entry = e.name().into_entry(value);
             self.or_malformed(entry)
@@ -332,20 +374,49 @@ impl Decoder {
             .collect()
     }
 
+    pub(crate) fn begin_block(&mut self) {
+        self.block.failed = false;
+        self.block.pseudo = 0;
+    }
+
+    fn string(&mut self, empty: bool, index: bool) {
+        if index || !self.block.failed {
+            self.block.empty_string = empty;
+        }
+    }
+
     fn or_malformed(
         &mut self,
         entry: Result<Header, DecoderError>,
     ) -> Result<Header, DecoderError> {
-        match entry {
-            Err(_) if self.nginx.is_some() => {
-                self.malformed = true;
-                Ok(Header::Field {
-                    name: http::HeaderName::from_static(MALFORMED),
-                    value: http::HeaderValue::from_static(""),
-                })
-            }
-            entry => entry,
+        if self.nginx.is_none() {
+            return entry;
         }
+        let entry = entry.unwrap_or_else(|_| {
+            self.fail();
+            Header::Field {
+                name: http::HeaderName::from_static(MALFORMED),
+                value: http::HeaderValue::from_static(""),
+            }
+        });
+        let (bit, valid) = match &entry {
+            Header::Field { .. } => return Ok(entry),
+            Header::Method(method) => (1, nginx_method(method.as_str())),
+            Header::Scheme(scheme) => (2, nginx_scheme(scheme.as_str())),
+            Header::Path(path) => (4, path.as_str().starts_with('/')),
+            Header::Authority(authority) => (8, !authority.as_str().is_empty()),
+            Header::Protocol(_) | Header::Status(_) => (0, false),
+        };
+        if !valid || self.block.pseudo & bit != 0 {
+            self.fail();
+        }
+        self.block.pseudo |= bit;
+        Ok(entry)
+    }
+
+    fn fail(&mut self) {
+        self.malformed = true;
+        self.block.failed = true;
     }
 
     fn try_decode_string(

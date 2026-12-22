@@ -120,6 +120,7 @@ struct HeaderBlock {
     /// answers 400 to them.
     nginx_size: usize,
     malformed: bool,
+    fatal: bool,
 
     /// Pseudo headers, these are broken out as they must be sent as part of the
     /// headers frame.
@@ -151,6 +152,7 @@ impl Headers {
                 is_over_size: false,
                 nginx_size: 0,
                 malformed: false,
+                fatal: false,
                 pseudo,
             },
             flags: HeadersFlag::default(),
@@ -170,6 +172,7 @@ impl Headers {
                 is_over_size: false,
                 nginx_size: 0,
                 malformed: false,
+                fatal: false,
                 pseudo: Pseudo::default(),
             },
             flags,
@@ -237,6 +240,7 @@ impl Headers {
                 is_over_size: false,
                 nginx_size: 0,
                 malformed: false,
+                fatal: false,
                 pseudo: Pseudo::default(),
             },
             flags,
@@ -280,6 +284,10 @@ impl Headers {
 
     pub(crate) fn is_malformed(&self) -> bool {
         self.header_block.malformed
+    }
+
+    pub(crate) fn is_fatal(&self) -> bool {
+        self.header_block.fatal
     }
 
     /// XRAY PATCH (section 24): the priority a browser gives its request.
@@ -420,6 +428,7 @@ impl PushPromise {
                 is_over_size: false,
                 nginx_size: 0,
                 malformed: false,
+                fatal: false,
                 pseudo,
             },
             promised_id,
@@ -513,6 +522,7 @@ impl PushPromise {
                 is_over_size: false,
                 nginx_size: 0,
                 malformed: false,
+                fatal: false,
                 pseudo: Pseudo::default(),
             },
             promised_id,
@@ -1046,6 +1056,7 @@ impl HeaderBlock {
             self.nginx_size = nginx_size;
             self.malformed |= malformed | std::mem::take(&mut decoder.malformed);
             malformed = false;
+            self.fatal |= std::mem::take(&mut decoder.fatal);
         }
 
         match res {
