@@ -23,6 +23,7 @@ pub struct Decoder {
     /// XRAY PATCH (section 25).
     pub(crate) nginx: Option<crate::server::Nginx>,
     pub(crate) malformed: bool,
+    pub(crate) fatal: bool,
 }
 
 /// Represents all errors that can be encountered while performing the decoding
@@ -167,6 +168,7 @@ impl Decoder {
             buffer: BytesMut::with_capacity(4096),
             nginx: None,
             malformed: false,
+            fatal: false,
         }
     }
 
@@ -309,6 +311,7 @@ impl Decoder {
             // Read the name as a literal
             let name = name_marker.consume(buf);
             let value = self.printable(value_marker.consume(buf));
+            self.fatal |= value.is_empty() && name[..] == b":method"[..];
             let entry = Header::new(name, value);
             self.or_malformed(entry)
         } else {
@@ -316,6 +319,7 @@ impl Decoder {
             let value = self.decode_string(buf)?;
             let value = self.printable(value);
 
+            self.fatal |= value.is_empty() && matches!(e.name(), super::header::Name::Method);
             let entry = e.name().into_entry(value);
             self.or_malformed(entry)
         }

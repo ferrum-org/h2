@@ -545,7 +545,10 @@ does the same, so it must tell its probes apart and drop a lost one.
 - A request with a header nginx answers 400 to (a wrong name or value, an
   unknown, repeated or missing pseudo-header) reaches the server marked
   `ext::Malformed`; connection headers are ordinary ones. No 431. At most
-  4096 fields are kept.
+  4096 fields are kept. After the answer to an empty `:method` or
+  `:authority` comes GOAWAY (PROTOCOL_ERROR).
+- `answer_malformed` hands over a request whose `content-length` is not 0
+  without a body, too.
 - Responses use no dynamic table whatever table the peer allows.
 - `Connection::admit(max_streams)` lifts the request limit and sets how many
   streams the peer may open, whatever SETTINGS said.

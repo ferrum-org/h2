@@ -367,6 +367,12 @@ where
                             // This will also handle flushing `self.codec`
                             ready!(self.inner.streams.poll_complete(cx, &mut self.codec))?;
 
+                            let fatal = self.inner.nginx.as_ref().is_some_and(|n| n.fatal);
+                            if fatal && !self.inner.streams.has_streams() {
+                                self.inner.as_dyn().go_away_now(Reason::PROTOCOL_ERROR);
+                                continue;
+                            }
+
                             if (self.inner.error.is_some()
                                 || self.inner.go_away.should_close_on_idle())
                                 && !self.inner.streams.has_streams()
@@ -461,6 +467,7 @@ where
 struct NginxLimits {
     requests: usize,
     refusals: usize,
+    fatal: bool,
 }
 
 impl NginxLimits {
@@ -468,6 +475,7 @@ impl NginxLimits {
         NginxLimits {
             requests: nginx.max_requests,
             refusals: 129,
+            fatal: false,
         }
     }
 }
@@ -641,6 +649,9 @@ where
                 tracing::trace!(?frame, "recv HEADERS");
                 let id = frame.stream_id();
                 let opened = id > self.streams.last_processed_id();
+                if let Some(nginx) = self.nginx {
+                    nginx.fatal |= opened && frame.is_fatal();
+                }
                 match self.streams.recv_headers(frame)? {
                     streams::RecvOutcome::Processed if opened => self.count_request(id),
                     streams::RecvOutcome::Processed => (),
