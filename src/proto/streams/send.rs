@@ -504,6 +504,9 @@ impl Send {
     ) {
         // Clear all pending outbound frames
         self.prioritize.clear_queue(buffer, stream);
+        if let Some(reason) = stream.state.get_scheduled_reset() {
+            stream.set_reset(reason, Initiator::Library);
+        }
         self.prioritize.reclaim_all_capacity(stream, counts);
     }
 

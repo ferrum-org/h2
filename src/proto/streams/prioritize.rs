@@ -388,16 +388,17 @@ impl Prioritize {
 
         // Assign newly acquired capacity to streams pending capacity.
         while self.flow.available() > 0 {
-            let stream = match self.pending_capacity.pop(store) {
-                Some(stream) => stream,
+            let key = match self.pending_capacity.pop(store) {
+                Some(stream) => stream.key(),
                 None => return,
             };
+            let is_held = store.holds(key);
+            let stream = store.resolve(key);
 
-            // Streams pending capacity may have been reset before capacity
-            // became available. In that case, the stream won't want any
-            // capacity, and so we shouldn't "transition" on it, but just evict
-            // it and continue the loop.
             if !(stream.state.is_send_streaming() || stream.buffered_send_data > 0) {
+                if !is_held {
+                    counts.transition(stream, |_, _| ());
+                }
                 continue;
             }
 

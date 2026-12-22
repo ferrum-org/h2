@@ -530,6 +530,27 @@ does the same, so it must tell its probes apart and drop a lost one.
   and its answer: `send_response` fails and the handler resets.
 - Test: `late_reset_tests`.
 
+## 29. Streams that never left the store
+
+- `proto/streams/send.rs` (`handle_error`), `proto/streams/prioritize.rs`
+  (`assign_connection_capacity`), `proto/streams/store.rs` (`Ptr::unlink`,
+  `Resolve::holds`). Upstream 0.4.20 has all three; a random walk over both
+  sides' calls found them, each a panic in a debug build (`Drop for Counts`,
+  `Drop for Store`).
+- A stream whose handles went while its last DATA waits for a window has its
+  reset scheduled behind that DATA and still counts as active. A RST_STREAM
+  of the peer, or the end of the connection, cleared the DATA, and nothing
+  sent the reset or counted the stream out any more: a server lost one of its
+  `max_concurrent_streams` for good each time, and refused every request once
+  they were gone. The reset is now done with where the queue is cleared.
+- A closed stream taken from the queue for the connection's window was
+  dropped from the queue only, and stayed in the store until the connection
+  went. It is released now, unless the caller holds it (its own transition
+  does that then).
+- A forgotten stream whose last handle went later removed whatever its number
+  meant by then: the entry made to answer late DATA with STREAM_CLOSED.
+- Tests: `late_reset_tests`, `store::tests`.
+
 ## Build manifest
 
 `Cargo.toml` adds tokio's `time` feature (section 7) and tokio's `test-util`
