@@ -729,9 +729,9 @@ watch, so nothing parses the byte stream a second time.
   frame (`floor` where that is more), or `floor` once another stream of the
   connection showed small steps. One that has all of it out and gets no
   credit for two least round trips and 500 ms (`poll_credit_deadline`, one
-  timer per connection) gets the window the client opened, and so does one
-  whose client credits more than `floor` at once; the connection's later
-  streams then start with it. No reader is held for good, whatever it reads
+  timer per connection and at most one deadline per stream) gets the window
+  the client opened, and so does one whose client credits more than `floor`
+  at once; the connection's later streams then start with it. No reader is held for good, whatever it reads
   before it credits, unless one stream first credits in small steps and then
   stops doing so for `floor` bytes: that is what a stopped reader looks like.
 - Growth budget: with `send_cap(floor, Some(growth))` the capped streams of a

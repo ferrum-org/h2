@@ -4,7 +4,7 @@ use crate::frame::StreamId;
 use crate::proto::{WindowSize, MAX_WINDOW_SIZE};
 use crate::{GrowthBudget, ReceiveAutotune};
 
-use std::collections::VecDeque;
+use std::collections::BTreeSet;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -265,7 +265,8 @@ pub(super) struct SendCap {
     /// The peer's SETTINGS_INITIAL_WINDOW_SIZE, and the smallest it sent.
     peer_initial: WindowSize,
     peer_smallest: WindowSize,
-    credit_deadlines: VecDeque<(Instant, StreamId)>,
+    /// The `send_credit_deadline` of each stream that has one.
+    credit_deadlines: BTreeSet<(Instant, StreamId)>,
     rtt: MinRtt,
     bound: Option<Instant>,
 }
@@ -283,7 +284,7 @@ impl SendCap {
             peer: Reader::Unknown,
             peer_initial,
             peer_smallest: MAX_WINDOW_SIZE,
-            credit_deadlines: VecDeque::new(),
+            credit_deadlines: BTreeSet::new(),
             rtt: MinRtt::default(),
             bound: None,
         }
@@ -343,6 +344,7 @@ impl SendCap {
     pub(super) fn release(&mut self, stream: &mut store::Ptr) {
         stream.send_unacked = 0;
         self.count(stream);
+        self.set_credit_deadline(stream, None);
     }
 
     /// `stream` has its whole cap out. If no credit comes in time, its
@@ -353,17 +355,27 @@ impl SendCap {
         }
         let rtt = self.rtt.min().unwrap_or(UNSAMPLED_RTT);
         let deadline = Instant::now() + rtt * 2 + CREDIT_SLACK;
-        stream.send_credit_deadline = Some(deadline);
-        self.credit_deadlines.push_back((deadline, stream.id));
+        self.set_credit_deadline(stream, Some(deadline));
+    }
+
+    fn set_credit_deadline(&mut self, stream: &mut Stream, deadline: Option<Instant>) {
+        if let Some(at) = std::mem::replace(&mut stream.send_credit_deadline, deadline) {
+            self.credit_deadlines.remove(&(at, stream.id));
+        }
+        if let Some(at) = deadline {
+            self.credit_deadlines.insert((at, stream.id));
+        }
     }
 
     pub(super) fn next_credit_deadline(&self) -> Option<Instant> {
-        self.credit_deadlines.front().map(|&(at, _)| at)
+        self.credit_deadlines.iter().next().map(|&(at, _)| at)
     }
 
-    pub(super) fn pop_overdue(&mut self, now: Instant) -> Option<(Instant, StreamId)> {
-        let overdue = self.next_credit_deadline()? <= now;
-        overdue.then(|| self.credit_deadlines.pop_front())?
+    pub(super) fn pop_overdue(&mut self, now: Instant) -> Option<StreamId> {
+        let overdue = self.credit_deadlines.iter().next().copied();
+        let (at, id) = overdue.filter(|&(at, _)| at <= now)?;
+        self.credit_deadlines.remove(&(at, id));
+        Some(id)
     }
 
     pub(super) fn credit_overdue(&mut self, stream: &mut store::Ptr) {
@@ -421,7 +433,7 @@ impl SendCap {
             stream.send_reader = Reader::Early;
             self.peer = Reader::Early;
         }
-        stream.send_credit_deadline = None;
+        self.set_credit_deadline(stream, None);
         stream.send_unacked -= i64::from(credit);
         self.follow_rate(stream, credit.min(sent), now);
         self.count(stream);
@@ -485,6 +497,48 @@ mod tests {
         let mut tune = Autotune::new(&ReceiveAutotune::new(max, budget.clone()));
         tune.rtt_sample(RTT, Instant::now());
         tune
+    }
+
+    #[test]
+    fn a_stream_awaits_credit_once_however_often_it_fills_its_cap() {
+        const WINDOW: WindowSize = 4 << 20;
+        const STREAMS: u32 = 3;
+        let mut cap = SendCap::new(256 << 10, None, WINDOW);
+        cap.rtt_sample(Duration::from_secs(60), Instant::now());
+        let mut store = store::Store::new();
+        let ids: Vec<_> = (0..STREAMS).map(|i| StreamId::from(2 * i + 1)).collect();
+        for &id in &ids {
+            store.insert(id, Stream::new(id, WINDOW, 0));
+        }
+        let mut now = Instant::now();
+        for _ in 0..1000 {
+            now += EARLY_CREDIT_WITHIN;
+            for id in &ids {
+                let mut stream = store.find_mut(id).unwrap();
+                let room = cap.room(&stream);
+                assert!(room > 0);
+                cap.sent(&mut stream, room, now);
+                cap.await_credit(&mut stream);
+                cap.await_credit(&mut stream);
+                assert!(cap.credit_deadlines.len() <= ids.len());
+                cap.credited(&mut stream, 1, now);
+            }
+        }
+        assert_eq!(cap.next_credit_deadline(), None);
+        for id in &ids {
+            let mut stream = store.find_mut(id).unwrap();
+            let room = cap.room(&stream);
+            cap.sent(&mut stream, room, now);
+            cap.await_credit(&mut stream);
+        }
+        assert_eq!(cap.credit_deadlines.len(), ids.len());
+        for id in &ids {
+            let mut stream = store.find_mut(id).unwrap();
+            cap.release(&mut stream);
+            stream.unlink();
+            stream.remove();
+        }
+        assert_eq!(cap.next_credit_deadline(), None);
     }
 
     #[test]

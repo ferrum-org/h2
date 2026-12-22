@@ -191,15 +191,12 @@ impl Prioritize {
 
     pub fn uncap_overdue_streams(&mut self, now: tokio::time::Instant, store: &mut Store) {
         while let Some(cap) = &mut self.send_cap {
-            let Some((deadline, id)) = cap.pop_overdue(now) else {
+            let Some(id) = cap.pop_overdue(now) else {
                 return;
             };
             let Some(mut stream) = store.find_mut(&id) else {
                 continue;
             };
-            if stream.send_credit_deadline != Some(deadline) {
-                continue;
-            }
             cap.credit_overdue(&mut stream);
             self.try_assign_capacity(&mut stream);
         }
