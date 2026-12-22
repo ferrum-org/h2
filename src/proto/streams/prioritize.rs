@@ -848,6 +848,10 @@ impl Prioritize {
                         stream: stream.key(),
                     }))
                 }
+                Some(Frame::Headers(head)) => {
+                    stream.notify_open();
+                    Frame::Headers(head)
+                }
                 Some(Frame::PushPromise(pp)) => {
                     let mut pushed = stream.store_mut().find_mut(&pp.promised_id()).unwrap();
                     pushed.is_pending_push = false;

@@ -862,7 +862,10 @@ impl Inner {
 
         self.store.for_each(|stream| {
             counts.transition(stream, |counts, stream| {
-                actions.recv.handle_error(&err, &mut *stream);
+                match stream.is_unsent(send_buffer) {
+                    true => actions.recv.refuse(stream),
+                    false => actions.recv.handle_error(&err, stream),
+                }
                 actions.send.handle_error(send_buffer, stream, counts);
             })
         });
@@ -895,7 +898,8 @@ impl Inner {
 
         let peer = counts.peer();
         self.store.for_each(|stream| {
-            if stream.id > last_stream_id && peer.is_local_init(stream.id) {
+            let refused = stream.id > last_stream_id || stream.is_unsent(send_buffer);
+            if refused && peer.is_local_init(stream.id) {
                 counts.transition(stream, |counts, stream| {
                     actions.recv.handle_error(&err, &mut *stream);
                     actions.send.handle_error(send_buffer, stream, counts);
@@ -1036,7 +1040,10 @@ impl Inner {
 
         self.store.for_each(|stream| {
             counts.transition(stream, |counts, stream| {
-                actions.recv.recv_eof(stream);
+                match stream.is_unsent(send_buffer) {
+                    true => actions.recv.refuse(stream),
+                    false => actions.recv.recv_eof(stream),
+                }
 
                 // This handles resetting send state associated with the
                 // stream
@@ -1472,6 +1479,20 @@ impl<B> StreamRef<B> {
     pub fn is_pending_open(&self) -> bool {
         let mut me = self.opaque.inner.lock().unwrap();
         me.store.resolve(self.opaque.key).is_pending_open
+    }
+
+    /// XRAY PATCH (section 26)
+    pub fn poll_request_sent(&self, cx: &Context) -> Poll<Result<(), crate::Error>> {
+        let mut me = self.opaque.inner.lock().unwrap();
+        let me = &mut *me;
+        let send_buffer = self.send_buffer.inner.lock().unwrap();
+
+        let mut stream = me.store.resolve(self.opaque.key);
+        if stream.is_unsent(&send_buffer) {
+            stream.wait_open(cx);
+            return Poll::Pending;
+        }
+        Poll::Ready(stream.state.ensure_not_failed().map_err(Into::into))
     }
 
     /// Request capacity to send data

@@ -322,6 +322,14 @@ impl State {
         }
     }
 
+    /// XRAY PATCH (section 26)
+    pub fn ensure_not_failed(&self) -> Result<(), proto::Error> {
+        match self.inner {
+            Closed(Cause::Error(ref e)) => Err(e.clone()),
+            _ => Ok(()),
+        }
+    }
+
     /// Indicates that the local side will not send more data to the local.
     pub fn send_close(&mut self) {
         match self.inner {

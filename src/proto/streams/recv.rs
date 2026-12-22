@@ -1112,6 +1112,12 @@ impl Recv {
         stream.notify_push();
     }
 
+    /// XRAY PATCH (section 26): the connection ended before the request left.
+    pub fn refuse(&mut self, stream: &mut Stream) {
+        let refused = proto::Error::Reset(stream.id, Reason::REFUSED_STREAM, Initiator::Library);
+        self.handle_error(&refused, stream);
+    }
+
     pub fn go_away(&mut self, last_processed_id: StreamId) {
         assert!(self.max_stream_id >= last_processed_id);
         self.max_stream_id = last_processed_id;

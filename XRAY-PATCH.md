@@ -558,6 +558,21 @@ does the same, so it must tell its probes apart and drop a lost one.
   streams the peer may open, whatever SETTINGS said.
 - Tests: `xray-transport-factory` `nginx_answers`.
 
+## 26. A request that never left is refused
+
+- A request waits in its stream's queue while the peer's
+  `MAX_CONCURRENT_STREAMS` holds it back or the connection is blocked on a
+  write. When the connection ended then, its error was the broken pipe of a
+  request the server may have served, so a client could not send it again.
+  Now it is `REFUSED_STREAM` (`Stream::is_unsent`, `Recv::refuse`).
+- After any GOAWAY such a request is not sent (RFC 9113 section 6.8), also
+  below its last stream ID: a graceful GOAWAY names 2^31-1 first, and h2 went
+  on opening the streams that waited. It fails with the peer's GOAWAY, as
+  the streams above the last ID do.
+- `SendStream::poll_request_sent`: a client whose body cannot be repeated
+  begins it once the request left.
+- Tests: `xray-transport` `h2::client`.
+
 ## Build manifest
 
 `Cargo.toml` adds tokio's `time` feature (section 7) and tokio's `test-util`
