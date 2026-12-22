@@ -590,14 +590,14 @@ impl Recv {
 
         // Assign capacity to stream
         // TODO: proper error handling
-        let unread = stream.in_flight_recv_data;
-        let capacity = match self.growth {
+        let capacity = match &self.growth {
             Some(growth) if stream.state.is_recv_streaming() => {
                 let start = self.init_window_sz;
-                (stream.recv_reader).credit(start, growth, capacity, unread)
+                stream.recv_reader.credit(start, growth, capacity)
             }
             _ => capacity,
         };
+        self.hold(stream);
         let _res = stream.recv_flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
         let in_flight = stream.in_flight_recv_data;
@@ -624,6 +624,13 @@ impl Recv {
         }
 
         Ok(())
+    }
+
+    fn hold(&self, stream: &mut Stream) {
+        if let Some(growth) = &self.growth {
+            let over = (stream.in_flight_recv_data).saturating_sub(self.init_window_sz);
+            stream.recv_reader.hold(&growth.pool, over);
+        }
     }
 
     /// Release any unclaimed capacity for a closed stream.
@@ -884,6 +891,7 @@ impl Recv {
 
         // Track the data as in-flight
         stream.in_flight_recv_data += sz;
+        self.hold(stream);
         self.unread += sz as u64;
         if self.unread <= self.connection_window_on_receive {
             self.release_connection_capacity(sz, &mut None);
@@ -1475,7 +1483,7 @@ mod tests {
             answer_malformed: false,
             browser: None,
             peer_sized_data_frames: false,
-            send_cap: None,
+            go_send_growth: None,
         };
         let mut recv = Recv::new(peer::Dyn::Server, &config);
         let mut store = Store::new();

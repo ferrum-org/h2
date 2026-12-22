@@ -1,31 +1,30 @@
 use super::*;
-use crate::{SendCap, WindowGrowth};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use crate::{GrowthPool, WindowGrowth};
+use std::sync::Arc;
 use tokio::time::Instant;
 
 const SEND_START: WindowSize = 256 << 10;
 const SEND_MAX: WindowSize = 4 << 20;
 const XNET_STREAM: WindowSize = 4 << 20;
 const XNET_CONNECTION: WindowSize = 1 << 30;
-const FRAME: WindowSize = 16 << 10;
+const SHARE: usize = 16;
 const READ_WITHIN: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Default)]
 pub(super) struct Reader {
     grown: WindowSize,
-    pool: Option<&'static AtomicUsize>,
     read: WindowSize,
     since: Option<Instant>,
-    slow: bool,
+    promised: WindowSize,
+    held: WindowSize,
+    pool: Option<Arc<GrowthPool>>,
 }
 
 impl Reader {
-    /// Whether these bytes end a whole limit read within a second.
     fn keeps_up(&mut self, limit: WindowSize, read: WindowSize) -> bool {
         let now = Instant::now();
         let since = *self.since.get_or_insert(now);
         if now.duration_since(since) >= READ_WITHIN {
-            self.slow = self.read < limit / 2;
             self.since = Some(now);
             self.read = 0;
         }
@@ -33,54 +32,56 @@ impl Reader {
         if self.read < limit {
             return false;
         }
-        self.slow = false;
         self.since = None;
         self.read = 0;
         true
     }
 
-    /// What `read` bytes give back to the peer.
+    fn read(&mut self, start: WindowSize, max: WindowSize, read: WindowSize) {
+        let limit = start + self.grown;
+        if self.keeps_up(limit, read) && limit <= max / 2 {
+            self.grown += limit;
+        }
+    }
+
+    fn allowed(&self, pool: &GrowthPool) -> WindowSize {
+        let most = pool.free().saturating_mul(SHARE);
+        most.min(self.grown as usize) as WindowSize
+    }
+
     pub(super) fn credit(
         &mut self,
         start: WindowSize,
-        growth: WindowGrowth,
+        growth: &WindowGrowth,
         read: WindowSize,
-        unread: WindowSize,
     ) -> WindowSize {
-        let limit = start + self.grown;
-        let keeps_up = self.keeps_up(limit, read);
-        if self.slow && unread > limit / 2 {
-            let back = read.min(self.grown);
-            self.grown -= back;
-            growth.pool.fetch_add(back as usize, Relaxed);
-            return read - back;
+        self.read(start, growth.stream, read);
+        let allowed = self.allowed(&growth.pool);
+        let credit = (read + allowed).saturating_sub(self.promised);
+        self.promised = self.promised + credit - read;
+        credit
+    }
+
+    pub(super) fn hold(&mut self, pool: &Arc<GrowthPool>, bytes: WindowSize) {
+        if bytes != self.held {
+            pool.replace(self.held, bytes);
+            self.held = bytes;
+            self.pool.get_or_insert_with(|| pool.clone());
         }
-        let grows = keeps_up
-            && limit <= growth.stream / 2
-            && growth
-                .pool
-                .try_update(Relaxed, Relaxed, |free| free.checked_sub(limit as usize))
-                .is_ok();
-        if !grows {
-            return read;
-        }
-        self.pool = Some(growth.pool);
-        self.grown += limit;
-        read + limit
     }
 }
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        if let Some(pool) = self.pool {
-            pool.fetch_add(self.grown as usize, Relaxed);
+        if let Some(pool) = &self.pool {
+            pool.replace(self.held, 0);
         }
     }
 }
 
 #[derive(Debug)]
 pub(super) struct Cap {
-    cap: Option<SendCap>,
+    pool: Option<Arc<GrowthPool>>,
     initial: WindowSize,
     xnet: bool,
 }
@@ -88,7 +89,7 @@ pub(super) struct Cap {
 impl Cap {
     pub(super) fn new(config: &Config) -> Self {
         Cap {
-            cap: config.send_cap,
+            pool: config.go_send_growth.map(|n| GrowthPool::new(n as usize)),
             initial: config.remote_init_window_sz,
             xnet: false,
         }
@@ -102,39 +103,38 @@ impl Cap {
         self.xnet |= inc == XNET_CONNECTION;
     }
 
-    fn rule(&self) -> Option<(WindowSize, WindowSize)> {
-        match self.cap? {
-            SendCap::XNet { shared } => {
-                (self.xnet && self.initial == XNET_STREAM).then(|| (SEND_START, shared))
-            }
-            SendCap::HalfWindow { shared } => {
-                Some((SEND_START.max(self.initial / 2 + FRAME), shared))
-            }
-        }
+    fn pool(&self) -> Option<&Arc<GrowthPool>> {
+        (self.pool.as_ref()).filter(|_| self.xnet && self.initial == XNET_STREAM)
     }
 
     pub(super) fn window(&self, stream: &Stream) -> WindowSize {
-        let limit = self
-            .rule()
-            .map_or(self.initial, |(start, _)| start + stream.send_reader.grown);
         let window = stream.send_flow.window_size();
+        let Some(pool) = self.pool() else {
+            return window;
+        };
+        let reader = &stream.send_reader;
+        let free = pool.free().min(SEND_MAX as usize) as WindowSize;
+        let limit = SEND_START + reader.allowed(pool).min(reader.held + free);
         window.saturating_sub(self.initial.saturating_sub(limit))
     }
 
-    pub(super) fn credit(&self, inc: WindowSize, stream: &mut store::Ptr) {
-        let Some((start, shared)) = self.rule() else {
+    pub(super) fn read(&self, inc: WindowSize, stream: &mut Stream) {
+        if self.pool().is_some() {
+            stream.send_reader.read(SEND_START, SEND_MAX, inc);
+        }
+    }
+
+    pub(super) fn hold(&self, stream: &mut Stream) {
+        let Some(pool) = self.pool() else {
             return;
         };
-        let limit = start + stream.send_reader.grown;
-        if !stream.send_reader.keeps_up(limit, inc) || limit > SEND_MAX / 2 {
-            return;
-        }
-        let mut grown = limit;
-        stream
-            .store_mut()
-            .for_each(|stream| grown += stream.send_reader.grown);
-        if grown <= shared {
-            stream.send_reader.grown += limit;
-        }
+        let flow = &stream.send_flow;
+        let sent = self.initial.saturating_sub(flow.window_size());
+        let used = sent + flow.available().as_size();
+        let over = match stream.state.is_send_closed() && stream.buffered_send_data == 0 {
+            true => 0,
+            false => used.saturating_sub(SEND_START),
+        };
+        stream.send_reader.hold(pool, over);
     }
 }

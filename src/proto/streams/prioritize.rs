@@ -268,6 +268,7 @@ impl Prioritize {
                     // TODO: proper error handling
                     let _res = stream.send_flow.claim_capacity(diff);
                     debug_assert!(_res.is_ok());
+                    self.cap.hold(stream);
 
                     self.assign_connection_capacity(diff, stream, counts);
                 }
@@ -312,6 +313,7 @@ impl Prioritize {
 
         // Update the stream level flow control.
         stream.send_flow.inc_window(inc)?;
+        self.cap.hold(stream);
 
         // If the stream is waiting on additional capacity, then this will
         // assign it (if available on the connection) and notify the producer
@@ -324,8 +326,8 @@ impl Prioritize {
         self.cap.set_initial(size);
     }
 
-    pub fn credit(&self, inc: WindowSize, stream: &mut store::Ptr) {
-        self.cap.credit(inc, stream);
+    pub fn stream_read(&self, inc: WindowSize, stream: &mut store::Ptr) {
+        self.cap.read(inc, stream);
     }
 
     pub fn recv_connection_window_update(
@@ -350,6 +352,7 @@ impl Prioritize {
             // TODO: proper error handling
             let _res = stream.send_flow.claim_capacity(available);
             debug_assert!(_res.is_ok());
+            self.cap.hold(stream);
             // Re-assign all capacity to the connection
             self.assign_connection_capacity(available, stream, counts);
         }
@@ -369,6 +372,7 @@ impl Prioritize {
                 .send_flow
                 .claim_capacity(reserved)
                 .expect("window size should be greater than reserved");
+            self.cap.hold(stream);
 
             self.assign_connection_capacity(reserved, stream, counts);
         }
@@ -478,6 +482,7 @@ impl Prioritize {
 
             // Assign the capacity to the stream
             stream.assign_capacity(assign, self.max_buffer_size);
+            self.cap.hold(stream);
 
             // Claim the capacity from the connection
             // TODO: proper error handling
@@ -700,6 +705,7 @@ impl Prioritize {
 
         stream.buffered_send_data = 0;
         stream.requested_send_capacity = 0;
+        self.cap.hold(stream);
         if let InFlightData::DataFrame(key) = self.in_flight_data_frame {
             if stream.key() == key {
                 // This stream could get cleaned up now - don't allow the buffered frame to get reclaimed.
@@ -829,6 +835,7 @@ impl Prioritize {
                     // Update the flow control
                     tracing::trace_span!("updating stream flow").in_scope(|| {
                         stream.send_data(len, self.max_buffer_size);
+                        self.cap.hold(&mut stream);
 
                         // Assign the capacity back to the connection that
                         // was just consumed from the stream in the previous

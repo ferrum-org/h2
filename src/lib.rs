@@ -172,34 +172,43 @@ pub enum BrowserCredit {
 }
 
 /// XRAY PATCH (section 18): how far receive windows grow.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct WindowGrowth {
     /// The most one stream's window grows to.
     pub stream: u32,
     /// The connection's window from the first read on.
     pub connection: u32,
-    /// What the streams of every connection given it may add to their first
-    /// windows together, in bytes.
-    pub pool: &'static std::sync::atomic::AtomicUsize,
+    /// What unread DATA past the streams' first windows is counted in, for
+    /// every connection given it.
+    pub pool: std::sync::Arc<GrowthPool>,
 }
 
-/// XRAY PATCH (section 18): the clients whose streams a server gives no more
-/// than they read. `shared` is what all streams of a connection add to their
-/// first limits together.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SendCap {
-    /// Those with the windows of Go's x/net: 4 MiB per stream, 1 GiB per
-    /// connection. A stream starts at 256 KiB.
-    XNet {
-        #[allow(missing_docs)]
-        shared: u32,
-    },
-    /// Any client that returns credit within half its window (gRPC). A stream
-    /// starts at that half, at least 256 KiB.
-    HalfWindow {
-        #[allow(missing_docs)]
-        shared: u32,
-    },
+/// XRAY PATCH (section 18): the memory streams may take past their first
+/// limits, counted by what they hold and not by what they were promised.
+#[derive(Debug)]
+pub struct GrowthPool {
+    size: usize,
+    used: std::sync::atomic::AtomicUsize,
+}
+
+impl GrowthPool {
+    /// A pool of `size` bytes.
+    pub fn new(size: usize) -> std::sync::Arc<Self> {
+        let used = Default::default();
+        std::sync::Arc::new(GrowthPool { size, used })
+    }
+
+    /// The bytes nobody holds.
+    pub fn free(&self) -> usize {
+        let used = self.used.load(std::sync::atomic::Ordering::Relaxed);
+        self.size.saturating_sub(used)
+    }
+
+    fn replace(&self, old: u32, new: u32) {
+        let change = (new as usize).wrapping_sub(old as usize);
+        self.used
+            .fetch_add(change, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// XRAY PATCH (section 23): how a client receives as a browser: when it

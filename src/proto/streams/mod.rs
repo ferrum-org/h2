@@ -103,7 +103,7 @@ pub struct Config {
     /// instead of one TLS record (§8).
     pub peer_sized_data_frames: bool,
 
-    pub send_cap: Option<crate::SendCap>,
+    pub go_send_growth: Option<u32>,
 }
 
 trait DebugStructExt<'a, 'b> {

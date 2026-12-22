@@ -382,36 +382,45 @@ does the same, so it must tell its probes apart and drop a lost one.
   able to cancel the stream.
 - Test: `xray_grpc::stream` server head tests.
 
-## 18. A stream may hold what it reads (gRPC both ways, XHTTP server's downloads)
+## 18. A stream holds what its reader reads (gRPC receiving, XHTTP server's downloads)
 
 - `proto/streams/growth.rs` (`Reader`, the rule; `Cap`, its sending side),
-  `prioritize.rs` (`try_assign_capacity`), `recv.rs` (`release_capacity`),
-  `stream.rs` (`send_reader`, `recv_reader`), `lib.rs` (`WindowGrowth`,
-  `SendCap`), `server.rs` (`Builder::send_cap`,
+  `prioritize.rs` (`try_assign_capacity`, `Cap::hold` where capacity
+  changes), `recv.rs` (`release_capacity`, `recv_data`), `stream.rs`
+  (`send_reader`, `recv_reader`), `lib.rs` (`WindowGrowth`, `GrowthPool`),
+  `server.rs` (`Builder::go_send_growth`,
   `Connection::grow_receive_windows`), `client.rs`
   (`Connection::grow_receive_windows`).
 - The rule, one for both directions: a stream starts with a small limit; once
   its reader takes a whole limit within 1 s, the limit doubles, up to a
-  maximum and as far as a budget for growth lasts. No round trips, PINGs or
-  rates.
+  maximum. A pool counts what streams hold past their first limits, not what
+  they were promised: a stream that was read and went quiet counts nothing.
+  No stream may go past its first limit by more than 16 times what the pool
+  has free (the dynamic threshold of shared-memory switches, Choudhury and
+  Hahne): one stream may take nearly all of it, several that read settle at
+  equal parts. No round trips, PINGs, rates, idle timers or walks over the
+  streams.
 - Receiving (`grow_receive_windows`): the limit is the stream's window, from
   the initial one, raised by WINDOW_UPDATEs on that stream. SETTINGS never
-  change. The budget is a byte pool (`&'static AtomicUsize`) shared by
-  connections; a stream needs none of it for its first window, so an empty
-  pool never blocks one. A reader that took less than half its limit in a
-  second, with more than half of it unread, gives its growth back by
-  withheld credit; a stream that ends or is dropped gives back the rest. The
-  first read raises the connection's window once, to `connection`. With
-  credit on receipt (section 14) stopped streams do not hold it.
-- Sending (`send_cap`): the limit is what the stream has sent and got no
-  credit for, from 256 KiB to 4 MiB, the budget is `shared` per connection,
-  and a limit never falls. `SendCap::XNet` holds only clients with the
-  windows of Go's x/net (4 MiB per stream in SETTINGS, a first connection
-  WINDOW_UPDATE of 1 GiB), which credit every 4 KiB read: one that credits
-  late (browsers, hyper, h2) would stop for good at a limit below its own
-  threshold. `SendCap::HalfWindow`, for gRPC, starts at half the client's
-  window and a frame, past where grpc-go (a quarter), h2 (a third) and
-  Chromium (half) credit.
+  change. What a stream holds is its unread DATA; the pool is shared by
+  connections. A stream allowed less than it was promised gets no credit for
+  what it reads until the two meet. A window cannot be taken back at once, so
+  the pool is no hard bound: streams that all grew and all stopped hold a
+  whole window each. The first
+  read raises the connection's window once, to `connection`. With credit on
+  receipt (section 14) stopped streams do not hold it.
+- Sending (`go_send_growth`): the limit is what the stream has sent and got
+  no credit for, from 256 KiB to 4 MiB; the pool is the connection's and is
+  a hard bound, since the sender takes from it before it sends. A stream
+  that waits for the pool has 256 KiB with its client, whose reads credit
+  it, so nothing has to wake it.
+- Only clients with the windows of Go's x/net are held (4 MiB per stream in
+  SETTINGS, a first connection WINDOW_UPDATE of 1 GiB), which credit every
+  4 KiB read. Any other limit could stop a client for good below its own
+  threshold: nginx's `grpc_pass` announces 2^31-1 and credits once a quarter
+  is left, Envoy and netty credit at half, h2 at a third, grpc-go at a
+  quarter. Nothing on the wire tells grpc-go from those, so gRPC downloads
+  are not held.
 - Why: a stock Go client gives every stream 4 MiB, so 12 stopped downloads
   end an iOS Network Extension (about 50 MB). grpc-go's BDP estimate raises
   every stream's window at once, so one fast upload let each stopped one hold

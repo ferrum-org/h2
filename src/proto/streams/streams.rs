@@ -824,7 +824,7 @@ impl Inner {
 
                 self.actions
                     .send
-                    .credit(frame.size_increment(), &mut stream);
+                    .stream_read(frame.size_increment(), &mut stream);
                 let res = self
                     .actions
                     .send
