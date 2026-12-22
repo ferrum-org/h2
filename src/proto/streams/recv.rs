@@ -1507,6 +1507,7 @@ mod tests {
             stream_boost: 0,
             answer_malformed: false,
             browser: None,
+            refuse_over_limit: false,
             peer_sized_data_frames: false,
         };
         let mut recv = Recv::new(peer::Dyn::Server, &config);
