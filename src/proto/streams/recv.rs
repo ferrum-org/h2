@@ -288,7 +288,9 @@ impl Recv {
             malformed |= pseudo.protocol.take().is_some()
                 | pseudo.status.take().is_some()
                 | pseudo.method.is_none()
-                | pseudo.scheme.is_none()
+                | pseudo.scheme.as_ref().map_or(true, |scheme| {
+                    scheme.as_str().parse::<http::uri::Scheme>().is_err()
+                })
                 | path.map_or(true, |path| {
                     path.parse::<http::uri::PathAndQuery>().is_err()
                 });

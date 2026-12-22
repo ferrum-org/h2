@@ -308,16 +308,28 @@ impl Decoder {
             buf.set_position(old_pos);
             // Read the name as a literal
             let name = name_marker.consume(buf);
-            let value = value_marker.consume(buf);
+            let value = self.printable(value_marker.consume(buf));
             let entry = Header::new(name, value);
             self.or_malformed(entry)
         } else {
             let e = self.table.get(table_idx)?;
             let value = self.decode_string(buf)?;
+            let value = self.printable(value);
 
             let entry = e.name().into_entry(value);
             self.or_malformed(entry)
         }
+    }
+
+    /// nginx takes control bytes in a value, but NUL, CR and LF.
+    fn printable(&self, value: Bytes) -> Bytes {
+        let odd = |b: &u8| *b == 0x7f || *b < 0x20 && !matches!(b, 0 | b'\t' | b'\r' | b'\n');
+        if self.nginx.is_none() || !value.iter().any(odd) {
+            return value;
+        }
+        (value.iter())
+            .map(|b| if odd(b) { b'?' } else { *b })
+            .collect()
     }
 
     fn or_malformed(

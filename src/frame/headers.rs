@@ -954,7 +954,7 @@ impl HeaderBlock {
 
         macro_rules! set_pseudo {
             ($field:ident, $val:expr) => {{
-                if reg {
+                if reg && nginx.is_none() {
                     tracing::trace!("load_hpack; header malformed -- pseudo not at head of block");
                     malformed = true;
                 } else if self.pseudo.$field.is_some() {

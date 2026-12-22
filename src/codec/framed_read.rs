@@ -361,7 +361,13 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
 
             res.map_err(|e| {
                 proto_err!(conn: "failed to load SETTINGS frame; err={:?}", e);
-                Error::library_go_away(Reason::PROTOCOL_ERROR)
+                let window = bytes[frame::HEADER_LEN..]
+                    .chunks_exact(6)
+                    .any(|setting| setting[..2] == [0, 4] && setting[2] > 0x7f);
+                Error::library_go_away(match decoder.hpack.nginx {
+                    Some(_) if window => Reason::FLOW_CONTROL_ERROR,
+                    _ => Reason::PROTOCOL_ERROR,
+                })
             })?
             .into()
         }
