@@ -569,11 +569,11 @@ does the same, so it must tell its probes apart and drop a lost one.
   below its last stream ID: a graceful GOAWAY names 2^31-1 first, and h2 went
   on opening the streams that waited. It fails with the peer's GOAWAY, as
   the streams above the last ID do.
-- `SendRequest::try_send_request` refuses a request over the peer's
-  `MAX_CONCURRENT_STREAMS` at once, under the lock that counts the streams. A
-  client with a pool sends it on another connection; in h2's queue it could
-  wait behind tunnels that never end, or that wait for this very request.
-  `SendRequest::has_room` tells beforehand.
+- `client::Builder::refuse_over_limit`, off by default: once all that can go
+  out has, a request still over the peer's `MAX_CONCURRENT_STREAMS` is refused
+  (`Send::pop_over_limit`). A client with a pool sends it on another
+  connection; in h2's queue it could wait behind tunnels that never end, or
+  that wait for this very request.
 - `SendStream::poll_request_sent`: a client whose body cannot be repeated
   begins it once the request left.
 - Tests: `xray-transport` `h2::client`.

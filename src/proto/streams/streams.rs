@@ -96,6 +96,7 @@ struct Inner {
 
     /// XRAY PATCH (section 24): the browser requests go out as.
     browser: Option<crate::BrowserCredit>,
+    refuse_over_limit: bool,
 }
 
 #[derive(Debug)]
@@ -290,7 +291,6 @@ where
         mut request: Request<()>,
         end_of_stream: bool,
         pending: Option<&OpaqueStreamRef>,
-        wait: bool,
     ) -> Result<(StreamRef<B>, bool), SendError> {
         use super::stream::ContentLength;
         use http::Method;
@@ -343,11 +343,6 @@ where
         if me.counts.peer().is_server() {
             // Servers cannot open streams. PushPromise must first be reserved.
             return Err(UserError::UnexpectedFrameType.into());
-        }
-
-        if !wait && !me.counts.can_inc_num_send_streams() {
-            let refused = Error::Reset(StreamId::ZERO, Reason::REFUSED_STREAM, Initiator::Library);
-            return Err(refused.into());
         }
 
         let stream_id = me.actions.send.open()?;
@@ -436,11 +431,6 @@ where
             .actions
             .send
             .is_extended_connect_protocol_enabled()
-    }
-
-    pub fn has_room(&self) -> bool {
-        let me = self.inner.lock().unwrap();
-        me.counts.can_inc_num_send_streams()
     }
 
     pub fn current_max_send_streams(&self) -> usize {
@@ -545,6 +535,7 @@ impl Inner {
             store: Store::new(),
             refs: 1,
             browser: config.browser,
+            refuse_over_limit: config.refuse_over_limit,
         }))
     }
 
@@ -1099,6 +1090,18 @@ impl Inner {
             == BufferStatus::CodecFull
         {
             return Ok(BufferStatus::CodecFull);
+        }
+
+        // XRAY PATCH (section 26)
+        let actions = &mut self.actions;
+        while self.refuse_over_limit {
+            let Some(stream) = actions.send.pop_over_limit(&mut self.store) else {
+                break;
+            };
+            self.counts.transition(stream, |counts, stream| {
+                actions.recv.refuse(stream);
+                actions.send.handle_error(send_buffer, stream, counts);
+            });
         }
 
         Ok(BufferStatus::Complete)

@@ -361,6 +361,7 @@ pub struct Builder {
 
     /// XRAY PATCH (section 23): [`crate::with_browser_receive`]'s.
     browser: Option<crate::BrowserReceive>,
+    refuse_over_limit: bool,
 
     /// XRAY PATCH: DATA frames sized by the peer's limit, not a TLS record.
     peer_sized_data_frames: bool,
@@ -538,28 +539,8 @@ where
         request: Request<()>,
         end_of_stream: bool,
     ) -> Result<(ResponseFuture, SendStream<B>), crate::Error> {
-        self.send(request, end_of_stream, true)
-    }
-
-    /// XRAY PATCH (section 26): [`Self::send_request`], but a request over the
-    /// peer's `MAX_CONCURRENT_STREAMS` fails with `REFUSED_STREAM` at once
-    /// instead of waiting for a stream to end.
-    pub fn try_send_request(
-        &mut self,
-        request: Request<()>,
-        end_of_stream: bool,
-    ) -> Result<(ResponseFuture, SendStream<B>), crate::Error> {
-        self.send(request, end_of_stream, false)
-    }
-
-    fn send(
-        &mut self,
-        request: Request<()>,
-        end_of_stream: bool,
-        wait: bool,
-    ) -> Result<(ResponseFuture, SendStream<B>), crate::Error> {
         self.inner
-            .send_request(request, end_of_stream, self.pending.as_ref(), wait)
+            .send_request(request, end_of_stream, self.pending.as_ref())
             .map_err(Into::into)
             .map(|(stream, is_full)| {
                 if stream.is_pending_open() && is_full {
@@ -590,12 +571,6 @@ where
     /// [2]: https://datatracker.ietf.org/doc/html/rfc8441#section-3
     pub fn is_extended_connect_protocol_enabled(&self) -> bool {
         self.inner.is_extended_connect_protocol_enabled()
-    }
-
-    /// XRAY PATCH (section 26): whether a request would go out now, not wait
-    /// for a stream to end.
-    pub fn has_room(&self) -> bool {
-        self.inner.has_room()
     }
 
     /// Returns the current max send streams
@@ -723,6 +698,7 @@ impl Builder {
             window_updates: crate::window_updates_default(),
             connection_window_on_receive: crate::connection_window_on_receive_default(),
             browser: crate::browser_default(),
+            refuse_over_limit: false,
             peer_sized_data_frames: false,
             pseudo_header_order: match crate::browser_default().map(|b| b.credit) {
                 Some(crate::BrowserCredit::Chrome) => PseudoHeaderOrder::XrayMasque,
@@ -730,6 +706,14 @@ impl Builder {
                 None => PseudoHeaderOrder::default(),
             },
         }
+    }
+
+    /// XRAY PATCH (section 26): a request over the peer's
+    /// `MAX_CONCURRENT_STREAMS` fails with `REFUSED_STREAM` instead of
+    /// waiting for a stream to end. Off by default.
+    pub fn refuse_over_limit(&mut self, refuse: bool) -> &mut Self {
+        self.refuse_over_limit = refuse;
+        self
     }
 
     /// Opt into bounded receive arenas that are released after idle DATA.
@@ -1484,6 +1468,7 @@ where
                 answer_malformed: false,
                 nginx: None,
                 browser: builder.browser.map(|b| b.credit),
+                refuse_over_limit: builder.refuse_over_limit,
                 peer_sized_data_frames: builder.peer_sized_data_frames,
             },
         );

@@ -102,6 +102,8 @@ pub(crate) struct Config {
     pub nginx: Option<crate::server::Nginx>,
     /// XRAY PATCH (section 24): the browser a client sends its requests as.
     pub browser: Option<crate::BrowserCredit>,
+    /// XRAY PATCH (section 26): a request over the peer's limit fails.
+    pub refuse_over_limit: bool,
     pub peer_sized_data_frames: bool,
 }
 
@@ -173,6 +175,7 @@ where
                 stream_boost: config.stream_boost,
                 answer_malformed: config.answer_malformed || config.nginx.is_some(),
                 browser: config.browser,
+                refuse_over_limit: config.refuse_over_limit,
                 peer_sized_data_frames: config.peer_sized_data_frames,
             }
         }

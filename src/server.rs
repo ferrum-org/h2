@@ -1709,6 +1709,7 @@ where
                             answer_malformed: self.builder.answer_malformed,
                             nginx: self.builder.nginx,
                             browser: None,
+                            refuse_over_limit: false,
                             peer_sized_data_frames: self.builder.peer_sized_data_frames,
                         },
                     );

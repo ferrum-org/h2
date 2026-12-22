@@ -915,6 +915,10 @@ impl Prioritize {
         }
     }
 
+    pub fn pop_over_limit<'s>(&mut self, store: &'s mut Store) -> Option<store::Ptr<'s>> {
+        self.pending_open.pop(store)
+    }
+
     fn pop_pending_open<'s>(
         &mut self,
         store: &'s mut Store,
