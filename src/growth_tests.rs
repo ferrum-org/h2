@@ -257,7 +257,7 @@ async fn growing_client(io: DuplexStream, pool: &Arc<MemoryPool>) -> client::Sen
 async fn only_the_stream_that_is_read_grows_its_receive_window() {
     let (client, server) = link(Duration::from_millis(50));
     serve(server, None, 64 * MIB);
-    let sender = growing_client(client, &pool(16 * MIB)).await;
+    let sender = growing_client(client, &pool(32 * MIB)).await;
     let mut stopped = Vec::new();
     for _ in 0..127 {
         stopped.push(open(&sender).await);
@@ -279,7 +279,7 @@ async fn only_the_stream_that_is_read_grows_its_receive_window() {
 async fn eight_streams_grow_over_a_long_round_trip() {
     let (client, server) = link(Duration::from_millis(200));
     serve(server, None, 8 * MIB);
-    let sender = growing_client(client, &pool(16 * MIB)).await;
+    let sender = growing_client(client, &pool(32 * MIB)).await;
     let start = Instant::now();
     let mut readers = Vec::new();
     for _ in 0..8 {
@@ -301,7 +301,7 @@ async fn a_reader_in_bursts_grows_and_a_steady_slow_one_does_not() {
     for (pause, size, grows) in [(3000, 65_535, true), (400, 1, false)] {
         let (client, server) = link(Duration::from_millis(50));
         serve(server, None, 64 * MIB);
-        let sender = growing_client(client, &pool(16 * MIB)).await;
+        let sender = growing_client(client, &pool(32 * MIB)).await;
         let mut body = open(&sender).await;
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(pause)).await;
@@ -333,7 +333,7 @@ async fn quiet_streams_that_were_read_leave_the_pool_whole() {
 
 #[tokio::test(start_paused = true)]
 async fn a_full_pool_takes_growth_back_from_those_that_read_and_ends_with_its_holder() {
-    let shared = pool(2 * MIB);
+    let shared = pool(5 * MIB);
     let (client, server) = link(Duration::from_millis(50));
     serve(server, None, 64 * MIB);
     let sender = growing_client(client, &shared).await;
@@ -343,13 +343,12 @@ async fn a_full_pool_takes_growth_back_from_those_that_read_and_ends_with_its_ho
     read(&mut other, 16 * MIB).await;
     let held = unread(std::slice::from_mut(&mut stopped)).await[0];
     assert!(held > 2 * MIB, "{held}");
-    assert_eq!(shared.free(), 0);
     read(&mut other, 32 * MIB).await;
     let held = unread(std::slice::from_mut(&mut other)).await[0];
     assert!((1..=65_535).contains(&held), "{held}");
     drop((stopped, other));
     tokio::time::sleep(SETTLED).await;
-    assert_eq!(shared.free(), 2 * MIB);
+    assert_eq!(shared.free(), 5 * MIB);
 }
 
 const CONNECTION: usize = 4 * MIB;
@@ -366,108 +365,128 @@ async fn pooled_client(io: DuplexStream, pool: &Arc<MemoryPool>) -> client::Send
     sender
 }
 
+fn is_reset(result: Option<Result<Bytes, crate::Error>>) -> bool {
+    matches!(result, Some(Err(e)) if e.reason() == Some(crate::Reason::ENHANCE_YOUR_CALM))
+}
+
 #[tokio::test(start_paused = true)]
-async fn stopped_streams_hold_the_pool_and_a_window_a_connection_and_no_neighbour_before_that() {
-    let shared = pool(8 * MIB);
+async fn stopped_streams_never_fill_the_pool_nor_stop_a_neighbour() {
+    let shared = pool(16 * MIB);
     let mut connections = Vec::new();
     for _ in 0..3 {
         let (client, server) = link(Duration::from_millis(50));
         serve(server, None, 64 * MIB);
         let sender = pooled_client(client, &shared).await;
         let mut stopped = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..40 {
             stopped.push(open(&sender).await);
         }
         tokio::time::sleep(SETTLED).await;
+        assert!(shared.free() > 0);
+        read(&mut open(&sender).await, 16 * MIB).await;
         connections.push((sender, stopped));
     }
-    assert_eq!(shared.free(), 2 * MIB);
-    read(&mut open(&connections[0].0).await, 16 * MIB).await;
-
-    for (i, extra) in [(1, 40), (2, 40), (0, 4)] {
-        let (sender, stopped) = &mut connections[i];
-        for _ in 0..extra {
-            stopped.push(open(sender).await);
-        }
-        tokio::time::sleep(SETTLED).await;
+    let mut alone = Vec::new();
+    for (sender, stopped) in &mut connections {
+        read(&mut open(sender).await, 16 * MIB).await;
+        alone.push(unread(stopped).await.iter().sum::<usize>());
     }
-    let mut held = 0;
-    for (_, stopped) in &mut connections {
-        held += unread(stopped).await.iter().sum::<usize>();
+    assert!(alone[0] > 8 * MIB, "{alone:?}");
+    assert!(alone.iter().sum::<usize>() < 16 * MIB, "{alone:?}");
+    let mut reset = 0;
+    for body in &mut connections[0].1 {
+        reset += is_reset(body.data().await) as usize;
     }
-    assert!(held >= 8 * MIB, "{held}");
-    assert!(held <= 8 * MIB + 3 * CONNECTION, "{held}");
-    let (client, server) = link(Duration::from_millis(50));
-    serve(server, None, 64 * MIB);
-    let fresh = pooled_client(client, &shared).await;
-    read(&mut open(&fresh).await, 16 * MIB).await;
-
-    let mut waits = open(&connections[0].0).await;
-    let waiting = tokio::time::timeout(SETTLED, waits.data()).await;
-    assert!(waiting.is_err());
-    connections.truncate(1);
-    read(&mut waits, 16 * MIB).await;
-    drop((waits, connections, fresh));
+    assert!((1..40).contains(&reset), "{reset}");
+    drop(connections);
     tokio::time::sleep(SETTLED).await;
-    assert_eq!(shared.free(), 8 * MIB);
+    assert_eq!(shared.free(), 16 * MIB);
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_server_with_nginxs_connection_window_stops_reading_a_client_past_the_pool() {
-    let shared = pool(4 * MIB);
+async fn uploads_one_client_stopped_leave_another_its_growth() {
+    let shared = pool(32 * MIB);
+    let (client, server) = link(Duration::from_millis(50));
+    serve(server, None, 64 * MIB);
+    let greedy = growing_client(client, &shared).await;
+    let mut stopped = Vec::new();
+    for _ in 0..12 {
+        let mut body = open(&greedy).await;
+        read(&mut body, 16 * MIB).await;
+        stopped.push(body);
+        tokio::time::sleep(SETTLED).await;
+    }
+    let held: usize = unread(&mut stopped).await.iter().sum();
+    assert!(held > 16 * MIB && held <= 24 * MIB, "{held}");
+
+    let mut took = Vec::new();
+    for shared in [shared, pool(32 * MIB)] {
+        let (client, server) = link(Duration::from_millis(200));
+        serve(server, None, 64 * MIB);
+        let other = growing_client(client, &shared).await;
+        let start = Instant::now();
+        read(&mut open(&other).await, 48 * MIB).await;
+        took.push(start.elapsed());
+    }
+    assert!(took[0] < took[1] + Duration::from_millis(50), "{took:?}");
+}
+
+async fn echo(mut body: RecvStream, mut send: SendStream<Bytes>) {
+    while let Some(Ok(chunk)) = body.data().await {
+        let size = chunk.len();
+        send.reserve_capacity(size);
+        while send.capacity() < size {
+            if !matches!(
+                std::future::poll_fn(|cx| send.poll_capacity(cx)).await,
+                Some(Ok(_))
+            ) {
+                return;
+            }
+        }
+        send.send_data(chunk, false).unwrap();
+        body.flow_control().release_capacity(size).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn echoes_past_their_share_go_on_once_the_client_reads() {
+    const TUNNELS: usize = 12;
+    let shared = pool(64 * MIB);
     let (client, io) = link(Duration::from_millis(50));
     let given = shared.clone();
-    let (tx, mut accepted) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         let mut connection = server::Builder::new()
-            .initial_window_size(MIB as u32)
             .initial_connection_window_size(i32::MAX as u32)
             .receive_pool(&given)
             .handshake::<_, Bytes>(io)
             .await
             .unwrap();
-        while let Some(Ok((request, respond))) = connection.accept().await {
-            tx.send((request.into_body(), respond)).unwrap();
+        connection.grow_receive_windows(WindowGrowth {
+            stream: 4 << 20,
+            connection: i32::MAX as u32,
+        });
+        while let Some(Ok((request, mut respond))) = connection.accept().await {
+            let send = respond.send_response(http::Response::new(()), false);
+            tokio::spawn(echo(request.into_body(), send.unwrap()));
         }
     });
-    let (sender, connection) = client::handshake(client).await.unwrap();
-    tokio::spawn(connection);
-    let mut sending = Vec::new();
-    for _ in 0..32 {
+    let sender = xnet_client(client).await;
+    let mut echoes = tokio::task::JoinSet::new();
+    for _ in 0..TUNNELS {
         let mut sender = sender.clone().ready().await.unwrap();
-        let request = http::Request::post("http://example.test/")
-            .body(())
-            .unwrap();
-        let (response, send) = sender.send_request(request, false).unwrap();
-        sending.push((response, tokio::spawn(send_all(send, 2 * MIB, true))));
+        let request = http::Request::post("http://example.test/").body(());
+        let (response, send) = sender.send_request(request.unwrap(), false).unwrap();
+        echoes.spawn(async move {
+            tokio::spawn(send_all(send, 17 * MIB, false));
+            let mut body = response.await.unwrap().into_body();
+            read(&mut body, 4 * MIB).await;
+            tokio::time::sleep(SETTLED).await;
+            read(&mut body, 12 * MIB).await;
+        });
     }
     tokio::time::sleep(SETTLED).await;
-    let mut bodies = Vec::new();
-    while let Ok((body, respond)) = accepted.try_recv() {
-        bodies.push((body, respond));
+    assert!(shared.free() < 32 * MIB, "{}", shared.free());
+    while let Some(done) = echoes.join_next().await {
+        done.unwrap();
     }
-    let held: usize = (bodies.iter_mut())
-        .map(|(body, _)| body.flow_control().used_capacity())
-        .sum();
-    assert!(held > 4 * MIB, "{held}");
-    assert!(held <= 5 * MIB + 64 * KIB, "{held}");
-    let mut done = 0;
-    let mut readers = tokio::task::JoinSet::new();
-    let whole = |mut body: RecvStream| async move { read(&mut body, 2 * MIB).await };
-    for (body, _) in bodies {
-        readers.spawn(whole(body));
-    }
-    while done < 32 {
-        tokio::select! {
-            Some((body, _)) = accepted.recv() => {
-                readers.spawn(whole(body));
-            }
-            Some(read) = readers.join_next() => {
-                read.unwrap();
-                done += 1;
-            }
-        }
-    }
-    tokio::time::sleep(SETTLED).await;
-    assert_eq!(shared.free(), 4 * MIB);
 }

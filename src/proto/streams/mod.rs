@@ -87,7 +87,6 @@ pub struct Config {
     pub window_updates: crate::Refresh,
 
     pub receive_pool: Option<std::sync::Arc<crate::MemoryPool>>,
-    pub uncredited: WindowSize,
 
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     pub stream_boost: crate::proto::WindowSize,

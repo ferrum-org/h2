@@ -131,8 +131,6 @@ use std::{fmt, io};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::instrument::{Instrument, Instrumented};
 
-const UNCREDITED: u32 = 1 << 20;
-
 /// In progress HTTP/2 connection handshake future.
 ///
 /// This type implements `Future`, yielding a `Connection` instance once the
@@ -1194,10 +1192,10 @@ impl Builder {
         self
     }
 
-    /// XRAY PATCH (section 14): connection credit goes back as DATA arrives
-    /// while `pool` has room, so that a stream whose reader stopped does not
-    /// hold the others, and as the application releases it otherwise. Off by
-    /// default.
+    /// XRAY PATCH (section 14): connection credit goes back as DATA
+    /// arrives, so a stream whose reader stopped does not hold the others,
+    /// and `pool` bounds what all of them hold: a stream that goes past its
+    /// connection's share is reset. Off by default.
     pub fn receive_pool(&mut self, pool: &Arc<crate::MemoryPool>) -> &mut Self {
         self.receive_pool = Some(pool.clone());
         self
@@ -1725,7 +1723,6 @@ where
                             data_frame_budget: self.builder.data_frame_budget,
                             window_updates: self.builder.window_updates,
                             receive_pool: self.builder.receive_pool.take(),
-                            uncredited: UNCREDITED,
                             stream_boost: 0,
                             answer_malformed: self.builder.answer_malformed,
                             nginx: self.builder.nginx,

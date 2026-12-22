@@ -1,9 +1,8 @@
-use super::growth::Reader;
 use super::*;
 use crate::codec::UserError;
 use crate::frame::{PushPromiseHeaderError, Reason, DEFAULT_INITIAL_WINDOW_SIZE};
 use crate::proto;
-use crate::{MemoryPool, PoolWaiter};
+use crate::MemoryPool;
 
 use http::{HeaderMap, Request, Response};
 
@@ -61,8 +60,7 @@ pub(super) struct Recv {
     window_updates: crate::Refresh,
 
     pool: Option<Arc<MemoryPool>>,
-    waiter: Arc<PoolWaiter>,
-    uncredited: WindowSize,
+    held: usize,
 
     pub(super) growth: Option<crate::WindowGrowth>,
 
@@ -131,8 +129,7 @@ impl Recv {
             is_extended_connect_protocol_enabled: config.extended_connect_protocol_enabled,
             window_updates: config.window_updates,
             pool: config.receive_pool.clone(),
-            waiter: Default::default(),
-            uncredited: config.uncredited,
+            held: 0,
             growth: None,
             stream_boost: config.stream_boost,
             answer_malformed: config.answer_malformed,
@@ -541,7 +538,6 @@ impl Recv {
             self.in_flight_data,
             tokio::time::Instant::now(),
         );
-        self.check_short();
 
         if self
             .flow
@@ -554,45 +550,17 @@ impl Recv {
         }
     }
 
-    /// XRAY PATCH (section 14): while streams owe the connection credit
-    /// (they got past the limit, and what they hold since is not read),
-    /// see [`FlowControl::check_short`]. With a limit, what the connection
-    /// has in flight is what they owe.
-    fn check_short(&mut self) {
-        if self.pool.is_some() && self.in_flight_data > 0 {
-            self.flow.check_short(self.window_updates);
-        }
-    }
-
     fn pay(&mut self, read: WindowSize, task: &mut Option<Waker>) {
-        let stopped = self.in_flight_data >= self.uncredited;
-        self.release_connection_capacity(read.min(self.in_flight_data), task);
-        if stopped && self.in_flight_data < self.uncredited {
-            if let Some(task) = task.take() {
-                task.wake();
-            }
+        if self.pool.is_none() {
+            self.release_connection_capacity(read, task);
         }
     }
 
-    fn settle(&mut self) {
-        match &self.pool {
-            Some(pool) if pool.free() > 0 => {
-                self.release_connection_capacity(self.in_flight_data, &mut None)
-            }
-            _ => self.check_short(),
-        }
-    }
-
-    pub fn poll_receive(&mut self, cx: &Context<'_>) -> Poll<()> {
-        match &self.pool {
-            Some(pool) if self.in_flight_data > 0 => pool.wait(&self.waiter, cx.waker()),
-            _ => return Poll::Ready(()),
-        }
-        self.settle();
-        match self.in_flight_data < self.uncredited {
-            true => Poll::Ready(()),
-            false => Poll::Pending,
-        }
+    fn is_past_share(&self, stream: &Stream, sz: WindowSize) -> bool {
+        self.pool.as_ref().is_some_and(|pool| {
+            let holds = (stream.in_flight_recv_data + sz) as usize;
+            super::growth::is_past_share(pool.free(), self.held + sz as usize, holds)
+        })
     }
 
     /// Releases capacity back to the connection & stream
@@ -608,8 +576,6 @@ impl Recv {
             return Err(UserError::ReleaseCapacityTooBig);
         }
 
-        // XRAY PATCH (§14): the connection's part for what it did not get
-        // on receipt.
         self.pay(capacity, task);
 
         // Decrement in-flight data
@@ -620,7 +586,8 @@ impl Recv {
         let capacity = match (&self.growth, &self.pool) {
             (Some(growth), Some(pool)) if stream.state.is_recv_streaming() => {
                 let start = self.init_window_sz;
-                stream.recv_reader.credit(start, growth, pool, capacity)
+                let room = pool.free().saturating_sub(self.held);
+                stream.recv_reader.credit(start, growth, room, capacity)
             }
             _ => capacity,
         };
@@ -653,9 +620,10 @@ impl Recv {
         Ok(())
     }
 
-    fn hold(&self, stream: &mut Stream) {
+    fn hold(&mut self, stream: &mut Stream) {
         if let Some(pool) = &self.pool {
-            stream.recv_reader.hold(pool, stream.in_flight_recv_data);
+            let before = stream.recv_reader.hold(pool, stream.in_flight_recv_data);
+            self.held = self.held - before as usize + stream.in_flight_recv_data as usize;
         }
     }
 
@@ -869,6 +837,11 @@ impl Recv {
             return Err(Error::library_reset(stream.id, Reason::FLOW_CONTROL_ERROR));
         }
 
+        if self.is_past_share(stream, sz) {
+            tracing::debug!("recv_data; {:?} is past its share of memory", stream.id);
+            return Err(Error::library_reset(stream.id, Reason::ENHANCE_YOUR_CALM));
+        }
+
         // use payload len, padding doesn't count for content-length
         if stream.dec_content_length(frame.payload().len()).is_err() {
             proto_err!(stream:
@@ -914,7 +887,9 @@ impl Recv {
         // Track the data as in-flight
         stream.in_flight_recv_data += sz;
         self.hold(stream);
-        self.settle();
+        if self.pool.is_some() {
+            self.release_connection_capacity(sz, &mut None);
+        }
 
         // Auto-release padding overhead (pad_len field + padding bytes),
         // since the user only sees the data payload via `payload()`.
@@ -938,8 +913,12 @@ impl Recv {
         }
 
         let is_budgeted = !frame.is_end_stream();
+        let mut payload = frame.into_payload();
+        if self.pool.is_some() && stream.in_flight_recv_data > DEFAULT_INITIAL_WINDOW_SIZE {
+            payload = Bytes::copy_from_slice(&payload);
+        }
         let event = Event::Data(DataEvent {
-            payload: frame.into_payload(),
+            payload,
             is_budgeted,
         });
 
@@ -1141,7 +1120,6 @@ impl Recv {
                     .min(stream.in_flight_recv_data);
             }
         }
-        stream.recv_reader = Reader::default();
         // Release flow control capacity. Cases:
         // * User read data but hasn't released: buf=0, in_flight>0 -> release 0
         // * User released without reading: buf>0, in_flight=0 -> release 0
@@ -1150,6 +1128,7 @@ impl Recv {
             stream.in_flight_recv_data -= to_release;
             self.pay(to_release, task);
         }
+        self.hold(stream);
     }
 
     /// Get the max ID of streams we can receive.
@@ -1490,7 +1469,6 @@ mod tests {
             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
             window_updates: crate::Refresh::Half,
             receive_pool: None,
-            uncredited: 0,
             stream_boost: 0,
             answer_malformed: false,
             browser: None,
@@ -1523,7 +1501,6 @@ mod tests {
         assert!(stream.pending_recv.is_empty());
         assert_eq!(stream.in_flight_recv_data, 0);
         assert_eq!(recv.in_flight_data, 0);
-        // XRAY PATCH (§14): what the stream held and owed goes back.
         // The synthetic stream is not driven by a connection, so the test
         // must release its store entry before the unstable leak assertion.
         stream.unlink();

@@ -151,10 +151,6 @@ where
         Ok(())
     }
 
-    pub fn poll_receive(&self, cx: &Context<'_>) -> Poll<()> {
-        self.inner.lock().unwrap().actions.recv.poll_receive(cx)
-    }
-
     pub fn grow_receive_windows(&self, growth: crate::WindowGrowth) {
         self.inner.lock().unwrap().actions.recv.growth = Some(growth);
     }
@@ -740,10 +736,13 @@ impl Inner {
             // Any stream error after receiving a DATA frame means
             // we won't give the data to the user, and so they can't
             // release the capacity. We do it automatically.
-            if let Err(Error::Reset(..)) = res {
+            if let Err(Error::Reset(_, reason, _)) = res {
                 actions
                     .recv
                     .release_connection_capacity(sz as WindowSize, &mut None);
+                if reason == Reason::ENHANCE_YOUR_CALM {
+                    actions.recv.clear_recv_buffer(stream, &mut None, counts);
+                }
             }
             actions.reset_on_recv_stream_err_deferred(send_buffer, stream, counts, res)
         })

@@ -1,4 +1,5 @@
 use super::*;
+use crate::frame::DEFAULT_INITIAL_WINDOW_SIZE;
 use crate::{MemoryPool, WindowGrowth};
 use std::sync::Arc;
 use tokio::time::Instant;
@@ -9,6 +10,10 @@ const XNET_STREAM: WindowSize = 4 << 20;
 const XNET_CONNECTION: WindowSize = 1 << 30;
 const SHARE: usize = 16;
 const READ_WITHIN: Duration = Duration::from_secs(1);
+
+pub(super) fn is_past_share(free: usize, connection: usize, stream: usize) -> bool {
+    connection > 3 * free && stream > (free / SHARE).max(DEFAULT_INITIAL_WINDOW_SIZE as usize)
+}
 
 #[derive(Debug, Default)]
 pub(super) struct Reader {
@@ -53,22 +58,23 @@ impl Reader {
         &mut self,
         start: WindowSize,
         growth: &WindowGrowth,
-        pool: &MemoryPool,
+        room: usize,
         read: WindowSize,
     ) -> WindowSize {
         self.read(start, growth.stream, read);
-        let allowed = self.allowed(pool);
+        let allowed = room.min(self.grown as usize) as WindowSize;
         let credit = (read + allowed).saturating_sub(self.promised);
         self.promised = self.promised + credit - read;
         credit
     }
 
-    pub(super) fn hold(&mut self, pool: &Arc<MemoryPool>, bytes: WindowSize) {
-        if bytes != self.held {
-            pool.replace(self.held, bytes);
-            self.held = bytes;
+    pub(super) fn hold(&mut self, pool: &Arc<MemoryPool>, bytes: WindowSize) -> WindowSize {
+        let before = std::mem::replace(&mut self.held, bytes);
+        if bytes != before {
+            pool.replace(before, bytes);
             self.pool.get_or_insert_with(|| pool.clone());
         }
+        before
     }
 }
 

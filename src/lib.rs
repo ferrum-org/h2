@@ -186,13 +186,6 @@ pub struct WindowGrowth {
 pub struct MemoryPool {
     size: usize,
     used: std::sync::atomic::AtomicUsize,
-    waiting: std::sync::Mutex<Vec<std::sync::Arc<PoolWaiter>>>,
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct PoolWaiter {
-    waker: atomic_waker::AtomicWaker,
-    queued: std::sync::atomic::AtomicBool,
 }
 
 impl MemoryPool {
@@ -201,7 +194,6 @@ impl MemoryPool {
         std::sync::Arc::new(MemoryPool {
             size,
             used: Default::default(),
-            waiting: Default::default(),
         })
     }
 
@@ -212,21 +204,7 @@ impl MemoryPool {
 
     fn replace(&self, old: u32, new: u32) {
         let change = (new as usize).wrapping_sub(old as usize);
-        let before = self.used.fetch_add(change, SeqCst);
-        if before < self.size || before.wrapping_add(change) >= self.size {
-            return;
-        }
-        for waiter in std::mem::take(&mut *self.waiting.lock().unwrap()) {
-            waiter.queued.store(false, SeqCst);
-            waiter.waker.wake();
-        }
-    }
-
-    fn wait(&self, waiter: &std::sync::Arc<PoolWaiter>, waker: &std::task::Waker) {
-        waiter.waker.register(waker);
-        if !waiter.queued.swap(true, SeqCst) {
-            self.waiting.lock().unwrap().push(waiter.clone());
-        }
+        self.used.fetch_add(change, SeqCst);
     }
 }
 

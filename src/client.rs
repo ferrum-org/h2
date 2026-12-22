@@ -1206,10 +1206,10 @@ impl Builder {
         self
     }
 
-    /// XRAY PATCH (section 14): connection credit goes back as DATA arrives
-    /// while `pool` has room, so that a stream whose reader stopped does not
-    /// hold the others, and as the application releases it otherwise. Off by
-    /// default.
+    /// XRAY PATCH (section 14): connection credit goes back as DATA
+    /// arrives, so a stream whose reader stopped does not hold the others,
+    /// and `pool` bounds what all of them hold: a stream that goes past its
+    /// connection's share is reset. Off by default.
     pub fn receive_pool(&mut self, pool: &Arc<crate::MemoryPool>) -> &mut Self {
         self.receive_pool = Some(pool.clone());
         self
@@ -1443,7 +1443,6 @@ where
                 data_frame_budget: builder.data_frame_budget,
                 window_updates: builder.window_updates,
                 receive_pool: builder.receive_pool,
-                uncredited: u32::MAX,
                 stream_boost: builder.browser.map_or(0, |b| b.stream_boost),
                 answer_malformed: false,
                 nginx: None,

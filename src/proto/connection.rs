@@ -94,7 +94,6 @@ pub(crate) struct Config {
     pub data_frame_budget: DataFrameBudget,
     pub window_updates: crate::Refresh,
     pub receive_pool: Option<std::sync::Arc<crate::MemoryPool>>,
-    pub uncredited: WindowSize,
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     pub stream_boost: WindowSize,
     /// XRAY PATCH (section 24): [`crate::server::Builder::answer_malformed`].
@@ -172,7 +171,6 @@ where
                 data_frame_budget: config.data_frame_budget,
                 window_updates: config.window_updates,
                 receive_pool: config.receive_pool.clone(),
-                uncredited: config.uncredited,
                 stream_boost: config.stream_boost,
                 answer_malformed: config.answer_malformed || config.nginx.is_some(),
                 browser: config.browser,
@@ -440,7 +438,6 @@ where
                 );
             }
             ready!(self.poll_ready(cx))?;
-            ready!(self.inner.streams.poll_receive(cx));
 
             match self
                 .inner
