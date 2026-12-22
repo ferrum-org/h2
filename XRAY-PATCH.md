@@ -622,7 +622,30 @@ does the same, so it must tell its probes apart and drop a lost one.
   meant by then: the entry made to answer late DATA with STREAM_CLOSED.
 - Tests: `late_reset_tests`, `store::tests`.
 
-## 30. Receive windows out of one budget
+## 30. A request that never left is refused
+
+- A request waits in its stream's queue while the peer's
+  `MAX_CONCURRENT_STREAMS` holds it back or the connection is blocked on a
+  write. When the connection ended then, its error was the broken pipe of a
+  request the server may have served, so a client could not send it again.
+  Now it is `REFUSED_STREAM` (`Stream::is_unsent`, `Recv::refuse`).
+- After any GOAWAY such a request is not sent (RFC 9113 section 6.8), also
+  below its last stream ID: a graceful GOAWAY names 2^31-1 first, and h2 went
+  on opening the streams that waited. It fails with the peer's GOAWAY, as
+  the streams above the last ID do.
+- A client whose write fails first takes the frames already received
+  (`Connection::recv_rest`), then ends with the error. The peer's GOAWAY or
+  REFUSED_STREAM among them, or a whole response, was lost before.
+- `client::Builder::refuse_over_limit`, off by default: once all that can go
+  out has, a request still over the peer's `MAX_CONCURRENT_STREAMS` is refused
+  (`Send::pop_over_limit`). A client with a pool sends it on another
+  connection; in h2's queue it could wait behind tunnels that never end, or
+  that wait for this very request.
+- `SendStream::poll_request_sent`: a client whose body cannot be repeated
+  begins it once the request left.
+- Tests: `xray-transport` `h2::client`.
+
+## 31. Receive windows out of one budget
 
 - `proto/streams/budget.rs` holds the whole rule: `ReceiveBudget` (bytes,
   shared by the connections given it), `Account` (a connection's use of it)
@@ -655,29 +678,6 @@ does the same, so it must tell its probes apart and drop a lost one.
 - DATA behind 64 KiB of unread is copied into a buffer of its size: a frame
   left in the read buffer keeps 3 to 4 bytes of heap for each of its own.
 - Tests: `receive_budget_tests` (a link with a delay, in virtual time).
-
-## 26. A request that never left is refused
-
-- A request waits in its stream's queue while the peer's
-  `MAX_CONCURRENT_STREAMS` holds it back or the connection is blocked on a
-  write. When the connection ended then, its error was the broken pipe of a
-  request the server may have served, so a client could not send it again.
-  Now it is `REFUSED_STREAM` (`Stream::is_unsent`, `Recv::refuse`).
-- After any GOAWAY such a request is not sent (RFC 9113 section 6.8), also
-  below its last stream ID: a graceful GOAWAY names 2^31-1 first, and h2 went
-  on opening the streams that waited. It fails with the peer's GOAWAY, as
-  the streams above the last ID do.
-- A client whose write fails first takes the frames already received
-  (`Connection::recv_rest`), then ends with the error. The peer's GOAWAY or
-  REFUSED_STREAM among them, or a whole response, was lost before.
-- `client::Builder::refuse_over_limit`, off by default: once all that can go
-  out has, a request still over the peer's `MAX_CONCURRENT_STREAMS` is refused
-  (`Send::pop_over_limit`). A client with a pool sends it on another
-  connection; in h2's queue it could wait behind tunnels that never end, or
-  that wait for this very request.
-- `SendStream::poll_request_sent`: a client whose body cannot be repeated
-  begins it once the request left.
-- Tests: `xray-transport` `h2::client`.
 
 ## Build manifest
 
