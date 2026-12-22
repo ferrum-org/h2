@@ -538,13 +538,13 @@ impl FlowControl {
             .map_err(Into::into)
     }
 
-    /// XRAY PATCH (section 30): the window this stream's reader has earned,
+    /// XRAY PATCH (section 31): the window this stream's reader has earned,
     /// for [`Self::inherit_window`] of a stream that goes on for it.
     pub fn earned_window(&self) -> u32 {
         self.inner.earned_window()
     }
 
-    /// XRAY PATCH (section 30): the stream goes on for another whose reader
+    /// XRAY PATCH (section 31): the stream goes on for another whose reader
     /// earned `window`: it gets as much of it as the receive budget lends.
     pub fn inherit_window(&mut self, window: u32) {
         self.inner.inherit_window(window);

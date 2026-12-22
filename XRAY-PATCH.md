@@ -622,7 +622,7 @@ does the same, so it must tell its probes apart and drop a lost one.
   meant by then: the entry made to answer late DATA with STREAM_CLOSED.
 - Tests: `late_reset_tests`, `store::tests`.
 
-## 30. Receive windows out of one budget
+## 31. Receive windows out of one budget
 
 - `proto/streams/budget.rs` holds the whole rule: `ReceiveBudget` (bytes,
   shared by the connections given it), `Account` (a connection's use of it)

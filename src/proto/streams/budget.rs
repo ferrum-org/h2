@@ -7,7 +7,7 @@ use tokio::time::Instant;
 pub(super) const FREE: WindowSize = 64 << 10;
 const READ_WITHIN: Duration = Duration::from_secs(1);
 
-/// XRAY PATCH (section 30): memory for the DATA streams hold past their first
+/// XRAY PATCH (section 31): memory for the DATA streams hold past their first
 /// 64 KiB, shared by the connections given it.
 #[derive(Debug)]
 pub struct ReceiveBudget(Pool);

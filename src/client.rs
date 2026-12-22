@@ -1209,7 +1209,7 @@ impl Builder {
         self
     }
 
-    /// XRAY PATCH (section 30): connection credit goes back as DATA arrives,
+    /// XRAY PATCH (section 31): connection credit goes back as DATA arrives,
     /// so a stream whose reader stopped does not hold the others, for as long
     /// as `budget` has room for what the streams hold past 64 KiB each, and
     /// with the reads past that. Off by default.
@@ -1511,7 +1511,7 @@ where
         self.inner.set_target_window_size(size);
     }
 
-    /// XRAY PATCH (section 30): from now on the window of a stream whose
+    /// XRAY PATCH (section 31): from now on the window of a stream whose
     /// reader keeps up grows to `max`, by WINDOW_UPDATEs on that stream, with
     /// what the receive budget lends it.
     pub fn grow_receive_windows(&mut self, max: u32) {
