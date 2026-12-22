@@ -270,16 +270,9 @@ where
         // The order of these calls don't really matter too much
         ready!(self.inner.ping_pong.send_pending_pong(cx, &mut self.codec))?;
         ready!(self.inner.ping_pong.send_pending_ping(cx, &mut self.codec))?;
-        if self.inner.settings.is_synced() {
-            if let Some(size) = self.inner.streams.due_initial_window() {
-                let mut settings = frame::Settings::default();
-                settings.set_initial_window_size(Some(size));
-                self.inner
-                    .settings
-                    .send_settings(settings)
-                    .expect("settings are synced");
-            }
-        }
+        self.inner
+            .settings
+            .announce_initial_window(|| self.inner.streams.send_initial_window());
         ready!(self
             .inner
             .settings

@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 use tokio::time::Instant;
 
-pub(super) const FREE: WindowSize = 64 << 10;
+pub(super) const COPIED_PAST: WindowSize = 64 << 10;
+const CONNECTIONS: usize = 16;
+const LEAST: usize = 1 << 20;
 const READ_WITHIN: Duration = Duration::from_secs(1);
 
 /// XRAY PATCH (section 31): memory for the DATA streams hold past their first
@@ -57,6 +59,11 @@ impl Account {
         (3 * self.budget.free()).saturating_sub(self.used.load(SeqCst)) / 4
     }
 
+    pub(super) fn part(&self, most: WindowSize) -> u64 {
+        let part = (self.budget.free() + self.used.load(SeqCst)) / CONNECTIONS;
+        part.max(LEAST).min(most as usize) as u64
+    }
+
     fn take(&self, most: usize) -> WindowSize {
         let taken = self.budget.0.take(most);
         self.used.fetch_add(taken, SeqCst);
@@ -89,7 +96,7 @@ impl Loan {
     }
 
     pub(super) fn receive(&mut self, account: &Account, held: WindowSize) -> WindowSize {
-        let need = held.saturating_sub(FREE).saturating_sub(self.counted);
+        let need = held.saturating_sub(self.counted);
         if need == 0 {
             return 0;
         }
@@ -165,7 +172,7 @@ impl Loan {
     }
 
     fn settle(&mut self, held: WindowSize) {
-        let counted = self.growth.max(held.saturating_sub(FREE)).min(self.counted);
+        let counted = self.growth.max(held).min(self.counted);
         if let Some(account) = &self.account {
             account.give(self.counted - counted);
         }

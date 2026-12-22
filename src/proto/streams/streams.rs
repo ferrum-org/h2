@@ -170,9 +170,13 @@ where
         me.actions.recv.stalled_past(unread);
     }
 
-    pub fn due_initial_window(&self) -> Option<WindowSize> {
-        let me = self.inner.lock().unwrap();
-        me.actions.recv.due_initial_window()
+    pub fn send_initial_window(&self) -> Option<WindowSize> {
+        let mut me = self.inner.lock().unwrap();
+        let window = me.actions.recv.due_initial_window();
+        if window.is_some() {
+            me.actions.recv.initial_window_sent();
+        }
+        window
     }
 
     pub fn next_incoming(&mut self) -> Option<StreamRef<B>> {

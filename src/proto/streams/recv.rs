@@ -12,10 +12,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
-/// XRAY PATCH (section 31): how many times `stalled_past` a connection holds
-/// before its credit waits for the reads: its peer does not take the lowered
-/// window, or what it held under way has been in long since.
-const IGNORED_AT: u64 = 3;
+/// XRAY PATCH (section 31): what a peer may send past the credit it had when
+/// SETTINGS went out before it must have acknowledged them.
+const UNACKNOWLEDGED: u64 = 1 << 20;
 
 #[derive(Debug)]
 pub(super) struct Recv {
@@ -25,6 +24,8 @@ pub(super) struct Recv {
     full_init_window_sz: WindowSize,
 
     stalled_past: WindowSize,
+
+    unacknowledged: Option<u64>,
 
     /// Connection level flow control governing received data
     flow: FlowControl,
@@ -140,6 +141,7 @@ impl Recv {
             init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             full_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             stalled_past: 0,
+            unacknowledged: Some(u64::from(DEFAULT_INITIAL_WINDOW_SIZE) + UNACKNOWLEDGED),
             flow,
             in_flight_data: 0 as WindowSize,
             next_stream_id: Ok(next_stream_id.into()),
@@ -737,15 +739,17 @@ impl Recv {
     /// new streams while the connection holds more than `stalled_past`
     /// unread, the full one again once it holds less than a quarter of that.
     pub fn due_initial_window(&self) -> Option<WindowSize> {
-        if self.stalled_past == 0 {
-            return None;
+        let account = self.account.as_ref().filter(|_| self.stalled_past > 0)?;
+        let part = account.part(self.stalled_past);
+        match self.init_window_sz {
+            0 if self.unread < part / 4 => Some(self.full_init_window_sz),
+            0 => None,
+            _ => (self.unread > part).then_some(0),
         }
-        let lowered = self.init_window_sz == 0;
-        if !lowered && self.unread > u64::from(self.stalled_past) {
-            return Some(0);
-        }
-        (lowered && self.unread < u64::from(self.stalled_past / 4))
-            .then_some(self.full_init_window_sz)
+    }
+
+    pub fn initial_window_sent(&mut self) {
+        self.unacknowledged = Some(u64::from(self.flow.window_size()) + UNACKNOWLEDGED);
     }
 
     fn give_back(stream: &mut Stream) -> Result<(), proto::Error> {
@@ -857,6 +861,7 @@ impl Recv {
         settings: &frame::Settings,
         store: &mut Store,
     ) -> Result<(), proto::Error> {
+        self.unacknowledged = None;
         if let Some(val) = settings.is_extended_connect_protocol_enabled() {
             self.is_extended_connect_protocol_enabled = val;
         }
@@ -1043,9 +1048,7 @@ impl Recv {
         // Track the data as in-flight
         stream.in_flight_recv_data += sz;
         self.unread += sz as u64;
-        let ignored = u64::from(self.stalled_past) * IGNORED_AT;
         let owed = match &self.account {
-            Some(_) if ignored > 0 && self.unread > ignored => sz,
             Some(account) => {
                 let held = stream.in_flight_recv_data - stream.conn_owed;
                 stream.loan.receive(account, held)
@@ -1085,7 +1088,7 @@ impl Recv {
 
         let is_budgeted = !frame.is_end_stream();
         let mut payload = frame.into_payload();
-        if self.account.is_some() && stream.in_flight_recv_data > super::budget::FREE {
+        if self.account.is_some() && stream.in_flight_recv_data > super::budget::COPIED_PAST {
             payload = Bytes::copy_from_slice(&payload);
         }
         let event = Event::Data(DataEvent {
@@ -1124,6 +1127,13 @@ impl Recv {
                 sz,
             );
             return Err(Error::library_go_away(Reason::FLOW_CONTROL_ERROR));
+        }
+
+        if let Some(left) = &mut self.unacknowledged {
+            *left = left.saturating_sub(u64::from(sz));
+            if *left == 0 && self.stalled_past > 0 {
+                return Err(Error::library_go_away(Reason::SETTINGS_TIMEOUT));
+            }
         }
 
         // Update connection level flow control
