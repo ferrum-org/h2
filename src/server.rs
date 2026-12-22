@@ -1203,7 +1203,7 @@ impl Builder {
         self
     }
 
-    /// XRAY PATCH (section 26): a client with the windows of Go's x/net has
+    /// XRAY PATCH (section 28): a client with the windows of Go's x/net has
     /// at most 256 KiB sent and not credited per stream, 4 MiB if its reader
     /// keeps up, and `growth` past 256 KiB on all streams together. Other
     /// clients are not held. Off by default.
