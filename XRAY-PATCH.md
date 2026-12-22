@@ -654,6 +654,19 @@ does the same, so it must tell its probes apart and drop a lost one.
   counted twice.
 - DATA behind 64 KiB of unread is copied into a buffer of its size: a frame
   left in the read buffer keeps 3 to 4 bytes of heap for each of its own.
+- `server::Connection::hold_new_streams_past(unread)` (off by default) bounds
+  a client that opens a stream per piece of an upload nobody reads: each piece
+  fits the initial window, so stream windows alone stop nothing, and holding
+  back connection credit would stop the other streams too. Past `unread`
+  bytes unread on the connection SETTINGS lowers INITIAL_WINDOW_SIZE to 0; a
+  stream gets the window it would have had when it is read (`taken_back`,
+  given back by `poll_data`), so only streams nobody reads are left without
+  one. Below a quarter of `unread` the full value is announced again, and a
+  stream that already had its window back gives the raise up from what it
+  reads. An upload that is read never gets such a frame.
+- While the window is lowered, DATA past a stream's window is taken up to what
+  was lowered (`FlowControl::takes`): x/net takes a frame out of its window
+  before it writes it, and may acknowledge the SETTINGS in between.
 - Tests: `receive_budget_tests` (a link with a delay, in virtual time).
 
 ## Build manifest

@@ -381,3 +381,107 @@ async fn uploads_to_a_site_that_paused_go_on_from_where_they_stopped() {
         assert_eq!(budget.free(), size);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_stopped_upload_holds_no_more_than_its_connection_allows_whatever_its_posts() {
+    const HELD: usize = 16 * MIB;
+    for (window, connection) in [(START, (1 << 31) - 1), (MIB, MIB)] {
+        for size in [64 * KIB, 100 * KIB, 256 * KIB, 500 * KIB, 1_000_000] {
+            let (client, server) = link(ROUND_TRIP);
+            let budget = ReceiveBudget::new(256 * MIB);
+            let (accepted, mut streams) = mpsc::unbounded_channel::<Accepted>();
+            tokio::spawn({
+                let budget = budget.clone();
+                async move {
+                    let mut connection = server::Builder::new()
+                        .initial_window_size(window as u32)
+                        .initial_connection_window_size(connection as u32)
+                        .max_concurrent_streams(1000)
+                        .receive_budget(&budget)
+                        .handshake::<_, Bytes>(server)
+                        .await
+                        .unwrap();
+                    connection.grow_receive_windows(MAX as u32);
+                    connection.hold_new_streams_past(HELD as u32);
+                    while let Some(Ok(stream)) = connection.accept().await {
+                        let _ = accepted.send(stream);
+                    }
+                }
+            });
+            let sender = dial(client, None).await;
+            let posts = 48 * MIB / size;
+            let stopped = tokio::spawn({
+                let sender = sender.clone();
+                async move {
+                    let mut responses = Vec::new();
+                    for _ in 0..posts {
+                        let (response, mut send) = post(&sender).await;
+                        assert!(write(&mut send, vec![0; size].into()).await);
+                        send.send_data(Bytes::new(), true).unwrap();
+                        responses.push(response);
+                    }
+                    for response in responses {
+                        response.await.unwrap();
+                    }
+                }
+            });
+            let mut bodies = Vec::new();
+            while let Ok(Some(stream)) =
+                tokio::time::timeout(Duration::from_secs(5), streams.recv()).await
+            {
+                bodies.push(stream);
+            }
+            let held = 256 * MIB - budget.free();
+            assert!(held <= HELD + 2 * MIB, "{size} at {window}: {held}");
+
+            let began = Instant::now();
+            for _ in 0..8 {
+                let (response, mut send) = post(&sender).await;
+                let writer = tokio::spawn(async move {
+                    assert!(write(&mut send, vec![0; size].into()).await);
+                    send.send_data(Bytes::new(), true).unwrap();
+                });
+                let (request, mut respond) = next(&mut streams).await;
+                let mut body = request.into_body();
+                assert_eq!(drain(&mut body).await, size);
+                respond
+                    .send_response(http::Response::new(()), true)
+                    .unwrap();
+                writer.await.unwrap();
+                response.await.unwrap();
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(8),
+                "{size} at {window}"
+            );
+
+            let mut got = 0;
+            let mut bodies = bodies.into_iter();
+            for _ in 0..posts {
+                let (request, mut respond) = match bodies.next() {
+                    Some(stream) => stream,
+                    None => next(&mut streams).await,
+                };
+                got += drain(&mut request.into_body()).await;
+                respond
+                    .send_response(http::Response::new(()), true)
+                    .unwrap();
+            }
+            assert_eq!(got, posts * size);
+            stopped.await.unwrap();
+            drop(sender);
+            tokio::time::sleep(SETTLED).await;
+            assert_eq!(budget.free(), 256 * MIB);
+        }
+    }
+}
+
+async fn drain(body: &mut RecvStream) -> usize {
+    let mut got = 0;
+    while let Some(data) = body.data().await {
+        let n = data.unwrap().len();
+        got += n;
+        body.flow_control().release_capacity(n).unwrap();
+    }
+    got
+}

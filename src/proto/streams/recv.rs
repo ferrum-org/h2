@@ -17,6 +17,10 @@ pub(super) struct Recv {
     /// Initial window size of remote initiated streams
     init_window_sz: WindowSize,
 
+    full_init_window_sz: WindowSize,
+
+    stalled_past: WindowSize,
+
     /// Connection level flow control governing received data
     flow: FlowControl,
 
@@ -129,6 +133,8 @@ impl Recv {
 
         Recv {
             init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
+            full_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
+            stalled_past: 0,
             flow,
             in_flight_data: 0 as WindowSize,
             next_stream_id: Ok(next_stream_id.into()),
@@ -210,6 +216,7 @@ impl Recv {
         // out of `ReservedRemote`. As a result, `recv_open` reports each of them
         // as initial. Only account for the stream once.
         if is_initial {
+            stream.taken_back = i64::from(self.full_init_window_sz - self.init_window_sz);
             if frame.stream_id() > self.last_processed_id {
                 self.last_processed_id = frame.stream_id();
             }
@@ -608,11 +615,14 @@ impl Recv {
         let capacity = match self.account.as_ref() {
             Some(account) if stream.state.is_recv_streaming() => {
                 let held = stream.in_flight_recv_data - stream.conn_owed;
-                (stream.loan).release(account, self.init_window_sz, capacity, held)
+                (stream.loan).release(account, self.full_init_window_sz, capacity, held)
             }
             _ => self.resize_window(capacity, stream),
         };
         self.settle(stream);
+        let extra = i64::from(capacity).min(-stream.taken_back).max(0);
+        stream.taken_back += extra;
+        let capacity = capacity - extra as WindowSize;
         let _res = stream.recv_flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
         let in_flight = stream.in_flight_recv_data;
@@ -633,6 +643,11 @@ impl Recv {
             // Queue the stream for sending the WINDOW_UPDATE frame.
             self.pending_window_updates.push(stream);
 
+            if let Some(task) = task.take() {
+                task.wake();
+            }
+        }
+        if self.due_initial_window().is_some() {
             if let Some(task) = task.take() {
                 task.wake();
             }
@@ -687,7 +702,9 @@ impl Recv {
         if !stream.is_recv || !stream.state.is_recv_streaming() {
             return;
         }
-        let credit = stream.loan.inherit(account, self.init_window_sz, window);
+        let credit = stream
+            .loan
+            .inherit(account, self.full_init_window_sz, window);
         let _res = stream.recv_flow.assign_capacity(credit);
         debug_assert!(_res.is_ok());
         self.queue_window_update(stream, task);
@@ -704,7 +721,33 @@ impl Recv {
     }
 
     pub fn earned_window(&self, stream: &Stream) -> WindowSize {
-        self.init_window_sz + stream.loan.earned()
+        self.full_init_window_sz + stream.loan.earned()
+    }
+
+    pub fn stalled_past(&mut self, unread: WindowSize) {
+        self.stalled_past = unread;
+    }
+
+    /// XRAY PATCH (section 31): the INITIAL_WINDOW_SIZE to announce: none for
+    /// new streams while the connection holds more than `stalled_past`
+    /// unread, the full one again once it holds less than a quarter of that.
+    pub fn due_initial_window(&self) -> Option<WindowSize> {
+        if self.stalled_past == 0 {
+            return None;
+        }
+        let lowered = self.init_window_sz == 0;
+        if !lowered && self.unread > u64::from(self.stalled_past) {
+            return Some(0);
+        }
+        (lowered && self.unread < u64::from(self.stalled_past / 4))
+            .then_some(self.full_init_window_sz)
+    }
+
+    fn give_back(stream: &mut Stream) -> Result<(), proto::Error> {
+        let credit = std::mem::take(&mut stream.taken_back) as WindowSize;
+        (stream.recv_flow)
+            .assign_capacity(credit)
+            .map_err(proto::Error::library_go_away)
     }
 
     fn queue_window_update(&mut self, stream: &mut store::Ptr, task: &mut Option<Waker>) {
@@ -816,6 +859,10 @@ impl Recv {
         if let Some(target) = settings.initial_window_size() {
             let old_sz = self.init_window_sz;
             self.init_window_sz = target;
+            let held = self.stalled_past > 0 && (target == 0 || old_sz == 0);
+            if target > 0 {
+                self.full_init_window_sz = target;
+            }
 
             tracing::trace!("update_initial_window_size; new={}; old={}", target, old_sz,);
 
@@ -846,6 +893,13 @@ impl Recv {
                             .recv_flow
                             .dec_recv_window(dec)
                             .map_err(proto::Error::library_go_away)?;
+                        if held {
+                            stream.taken_back += i64::from(dec);
+                        }
+                        if held && stream.recv_task.is_some() {
+                            Self::give_back(&mut stream)?;
+                            self.pending_window_updates.push(&mut stream);
+                        }
                         Ok::<_, proto::Error>(())
                     })?;
                 }
@@ -864,6 +918,9 @@ impl Recv {
                             .recv_flow
                             .assign_capacity(inc)
                             .map_err(proto::Error::library_go_away)?;
+                        if held {
+                            stream.taken_back -= i64::from(inc);
+                        }
                         Ok::<_, proto::Error>(())
                     })?;
                 }
@@ -923,7 +980,8 @@ impl Recv {
         // on the stream.
         self.consume_connection_window(sz)?;
 
-        if stream.recv_flow.window_size() < sz {
+        let taken_back = self.full_init_window_sz - self.init_window_sz;
+        if !stream.recv_flow.takes(sz, taken_back) {
             // http://httpwg.org/specs/rfc7540.html#WINDOW_UPDATE
             // > A receiver MAY respond with a stream error (Section 5.4.2) or
             // > connection error (Section 5.4.1) of type FLOW_CONTROL_ERROR if
@@ -1503,8 +1561,13 @@ impl Recv {
     pub fn poll_data(
         &mut self,
         cx: &Context,
-        stream: &mut Stream,
+        stream: &mut store::Ptr,
+        task: &mut Option<Waker>,
     ) -> Poll<Option<Result<DataEvent, proto::Error>>> {
+        if stream.taken_back > 0 && stream.state.is_recv_streaming() {
+            Self::give_back(stream)?;
+            self.queue_window_update(stream, task);
+        }
         match stream.pending_recv.pop_front(&mut self.buffer) {
             Some(Event::Data(data)) => Poll::Ready(Some(Ok(data))),
             Some(event) => {

@@ -548,6 +548,13 @@ where
         self.connection.grow_receive_windows(max);
     }
 
+    /// XRAY PATCH (section 31): from now on, while the connection holds more
+    /// than `unread` bytes unread, `INITIAL_WINDOW_SIZE` is 0 and a stream
+    /// gets its window once it is read.
+    pub fn hold_new_streams_past(&mut self, unread: u32) {
+        self.connection.hold_new_streams_past(unread);
+    }
+
     /// Set a new `INITIAL_WINDOW_SIZE` setting (in octets) for stream-level
     /// flow control for received data.
     ///
