@@ -74,6 +74,10 @@ pub(super) struct VacantEntry<'a> {
 
 pub(super) trait Resolve {
     fn resolve(&mut self, key: Key) -> Ptr<'_>;
+
+    fn holds(&self, _key: Key) -> bool {
+        false
+    }
 }
 
 // ===== impl Store =====
@@ -406,7 +410,10 @@ impl<'a> Ptr<'a> {
     /// Remove the stream from the store
     pub fn remove(self) -> StreamId {
         // The stream must have been unlinked before this point
-        debug_assert!(!self.store.ids.contains_key(&self.key.stream_id));
+        debug_assert_ne!(
+            self.store.ids.get(&self.key.stream_id),
+            Some(&self.key.index)
+        );
 
         // Remove the stream state
         let stream = self.store.slab.remove(self.key.index.0 as usize);
@@ -420,11 +427,17 @@ impl<'a> Ptr<'a> {
     /// concerned.
     pub fn unlink(&mut self) {
         let id = self.key.stream_id;
-        self.store.ids.swap_remove(&id);
+        if self.store.ids.get(&id) == Some(&self.key.index) {
+            self.store.ids.swap_remove(&id);
+        }
     }
 }
 
 impl<'a> Resolve for Ptr<'a> {
+    fn holds(&self, key: Key) -> bool {
+        self.key == key
+    }
+
     fn resolve(&mut self, key: Key) -> Ptr<'_> {
         Ptr {
             key,
@@ -475,5 +488,24 @@ impl<'a> VacantEntry<'a> {
         self.ids.insert(index);
 
         Key { index, stream_id }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_forgotten_stream_does_not_take_a_later_one_of_its_number_along() {
+        let mut store = Store::new();
+        let id = StreamId::from(1);
+        let old = store.insert(id, Stream::new(id, 0, 0)).key();
+        store.resolve(old).unlink();
+        let new = store.insert(id, Stream::new(id, 0, 0)).key();
+        store.resolve(old).unlink();
+        store.resolve(old).remove();
+        assert_eq!(store.find_mut(&id).map(|stream| stream.key()), Some(new));
+        store.resolve(new).unlink();
+        store.resolve(new).remove();
     }
 }
