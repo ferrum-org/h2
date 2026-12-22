@@ -165,6 +165,16 @@ where
         }
     }
 
+    pub fn stalled_past(&self, unread: WindowSize) {
+        let mut me = self.inner.lock().unwrap();
+        me.actions.recv.stalled_past(unread);
+    }
+
+    pub fn due_initial_window(&self) -> Option<WindowSize> {
+        let me = self.inner.lock().unwrap();
+        me.actions.recv.due_initial_window()
+    }
+
     pub fn next_incoming(&mut self) -> Option<StreamRef<B>> {
         let mut me = self.inner.lock().unwrap();
         let me = &mut *me;
@@ -1661,7 +1671,7 @@ impl OpaqueStreamRef {
 
         me.actions
             .recv
-            .poll_data(cx, &mut stream)
+            .poll_data(cx, &mut stream, &mut me.actions.task)
             .map(|result| match result {
                 Some(Ok(data)) => {
                     if data.is_budgeted {

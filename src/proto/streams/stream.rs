@@ -99,6 +99,10 @@ pub(super) struct Stream {
     /// credit went back for only once it is read.
     pub conn_owed: WindowSize,
 
+    /// XRAY PATCH (section 31): what lowering INITIAL_WINDOW_SIZE took from
+    /// this stream's window; negative when raising it again gave too much.
+    pub taken_back: i64,
+
     /// XRAY PATCH (§18): window above the initial one, borrowed from the pool.
     pub recv_growth: WindowSize,
 
@@ -206,6 +210,7 @@ impl Stream {
             in_flight_recv_data: 0,
             loan: Loan::default(),
             conn_owed: 0,
+            taken_back: 0,
             recv_growth: 0,
             next_window_update: None,
             is_pending_window_update: false,

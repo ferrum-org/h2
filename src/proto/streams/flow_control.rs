@@ -144,6 +144,13 @@ impl FlowControl {
         self.last_credit = Some(now);
     }
 
+    /// XRAY PATCH (section 31): whether `sz` fits the window and what a lowered
+    /// INITIAL_WINDOW_SIZE took back from it: x/net takes a DATA frame out of
+    /// its window before it writes it, and may acknowledge the SETTINGS between.
+    pub fn takes(&self, sz: WindowSize, taken_back: WindowSize) -> bool {
+        i64::from(self.window_size.0) + i64::from(taken_back) >= i64::from(sz)
+    }
+
     /// Returns the window size as known by the peer
     pub fn window_size(&self) -> WindowSize {
         self.window_size.as_size()
