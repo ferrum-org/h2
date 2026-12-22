@@ -870,6 +870,10 @@ impl Prioritize {
                         stream: stream.key(),
                     }))
                 }
+                Some(Frame::Headers(head)) => {
+                    stream.notify_open();
+                    Frame::Headers(head)
+                }
                 Some(Frame::PushPromise(pp)) => {
                     let mut pushed = stream.store_mut().find_mut(&pp.promised_id()).unwrap();
                     pushed.is_pending_push = false;
@@ -931,6 +935,10 @@ impl Prioritize {
 
             return Some(frame);
         }
+    }
+
+    pub fn pop_over_limit<'s>(&mut self, store: &'s mut Store) -> Option<store::Ptr<'s>> {
+        self.pending_open.pop(store)
     }
 
     fn pop_pending_open<'s>(

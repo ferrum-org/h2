@@ -381,13 +381,22 @@ impl Stream {
         }
     }
 
-    pub fn notify_send(&mut self) {
+    pub fn notify_open(&mut self) {
         if let Some(task) = self.pending_open_task.take() {
             task.wake();
         }
+    }
+
+    pub fn notify_send(&mut self) {
+        self.notify_open();
         if let Some(task) = self.send_task.take() {
             task.wake();
         }
+    }
+
+    /// XRAY PATCH (section 26): the request is still in the stream's queue.
+    pub fn is_unsent<B>(&self, buffer: &Buffer<Frame<B>>) -> bool {
+        matches!(self.pending_send.front(buffer), Some(Frame::Headers(head)) if head.pseudo().method.is_some())
     }
 
     pub fn wait_open(&mut self, cx: &Context) {

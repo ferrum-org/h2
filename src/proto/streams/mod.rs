@@ -102,6 +102,8 @@ pub struct Config {
 
     /// XRAY PATCH (section 24): the browser a client sends its requests as.
     pub browser: Option<crate::BrowserCredit>,
+    /// XRAY PATCH (section 26): a request over the peer's limit fails.
+    pub refuse_over_limit: bool,
 
     /// XRAY PATCH: DATA frames up to the peer's `SETTINGS_MAX_FRAME_SIZE`
     /// instead of one TLS record (§8).

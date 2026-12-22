@@ -372,6 +372,13 @@ impl<B: Buf> SendStream<B> {
         self.inner.poll_reset(cx, proto::PollReset::Streaming)
     }
 
+    /// XRAY PATCH (section 26): ready once the request's HEADERS went to the
+    /// connection's write buffer, or with the error that ended the stream.
+    /// A request that never went there fails with `REFUSED_STREAM`.
+    pub fn poll_request_sent(&mut self, cx: &mut Context) -> Poll<Result<(), crate::Error>> {
+        self.inner.poll_request_sent(cx)
+    }
+
     /// Returns the stream ID of this `SendStream`.
     ///
     /// # Panics
