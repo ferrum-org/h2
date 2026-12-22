@@ -293,6 +293,19 @@ where
         me.actions.recv.apply_local_settings(frame, &mut me.store)
     }
 
+    pub(crate) fn raise_initial_window(&mut self, sent: &frame::Settings) -> Result<(), Error> {
+        let mut me = self.inner.lock().unwrap();
+        let me = &mut *me;
+
+        let now = me.actions.recv.init_window_sz();
+        let Some(raised) = sent.initial_window_size().filter(|&size| size > now) else {
+            return Ok(());
+        };
+        let mut window = frame::Settings::default();
+        window.set_initial_window_size(Some(raised));
+        me.actions.recv.apply_local_settings(&window, &mut me.store)
+    }
+
     pub fn send_request(
         &mut self,
         mut request: Request<()>,
