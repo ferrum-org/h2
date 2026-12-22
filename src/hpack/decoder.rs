@@ -69,6 +69,16 @@ impl Default for NginxBlock {
     }
 }
 
+fn nginx_method(method: &str) -> bool {
+    let known = |c: u8| c.is_ascii_uppercase() || c == b'_' || c == b'-';
+    !method.is_empty() && method.bytes().all(known)
+}
+
+fn nginx_scheme(scheme: &str) -> bool {
+    let inner = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.');
+    scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.bytes().all(inner)
+}
+
 enum Representation {
     /// Indexed header field representation
     ///
@@ -389,15 +399,15 @@ impl Decoder {
                 value: http::HeaderValue::from_static(""),
             }
         });
-        let (bit, value) = match &entry {
+        let (bit, valid) = match &entry {
             Header::Field { .. } => return Ok(entry),
-            Header::Method(method) => (1, method.as_str()),
-            Header::Scheme(scheme) => (2, scheme.as_str()),
-            Header::Path(path) => (4, path.as_str()),
-            Header::Authority(authority) => (8, authority.as_str()),
-            Header::Protocol(_) | Header::Status(_) => (0, ""),
+            Header::Method(method) => (1, nginx_method(method.as_str())),
+            Header::Scheme(scheme) => (2, nginx_scheme(scheme.as_str())),
+            Header::Path(path) => (4, path.as_str().starts_with('/')),
+            Header::Authority(authority) => (8, !authority.as_str().is_empty()),
+            Header::Protocol(_) | Header::Status(_) => (0, false),
         };
-        if value.is_empty() || self.block.pseudo & bit != 0 {
+        if !valid || self.block.pseudo & bit != 0 {
             self.fail();
         }
         self.block.pseudo |= bit;
