@@ -345,8 +345,9 @@ where
         }
 
         // Convert the message
-        let headers =
+        let mut headers =
             client::Peer::convert_send_message(stream_id, request, protocol, end_of_stream)?;
+        headers.set_beside_others(me.counts.has_streams());
 
         let mut stream = me.store.insert(stream.id, stream);
 

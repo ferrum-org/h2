@@ -529,6 +529,17 @@ does the same, so it must tell its probes apart and drop a lost one.
   PRIORITY) with an exclusive dependency on stream 0 and weight 256 on its
   request HEADERS; a client without it does not look like Chrome. Go's
   x/net never sends it.
+- `priority: u=N` in a request (`Headers::request_priority`) gives it Chrome's
+  weight for that urgency (256, 220, 183, 147, 110, 74 for 0 to 5; Chrome has
+  nothing below 5), as Xray does since v26.12.22; the builder's weight is for
+  requests without one. A CONNECT of Chrome 155 to 160 has none and weighs
+  147.
+- `proto/streams/streams.rs` (`send_request`, `set_beside_others`): beside
+  other open streams the dependency is not exclusive, as in Xray: an exclusive
+  one puts all of them under the new stream, and a server that still follows
+  RFC 7540 would starve older tunnels. Chrome names an open stream as the
+  parent there; this patch does not.
+- Tests: `headers_priority_tests`.
 
 ## 27. A stream reset after its connection is forgotten
 

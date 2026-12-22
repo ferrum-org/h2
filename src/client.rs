@@ -1243,7 +1243,9 @@ impl Builder {
 
     /// XRAY PATCH: every request HEADERS frame gets the PRIORITY flag and
     /// this stream dependency (RFC 9113 6.2; `weight` 1..=256), as browsers
-    /// send. None by default.
+    /// send. A `priority: u=N` field gives the request Chrome's weight for
+    /// that urgency instead, and `exclusive` holds only while no other
+    /// stream is open. None by default.
     ///
     /// # Panics
     ///
@@ -1518,7 +1520,9 @@ where
     /// again changes `max_window` for later growth.
     pub fn set_stream_window_growth(&mut self, pool: &'static AtomicUsize, max_window: u32) {
         assert!(max_window <= proto::MAX_WINDOW_SIZE);
-        self.inner.streams().set_stream_window_growth(pool, max_window);
+        self.inner
+            .streams()
+            .set_stream_window_growth(pool, max_window);
     }
 
     /// Set a new `INITIAL_WINDOW_SIZE` setting (in octets) for stream-level

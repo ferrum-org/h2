@@ -132,6 +132,8 @@ pub mod server;
 mod share;
 
 #[cfg(test)]
+mod headers_priority_tests;
+#[cfg(test)]
 mod late_reset_tests;
 
 #[cfg(fuzzing)]

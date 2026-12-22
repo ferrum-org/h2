@@ -27,6 +27,9 @@ pub struct Headers {
     /// The stream dependency information, if any.
     stream_dep: Option<StreamDependency>,
 
+    /// XRAY PATCH: other streams were open when this request was made.
+    beside_others: bool,
+
     /// The header block fragment
     header_block: HeaderBlock,
 
@@ -136,6 +139,7 @@ impl Headers {
         Headers {
             stream_id,
             stream_dep: None,
+            beside_others: false,
             header_block: HeaderBlock {
                 field_size: calculate_headermap_size(&fields),
                 fields,
@@ -153,6 +157,7 @@ impl Headers {
         Headers {
             stream_id,
             stream_dep: None,
+            beside_others: false,
             header_block: HeaderBlock {
                 field_size: calculate_headermap_size(&fields),
                 fields,
@@ -218,6 +223,7 @@ impl Headers {
         let headers = Headers {
             stream_id: head.stream_id(),
             stream_dep,
+            beside_others: false,
             header_block: HeaderBlock {
                 fields: HeaderMap::new(),
                 field_size: 0,
@@ -301,7 +307,8 @@ impl Headers {
         let mut flags = self.flags;
         let priority = encoder
             .headers_priority
-            .filter(|_| self.header_block.pseudo.method.is_some());
+            .filter(|_| self.header_block.pseudo.method.is_some())
+            .map(|block| self.request_priority(block));
         if priority.is_some() {
             flags.0 |= PRIORITY;
         }
@@ -318,11 +325,33 @@ impl Headers {
             })
     }
 
+    pub(crate) fn set_beside_others(&mut self, beside_others: bool) {
+        self.beside_others = beside_others;
+    }
+
+    fn request_priority(&self, mut block: [u8; 5]) -> [u8; 5] {
+        if self.beside_others {
+            block[0] &= 0x7f;
+        }
+        if let Some(urgency) = urgency(&self.header_block.fields) {
+            block[4] = (2559 * (7 - urgency.min(5)) / 70) as u8;
+        }
+        block
+    }
+
     /// XRAY PATCH: the header block alone, as [`Self::encode`] writes it
     /// ([`crate::first_response_block`]).
     pub(crate) fn header_block(self, encoder: &mut hpack::Encoder) -> BytesMut {
         self.header_block.into_encoding(encoder).hpack
     }
+}
+
+fn urgency(fields: &HeaderMap) -> Option<u32> {
+    let priority = fields.get("priority")?.to_str().ok()?;
+    let urgency = priority
+        .split(',')
+        .find_map(|member| member.trim().strip_prefix("u="))?;
+    urgency.parse().ok().filter(|urgency| *urgency <= 7)
 }
 
 impl<T> From<Headers> for Frame<T> {
