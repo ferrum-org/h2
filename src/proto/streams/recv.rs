@@ -1,3 +1,4 @@
+use super::budget::Account;
 use super::*;
 use crate::codec::UserError;
 use crate::frame::{PushPromiseHeaderError, Reason, DEFAULT_INITIAL_WINDOW_SIZE};
@@ -75,6 +76,8 @@ pub(super) struct Recv {
     /// stream may grow to. `None`: windows stay at the initial size.
     pub(super) window_growth: Option<(&'static AtomicUsize, WindowSize)>,
 
+    pub(super) account: Option<Account>,
+
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     stream_boost: WindowSize,
 
@@ -143,6 +146,7 @@ impl Recv {
             connection_window_on_receive: config.connection_window_on_receive,
             unread: 0,
             window_growth: None,
+            account: config.receive_budget.clone().map(Account::new),
             stream_boost: config.stream_boost,
             answer_malformed: config.answer_malformed,
         }
@@ -568,7 +572,8 @@ impl Recv {
     /// see [`FlowControl::check_short`]. With a limit, what the connection
     /// has in flight is what they owe.
     fn check_short(&mut self) {
-        if self.connection_window_on_receive > 0 && self.in_flight_data > 0 {
+        let on_receive = self.connection_window_on_receive > 0 || self.account.is_some();
+        if on_receive && self.in_flight_data > 0 {
             self.flow.check_short(self.window_updates);
         }
     }
@@ -600,7 +605,14 @@ impl Recv {
 
         // Assign capacity to stream
         // TODO: proper error handling
-        let capacity = self.resize_window(capacity, stream);
+        let capacity = match self.account.as_ref() {
+            Some(account) if stream.state.is_recv_streaming() => {
+                let held = stream.in_flight_recv_data - stream.conn_owed;
+                (stream.loan).release(account, self.init_window_sz, capacity, held)
+            }
+            _ => self.resize_window(capacity, stream),
+        };
+        self.settle(stream);
         let _res = stream.recv_flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
         let in_flight = stream.in_flight_recv_data;
@@ -655,6 +667,59 @@ impl Recv {
         released + got
     }
 
+    fn settle(&self, stream: &mut Stream) {
+        if !stream.is_recv || !stream.state.is_recv_streaming() {
+            stream
+                .loan
+                .close(stream.in_flight_recv_data - stream.conn_owed);
+        }
+    }
+
+    pub fn inherit_window(
+        &mut self,
+        window: WindowSize,
+        stream: &mut store::Ptr,
+        task: &mut Option<Waker>,
+    ) {
+        let Some(account) = &self.account else {
+            return;
+        };
+        if !stream.is_recv || !stream.state.is_recv_streaming() {
+            return;
+        }
+        let credit = stream.loan.inherit(account, self.init_window_sz, window);
+        let _res = stream.recv_flow.assign_capacity(credit);
+        debug_assert!(_res.is_ok());
+        self.queue_window_update(stream, task);
+    }
+
+    pub fn wider_connection_window(&self, growth: WindowSize) -> Option<WindowSize> {
+        let max = self.account.as_ref().map(Account::max)?;
+        let window = self
+            .flow
+            .available()
+            .as_size()
+            .saturating_add(self.in_flight_data);
+        (growth > 0 && window < max).then_some(max)
+    }
+
+    pub fn earned_window(&self, stream: &Stream) -> WindowSize {
+        self.init_window_sz + stream.loan.earned()
+    }
+
+    fn queue_window_update(&mut self, stream: &mut store::Ptr, task: &mut Option<Waker>) {
+        let in_flight = stream.in_flight_recv_data;
+        if (stream.recv_flow)
+            .unclaimed_capacity(self.window_updates, in_flight)
+            .is_some()
+        {
+            self.pending_window_updates.push(stream);
+            if let Some(task) = task.take() {
+                task.wake();
+            }
+        }
+    }
+
     /// Release any unclaimed capacity for a closed stream.
     pub fn release_closed_capacity(
         &mut self,
@@ -680,6 +745,7 @@ impl Recv {
         }
 
         self.clear_recv_buffer(stream, task, counts);
+        self.settle(stream);
     }
 
     /// Set the "target" connection window size.
@@ -914,12 +980,22 @@ impl Recv {
         // Track the data as in-flight
         stream.in_flight_recv_data += sz;
         self.unread += sz as u64;
-        if self.unread <= self.connection_window_on_receive {
-            self.release_connection_capacity(sz, &mut None);
-        } else {
-            stream.conn_owed += sz;
+        let owed = match &self.account {
+            Some(account) => {
+                let held = stream.in_flight_recv_data - stream.conn_owed;
+                stream.loan.receive(account, held)
+            }
+            None if self.unread <= self.connection_window_on_receive => 0,
+            None => sz,
+        };
+        if owed < sz {
+            self.release_connection_capacity(sz - owed, &mut None);
+        }
+        if owed > 0 {
+            stream.conn_owed += owed;
             self.check_short();
         }
+        self.settle(stream);
 
         // Auto-release padding overhead (pad_len field + padding bytes),
         // since the user only sees the data payload via `payload()`.
@@ -943,8 +1019,12 @@ impl Recv {
         }
 
         let is_budgeted = !frame.is_end_stream();
+        let mut payload = frame.into_payload();
+        if self.account.is_some() && stream.in_flight_recv_data > super::budget::FREE {
+            payload = Bytes::copy_from_slice(&payload);
+        }
         let event = Event::Data(DataEvent {
-            payload: frame.into_payload(),
+            payload,
             is_budgeted,
         });
 
@@ -1163,6 +1243,7 @@ impl Recv {
                 self.release_connection_capacity(owed, task);
             }
         }
+        self.settle(stream);
     }
 
     /// Get the max ID of streams we can receive.
@@ -1504,6 +1585,7 @@ mod tests {
             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
             window_updates: crate::Refresh::Half,
             connection_window_on_receive: 0,
+            receive_budget: None,
             stream_boost: 0,
             answer_malformed: false,
             browser: None,

@@ -1,3 +1,4 @@
+mod budget;
 mod buffer;
 mod counts;
 mod flow_control;
@@ -11,6 +12,7 @@ mod stream;
 #[allow(clippy::module_inception)]
 mod streams;
 
+pub use self::budget::ReceiveBudget;
 pub(crate) use self::prioritize::Prioritized;
 pub(crate) use self::recv::Open;
 pub(crate) use self::send::PollReset;
@@ -90,6 +92,8 @@ pub struct Config {
     /// while what the streams hold unread stays within this many bytes: 0
     /// never (upstream), `u64::MAX` always.
     pub connection_window_on_receive: u64,
+
+    pub receive_budget: Option<std::sync::Arc<ReceiveBudget>>,
 
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     pub stream_boost: crate::proto::WindowSize,

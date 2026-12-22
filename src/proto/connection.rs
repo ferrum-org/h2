@@ -94,6 +94,7 @@ pub(crate) struct Config {
     pub data_frame_budget: DataFrameBudget,
     pub window_updates: crate::Refresh,
     pub connection_window_on_receive: u64,
+    pub receive_budget: Option<std::sync::Arc<crate::ReceiveBudget>>,
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     pub stream_boost: WindowSize,
     /// XRAY PATCH (section 24): [`crate::server::Builder::answer_malformed`].
@@ -171,6 +172,7 @@ where
                 data_frame_budget: config.data_frame_budget,
                 window_updates: config.window_updates,
                 connection_window_on_receive: config.connection_window_on_receive,
+                receive_budget: config.receive_budget.clone(),
                 stream_boost: config.stream_boost,
                 answer_malformed: config.answer_malformed || config.nginx.is_some(),
                 browser: config.browser,
@@ -204,6 +206,10 @@ where
         let _res = self.inner.streams.set_target_connection_window_size(size);
         // TODO: proper error handling
         debug_assert!(_res.is_ok());
+    }
+
+    pub(crate) fn grow_receive_windows(&self, max: WindowSize) {
+        self.inner.streams.grow_receive_windows(max);
     }
 
     pub(crate) fn connection_window_update_sent(&mut self, incr: WindowSize) -> Result<(), Reason> {

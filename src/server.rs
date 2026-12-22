@@ -289,6 +289,8 @@ pub struct Builder {
     /// (`u64::MAX`), or never (0).
     connection_window_on_receive: u64,
 
+    receive_budget: Option<std::sync::Arc<crate::ReceiveBudget>>,
+
     /// XRAY PATCH: DATA frames sized by the peer's limit, not a TLS record.
     peer_sized_data_frames: bool,
 
@@ -539,6 +541,13 @@ where
         self.connection.set_target_window_size(size);
     }
 
+    /// XRAY PATCH (section 30): from now on the window of a stream whose
+    /// reader keeps up grows to `max`, by WINDOW_UPDATEs on that stream, with
+    /// what the receive budget lends it.
+    pub fn grow_receive_windows(&mut self, max: u32) {
+        self.connection.grow_receive_windows(max);
+    }
+
     /// Set a new `INITIAL_WINDOW_SIZE` setting (in octets) for stream-level
     /// flow control for received data.
     ///
@@ -753,6 +762,7 @@ impl Builder {
             answer_malformed: crate::answer_malformed_default(),
             nginx: None,
             connection_window_on_receive: 0,
+            receive_budget: None,
             peer_sized_data_frames: false,
             go_send_growth: None,
             unadvertised_header_list_size: None,
@@ -1182,6 +1192,15 @@ impl Builder {
         } else {
             crate::Refresh::Half
         };
+        self
+    }
+
+    /// XRAY PATCH (section 30): connection credit goes back as DATA arrives,
+    /// so a stream whose reader stopped does not hold the others, for as long
+    /// as `budget` has room for what the streams hold past 64 KiB each, and
+    /// with the reads past that. Off by default.
+    pub fn receive_budget(&mut self, budget: &std::sync::Arc<crate::ReceiveBudget>) -> &mut Self {
+        self.receive_budget = Some(budget.clone());
         self
     }
 
@@ -1717,6 +1736,7 @@ where
                             data_frame_budget: self.builder.data_frame_budget,
                             window_updates: self.builder.window_updates,
                             connection_window_on_receive: self.builder.connection_window_on_receive,
+                            receive_budget: self.builder.receive_budget.take(),
                             stream_boost: 0,
                             answer_malformed: self.builder.answer_malformed,
                             nginx: self.builder.nginx,

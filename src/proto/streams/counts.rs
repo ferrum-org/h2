@@ -408,6 +408,7 @@ mod tests {
             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
             window_updates: crate::Refresh::Half,
             connection_window_on_receive: 0,
+            receive_budget: None,
             stream_boost: 0,
             answer_malformed: false,
             browser: None,

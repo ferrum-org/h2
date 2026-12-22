@@ -11,13 +11,30 @@ const SHARE: usize = 16;
 const READ_WITHIN: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
-struct Pool {
+pub(super) struct Pool {
     size: usize,
     used: AtomicUsize,
 }
 
 impl Pool {
-    fn free(&self) -> usize {
+    pub(super) fn new(size: usize) -> Self {
+        Pool {
+            size,
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    pub(super) fn take(&self, most: usize) -> usize {
+        let more = |used: usize| Some(used + most.min(self.size.saturating_sub(used)));
+        let used = self.used.try_update(SeqCst, SeqCst, more);
+        used.map_or(0, |used| most.min(self.size.saturating_sub(used)))
+    }
+
+    pub(super) fn give(&self, bytes: usize) {
+        self.used.fetch_sub(bytes, SeqCst);
+    }
+
+    pub(super) fn free(&self) -> usize {
         self.size.saturating_sub(self.used.load(SeqCst))
     }
 
@@ -92,12 +109,7 @@ pub(super) struct Cap {
 impl Cap {
     pub(super) fn new(config: &Config) -> Self {
         Cap {
-            pool: config.go_send_growth.map(|size| {
-                Arc::new(Pool {
-                    size: size as usize,
-                    used: AtomicUsize::new(0),
-                })
-            }),
+            pool: (config.go_send_growth).map(|size| Arc::new(Pool::new(size as usize))),
             initial: config.remote_init_window_sz,
             xnet: false,
         }

@@ -157,6 +157,13 @@ where
         self.inner.lock().unwrap().actions.recv.window_growth = Some((pool, max_window));
     }
 
+    pub fn grow_receive_windows(&self, max: WindowSize) {
+        let mut me = self.inner.lock().unwrap();
+        if let Some(account) = &mut me.actions.recv.account {
+            account.grow_to(max);
+        }
+    }
+
     pub fn next_incoming(&mut self) -> Option<StreamRef<B>> {
         let mut me = self.inner.lock().unwrap();
         let me = &mut *me;
@@ -522,6 +529,15 @@ impl<B> DynStreams<'_, B> {
 }
 
 impl Inner {
+    fn widen_connection(&mut self, growth: WindowSize) {
+        let Some(size) = self.actions.recv.wider_connection_window(growth) else {
+            return;
+        };
+        let _res = (self.actions.recv).set_target_connection_window(size, &mut self.actions.task);
+        debug_assert!(_res.is_ok());
+        self.counts.set_target_connection_window_size(size);
+    }
+
     fn new(peer: peer::Dyn, config: Config) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Inner {
             counts: Counts::new(peer, &config),
@@ -1658,7 +1674,24 @@ impl OpaqueStreamRef {
 
         me.actions
             .recv
-            .release_capacity(capacity, &mut stream, &mut me.actions.task)
+            .release_capacity(capacity, &mut stream, &mut me.actions.task)?;
+        let growth = stream.loan.growth();
+        me.widen_connection(growth);
+        Ok(())
+    }
+
+    pub(crate) fn earned_window(&self) -> WindowSize {
+        let me = self.inner.lock().unwrap();
+        me.actions.recv.earned_window(&me.store[self.key])
+    }
+
+    pub(crate) fn inherit_window(&mut self, window: WindowSize) {
+        let mut me = self.inner.lock().unwrap();
+        let me = &mut *me;
+        let mut stream = me.store.resolve(self.key);
+        (me.actions.recv).inherit_window(window, &mut stream, &mut me.actions.task);
+        let growth = stream.loan.growth();
+        me.widen_connection(growth);
     }
 
     /// Clear the receive queue and set the status to no longer receive data frames.

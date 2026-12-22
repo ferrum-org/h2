@@ -1,0 +1,180 @@
+use super::growth::Pool;
+use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::Arc;
+use tokio::time::Instant;
+
+pub(super) const FREE: WindowSize = 64 << 10;
+const READ_WITHIN: Duration = Duration::from_secs(1);
+
+/// XRAY PATCH (section 30): memory for the DATA streams hold past their first
+/// 64 KiB, shared by the connections given it.
+#[derive(Debug)]
+pub struct ReceiveBudget(Pool);
+
+impl ReceiveBudget {
+    /// A budget of `size` bytes.
+    pub fn new(size: usize) -> Arc<Self> {
+        Arc::new(ReceiveBudget(Pool::new(size)))
+    }
+
+    /// The bytes no stream holds or may be sent.
+    pub fn free(&self) -> usize {
+        self.0.free()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Account {
+    budget: Arc<ReceiveBudget>,
+    used: Arc<AtomicUsize>,
+    max: WindowSize,
+}
+
+impl Account {
+    pub(super) fn new(budget: Arc<ReceiveBudget>) -> Self {
+        Account {
+            budget,
+            used: Default::default(),
+            max: 0,
+        }
+    }
+
+    pub(super) fn grow_to(&mut self, max: WindowSize) {
+        self.max = max;
+    }
+
+    pub(super) fn max(&self) -> WindowSize {
+        self.max
+    }
+
+    fn growth_of(&self, growth: WindowSize) -> usize {
+        let room = self.budget.free() + 2 * growth as usize;
+        room.saturating_sub(self.used.load(SeqCst)) / 6
+    }
+
+    fn unread_room(&self) -> usize {
+        (3 * self.budget.free()).saturating_sub(self.used.load(SeqCst)) / 4
+    }
+
+    fn take(&self, most: usize) -> WindowSize {
+        let taken = self.budget.0.take(most);
+        self.used.fetch_add(taken, SeqCst);
+        taken as WindowSize
+    }
+
+    fn give(&self, bytes: WindowSize) {
+        self.budget.0.give(bytes as usize);
+        self.used.fetch_sub(bytes as usize, SeqCst);
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Loan {
+    account: Option<Account>,
+    counted: WindowSize,
+    growth: WindowSize,
+    earned: WindowSize,
+    read: WindowSize,
+    since: Option<Instant>,
+}
+
+impl Loan {
+    pub(super) fn earned(&self) -> WindowSize {
+        self.earned
+    }
+
+    pub(super) fn growth(&self) -> WindowSize {
+        self.growth
+    }
+
+    pub(super) fn receive(&mut self, account: &Account, held: WindowSize) -> WindowSize {
+        let need = held.saturating_sub(FREE).saturating_sub(self.counted);
+        if need == 0 {
+            return 0;
+        }
+        let taken = account.take(account.unread_room().min(need as usize));
+        self.count(account, self.counted + taken);
+        need - taken
+    }
+
+    pub(super) fn release(
+        &mut self,
+        account: &Account,
+        start: WindowSize,
+        read: WindowSize,
+        held: WindowSize,
+    ) -> WindowSize {
+        self.weigh(start, account.max, read);
+        let credit = self.resize(account, read);
+        self.settle(held);
+        credit
+    }
+
+    pub(super) fn inherit(
+        &mut self,
+        account: &Account,
+        start: WindowSize,
+        window: WindowSize,
+    ) -> WindowSize {
+        self.earned = window.min(account.max).saturating_sub(start);
+        self.resize(account, 0)
+    }
+
+    pub(super) fn close(&mut self, held: WindowSize) {
+        self.growth = 0;
+        self.settle(held);
+    }
+
+    fn weigh(&mut self, start: WindowSize, max: WindowSize, read: WindowSize) {
+        let now = Instant::now();
+        let since = *self.since.get_or_insert(now);
+        let window = start + self.growth;
+        self.read = self.read.saturating_add(read);
+        if now.duration_since(since) >= READ_WITHIN {
+            self.earned = self.earned.min(self.growth / 2);
+            self.since = Some(now);
+            self.read = 0;
+        } else if self.read >= window {
+            let window = window.saturating_mul(2).min(max);
+            self.earned = self.earned.max(window.saturating_sub(start));
+            self.since = None;
+            self.read = 0;
+        }
+    }
+
+    fn resize(&mut self, account: &Account, read: WindowSize) -> WindowSize {
+        let allowed = account.growth_of(self.growth).min(self.earned as usize) as WindowSize;
+        if allowed <= self.growth {
+            let back = read.min(self.growth - allowed);
+            self.growth -= back;
+            return read - back;
+        }
+        let covered = self.counted.saturating_sub(self.growth);
+        let more = allowed - self.growth;
+        let taken = account.take(more.saturating_sub(covered) as usize);
+        self.count(account, self.counted + taken);
+        let more = more.min(covered + taken);
+        self.growth += more;
+        read + more
+    }
+
+    fn count(&mut self, account: &Account, bytes: WindowSize) {
+        self.counted = bytes;
+        self.account.get_or_insert_with(|| account.clone());
+    }
+
+    fn settle(&mut self, held: WindowSize) {
+        let counted = self.growth.max(held.saturating_sub(FREE)).min(self.counted);
+        if let Some(account) = &self.account {
+            account.give(self.counted - counted);
+        }
+        self.counted = counted;
+    }
+}
+
+impl Drop for Loan {
+    fn drop(&mut self) {
+        self.close(0);
+    }
+}

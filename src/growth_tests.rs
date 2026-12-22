@@ -5,9 +5,9 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
 use tokio::time::Instant;
 
-const KIB: usize = 1 << 10;
-const MIB: usize = 1 << 20;
-const SETTLED: Duration = Duration::from_secs(5);
+pub(crate) const KIB: usize = 1 << 10;
+pub(crate) const MIB: usize = 1 << 20;
+pub(crate) const SETTLED: Duration = Duration::from_secs(5);
 
 fn one_way(mut from: ReadHalf<DuplexStream>, mut to: WriteHalf<DuplexStream>, delay: Duration) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
@@ -29,7 +29,7 @@ fn one_way(mut from: ReadHalf<DuplexStream>, mut to: WriteHalf<DuplexStream>, de
     });
 }
 
-fn link(round_trip: Duration) -> (DuplexStream, DuplexStream) {
+pub(crate) fn link(round_trip: Duration) -> (DuplexStream, DuplexStream) {
     let (client, client_end) = tokio::io::duplex(16 * KIB);
     let (server, server_end) = tokio::io::duplex(16 * KIB);
     let (client_read, client_write) = tokio::io::split(client_end);
@@ -39,12 +39,12 @@ fn link(round_trip: Duration) -> (DuplexStream, DuplexStream) {
     (client, server)
 }
 
-async fn send_all(mut send: SendStream<Bytes>, size: usize, end: bool) {
+pub(crate) async fn send_all(mut send: SendStream<Bytes>, size: usize, end: bool) {
     send.send_data(Bytes::from(vec![0; size]), end).unwrap();
     let _ = std::future::poll_fn(|cx| send.poll_reset(cx)).await;
 }
 
-fn serve(io: DuplexStream, growth: Option<usize>, size: usize) {
+pub(crate) fn serve(io: DuplexStream, growth: Option<usize>, size: usize) {
     serve_and(io, growth, size, true);
 }
 
@@ -62,7 +62,7 @@ fn serve_and(io: DuplexStream, growth: Option<usize>, size: usize, end: bool) {
     });
 }
 
-async fn connect(
+pub(crate) async fn connect(
     io: DuplexStream,
     stream: usize,
     connection: usize,
@@ -83,14 +83,14 @@ async fn xnet_client(io: DuplexStream) -> client::SendRequest<Bytes> {
     connect(io, 4 * MIB, (1 << 30) + 65_535, true).await
 }
 
-async fn open(sender: &client::SendRequest<Bytes>) -> RecvStream {
+pub(crate) async fn open(sender: &client::SendRequest<Bytes>) -> RecvStream {
     let mut sender = sender.clone().ready().await.unwrap();
     let request = http::Request::get("http://example.test/").body(()).unwrap();
     let (response, _) = sender.send_request(request, true).unwrap();
     response.await.unwrap().into_body()
 }
 
-async fn read(body: &mut RecvStream, size: usize) {
+pub(crate) async fn read(body: &mut RecvStream, size: usize) {
     let mut left = size;
     while left > 0 {
         let next = tokio::time::timeout(Duration::from_secs(20), body.data()).await;
@@ -100,7 +100,7 @@ async fn read(body: &mut RecvStream, size: usize) {
     }
 }
 
-async fn unread(bodies: &mut [RecvStream]) -> Vec<usize> {
+pub(crate) async fn unread(bodies: &mut [RecvStream]) -> Vec<usize> {
     tokio::time::sleep(SETTLED).await;
     let used = |body: &mut RecvStream| body.flow_control().used_capacity();
     bodies.iter_mut().map(used).collect()

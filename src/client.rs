@@ -359,6 +359,8 @@ pub struct Builder {
     /// the streams hold no more than this unread (0: never).
     connection_window_on_receive: u64,
 
+    receive_budget: Option<std::sync::Arc<crate::ReceiveBudget>>,
+
     /// XRAY PATCH (section 23): [`crate::with_browser_receive`]'s.
     browser: Option<crate::BrowserReceive>,
 
@@ -696,6 +698,7 @@ impl Builder {
             data_frame_budget: proto::DataFrameBudget::Auto,
             window_updates: crate::window_updates_default(),
             connection_window_on_receive: crate::connection_window_on_receive_default(),
+            receive_budget: None,
             browser: crate::browser_default(),
             peer_sized_data_frames: false,
             pseudo_header_order: match crate::browser_default().map(|b| b.credit) {
@@ -1206,6 +1209,15 @@ impl Builder {
         self
     }
 
+    /// XRAY PATCH (section 30): connection credit goes back as DATA arrives,
+    /// so a stream whose reader stopped does not hold the others, for as long
+    /// as `budget` has room for what the streams hold past 64 KiB each, and
+    /// with the reads past that. Off by default.
+    pub fn receive_budget(&mut self, budget: &std::sync::Arc<crate::ReceiveBudget>) -> &mut Self {
+        self.receive_budget = Some(budget.clone());
+        self
+    }
+
     /// XRAY PATCH: return connection-window credit as DATA arrives, as
     /// grpc-go does, instead of when the application releases it. Each
     /// stream stays bounded by its own window, and a stream whose reader
@@ -1454,6 +1466,7 @@ where
                 data_frame_budget: builder.data_frame_budget,
                 window_updates: builder.window_updates,
                 connection_window_on_receive: builder.connection_window_on_receive,
+                receive_budget: builder.receive_budget,
                 stream_boost: builder.browser.map_or(0, |b| b.stream_boost),
                 answer_malformed: false,
                 nginx: None,
@@ -1496,6 +1509,13 @@ where
     pub fn set_target_window_size(&mut self, size: u32) {
         assert!(size <= proto::MAX_WINDOW_SIZE);
         self.inner.set_target_window_size(size);
+    }
+
+    /// XRAY PATCH (section 30): from now on the window of a stream whose
+    /// reader keeps up grows to `max`, by WINDOW_UPDATEs on that stream, with
+    /// what the receive budget lends it.
+    pub fn grow_receive_windows(&mut self, max: u32) {
+        self.inner.grow_receive_windows(max);
     }
 
     /// XRAY PATCH (§18): grow stream receive windows above the initial

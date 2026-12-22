@@ -622,6 +622,40 @@ does the same, so it must tell its probes apart and drop a lost one.
   meant by then: the entry made to answer late DATA with STREAM_CLOSED.
 - Tests: `late_reset_tests`, `store::tests`.
 
+## 30. Receive windows out of one budget
+
+- `proto/streams/budget.rs` holds the whole rule: `ReceiveBudget` (bytes,
+  shared by the connections given it), `Account` (a connection's use of it)
+  and `Loan` (a stream's). `recv.rs` calls it where DATA comes
+  (`Loan::receive`), where it is read (`release`), where a stream goes on for
+  another (`inherit`) and where the receive half ends (`settle`).
+  `server.rs`/`client.rs`: `Builder::receive_budget`,
+  `Connection::grow_receive_windows`; `share.rs`:
+  `FlowControl::earned_window`, `inherit_window`. Off by default.
+- The initial window is a stream's own: not counted, never taken away.
+- Growth is taken from the budget before its credit goes out, and only when
+  the stream is read: a window read within 1 s doubles, up to the limit given
+  to `grow_receive_windows`. Growth goes as WINDOW_UPDATEs of that stream,
+  so no other stream gets it and no SETTINGS change.
+- One stream may grow by a quarter of what is left once the connection's own
+  use is taken from the budget's free bytes. So connections that hold much
+  grow less than one that holds nothing, and the budget is never handed out
+  whole. A stream past its part, or whose window took over 1 s to read,
+  gives growth back: what is read goes to the budget instead of the peer,
+  down to the initial window. A stream that stopped being read keeps its
+  growth until it ends.
+- Connection credit goes back as DATA comes, as in section 14, while the
+  budget has room for what the streams hold unread past 64 KiB each; one
+  connection's unread bytes may take three quarters of what is free, less a
+  quarter of its use. Past that the credit waits for the read (`conn_owed`),
+  as in a browser. No stream is reset for it, and frames are always read.
+- A stream is charged its growth or its unread bytes past 64 KiB, whichever
+  is more, so the credit it was given and the data that came for it are not
+  counted twice.
+- DATA behind 64 KiB of unread is copied into a buffer of its size: a frame
+  left in the read buffer keeps 3 to 4 bytes of heap for each of its own.
+- Tests: `receive_budget_tests` (a link with a delay, in virtual time).
+
 ## Build manifest
 
 `Cargo.toml` adds tokio's `time` feature (section 7) and tokio's `test-util`
