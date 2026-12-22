@@ -16,6 +16,17 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::{fmt, io};
 
+/// XRAY PATCH (section 24): the weight on the wire, one less than its value.
+fn chrome_weight(headers: &HeaderMap) -> u8 {
+    let field = headers.get("priority").and_then(|value| value.to_str().ok());
+    let urgency = field
+        .and_then(|field| field.split(',').find_map(|part| part.trim().strip_prefix("u=")))
+        .and_then(|urgency| urgency.parse().ok())
+        .filter(|urgency| *urgency <= 7)
+        .unwrap_or(DEFAULT_URGENCY);
+    ((7 - urgency) * 2559 / 70) as u8
+}
+
 #[derive(Debug)]
 pub(crate) struct Streams<B, P>
 where
@@ -51,7 +62,7 @@ pub(crate) struct DynStreams<'a, B> {
 
 /// Outcome of receiving a frame that can open a stream.
 /// XRAY PATCH (section 24): what a page's `fetch()` is sent with (captured).
-const CHROME_FETCH_WEIGHT: u8 = 219;
+const DEFAULT_URGENCY: u16 = 3;
 const FIREFOX_FETCH_WEIGHT: u8 = 21;
 
 #[derive(Debug)]
@@ -357,13 +368,16 @@ where
             stream.content_length = ContentLength::Head;
         }
 
+        stream.weight = chrome_weight(request.headers());
+
         // Convert the message
         let mut headers =
             client::Peer::convert_send_message(stream_id, request, protocol, end_of_stream)?;
         if let Some(browser) = me.browser {
             headers.set_dependency(match browser {
                 crate::BrowserCredit::Chrome => {
-                    frame::StreamDependency::new(me.store.last_id(), CHROME_FETCH_WEIGHT, true)
+                    let parent = me.store.chrome_parent(stream.weight);
+                    frame::StreamDependency::new(parent, stream.weight, true)
                 }
                 crate::BrowserCredit::Firefox => {
                     frame::StreamDependency::new(StreamId::ZERO, FIREFOX_FETCH_WEIGHT, false)

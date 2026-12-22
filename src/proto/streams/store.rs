@@ -118,9 +118,12 @@ impl Store {
         }
     }
 
-    /// The last opened of the streams still open, or 0.
-    pub fn last_id(&self) -> StreamId {
-        self.ids.keys().copied().max().unwrap_or(StreamId::ZERO)
+    /// XRAY PATCH (section 24): Chromium's `PriorityLowerBound`.
+    pub fn chrome_parent(&self, weight: u8) -> StreamId {
+        (self.ids.values().map(|index| &self.slab[index.0 as usize]))
+            .filter(|stream| stream.weight >= weight && !stream.state.is_closed())
+            .min_by_key(|stream| (stream.weight, std::cmp::Reverse(stream.id)))
+            .map_or(StreamId::ZERO, |stream| stream.id)
     }
 
     pub fn find_entry(&mut self, id: StreamId) -> Entry<'_> {
