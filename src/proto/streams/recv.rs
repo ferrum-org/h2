@@ -47,6 +47,10 @@ pub(super) struct Recv {
     /// Locally reset streams that should be reaped when they expire
     pending_reset_expired: store::Queue<stream::NextResetExpire>,
 
+    /// XRAY PATCH (section 27): the connection ended, nothing takes streams
+    /// from the queues any more.
+    is_over: bool,
+
     /// How long locally reset streams should ignore received frames
     reset_duration: Duration,
 
@@ -123,6 +127,7 @@ impl Recv {
             max_stream_id: StreamId::MAX,
             pending_accept: store::Queue::new(),
             pending_reset_expired: store::Queue::new(),
+            is_over: false,
             reset_duration: config.local_reset_duration,
             buffer: Buffer::new(),
             is_push_enabled: config.local_push_enabled,
@@ -1183,7 +1188,7 @@ impl Recv {
 
     /// Add a locally reset stream to queue to be eventually reaped.
     pub fn enqueue_reset_expiration(&mut self, stream: &mut store::Ptr, counts: &mut Counts) {
-        if !stream.state.is_local_error() || stream.is_pending_reset_expiration() {
+        if self.is_over || !stream.state.is_local_error() || stream.is_pending_reset_expiration() {
             return;
         }
 
@@ -1221,6 +1226,7 @@ impl Recv {
         store: &mut Store,
         counts: &mut Counts,
     ) {
+        self.is_over = true;
         self.clear_stream_window_update_queue(store, counts);
         self.clear_all_reset_streams(store, counts);
 

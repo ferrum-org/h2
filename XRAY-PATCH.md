@@ -567,6 +567,20 @@ does the same, so it must tell its probes apart and drop a lost one.
   streams the peer may open, whatever SETTINGS said.
 - Tests: `xray-transport-factory` `nginx_answers`.
 
+## 27. A stream reset after its connection is forgotten
+
+- `proto/streams/recv.rs` (`is_over`, `enqueue_reset_expiration`).
+- What: once the connection ended (`recv_eof`, a dropped `Connection`
+  included), a stream the application resets no longer waits in
+  `pending_reset_expired`.
+- Why: that end closes every stream with an io error, which counts as a local
+  one, so a later `send_reset` put the stream in a queue nothing takes from
+  any more. It stayed in the store until the last handle of that connection
+  went, and a debug build then panicked in `Drop for Store`. Upstream 0.4.20
+  does the same. A server meets it when a connection breaks between a request
+  and its answer: `send_response` fails and the handler resets.
+- Test: `late_reset_tests`.
+
 ## Build manifest
 
 `Cargo.toml` adds tokio's `time` feature (section 7) and tokio's `test-util`
