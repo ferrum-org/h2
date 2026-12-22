@@ -308,8 +308,8 @@ impl Recv {
                 });
             if malformed {
                 pseudo.method.get_or_insert(http::Method::GET);
-                pseudo.scheme = Some(frame::BytesStr::from_static("https"));
-                pseudo.path = Some(frame::BytesStr::from_static("/"));
+                pseudo.scheme = Some(crate::hpack::BytesStr::from_static("https"));
+                pseudo.path = Some(crate::hpack::BytesStr::from_static("/"));
             }
         }
 
