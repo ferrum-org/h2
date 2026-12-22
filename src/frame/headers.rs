@@ -1041,10 +1041,7 @@ impl HeaderBlock {
                         }
                     }
                 }
-                Authority(v) => {
-                    self.fatal |= nginx.is_some() && v.as_str().is_empty();
-                    set_pseudo!(authority, v)
-                }
+                Authority(v) => set_pseudo!(authority, v),
                 Method(v) => set_pseudo!(method, v),
                 Scheme(v) => set_pseudo!(scheme, v),
                 Path(v) => set_pseudo!(path, v),

@@ -545,8 +545,12 @@ does the same, so it must tell its probes apart and drop a lost one.
 - A request with a header nginx answers 400 to (a wrong name or value, an
   unknown, repeated or missing pseudo-header) reaches the server marked
   `ext::Malformed`; connection headers are ordinary ones. No 431. At most
-  4096 fields are kept. After the answer to an empty `:method` or
-  `:authority` comes GOAWAY (PROTOCOL_ERROR).
+  4096 fields are kept.
+- An empty field name ends the connection (PROTOCOL_ERROR). nginx skips the
+  fields after a wrong one, but takes a skipped literal name to be the last
+  string it decoded: when that was empty (an empty `:method` or `:scheme`
+  first in the block, not an empty `:path` last), GOAWAY (PROTOCOL_ERROR)
+  follows the 400.
 - `answer_malformed` hands over a request whose `content-length` is not 0
   without a body, too.
 - Responses use no dynamic table whatever table the peer allows.
