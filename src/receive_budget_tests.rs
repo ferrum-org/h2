@@ -207,7 +207,7 @@ async fn a_slow_site_keeps_the_window_it_started_with() {
     let until = Instant::now() + Duration::from_secs(20);
     let got = read_at(&mut slow, 40 * KIB, until).await;
     assert!(got > 19 * 40 * KIB, "{got}");
-    assert_eq!(budget.free(), 256 * MIB);
+    assert!(budget.free() >= 256 * MIB - START);
     let alone = upload_beside(&sender, &mut streams).await;
     assert!(alone < Duration::from_millis(1500), "{alone:?}");
 }
@@ -419,6 +419,7 @@ async fn a_stopped_upload_holds_no_more_than_its_connection_allows_whatever_its_
                         assert!(write(&mut send, vec![0; size].into()).await);
                         send.send_data(Bytes::new(), true).unwrap();
                         responses.push(response);
+                        tokio::time::sleep(Duration::from_millis(3)).await;
                     }
                     for response in responses {
                         response.await.unwrap();
@@ -432,7 +433,7 @@ async fn a_stopped_upload_holds_no_more_than_its_connection_allows_whatever_its_
                 bodies.push(stream);
             }
             let held = 256 * MIB - budget.free();
-            assert!(held <= HELD + 2 * MIB, "{size} at {window}: {held}");
+            assert!(held <= HELD + 4 * MIB, "{size} at {window}: {held}");
 
             let began = Instant::now();
             for _ in 0..8 {
@@ -490,7 +491,10 @@ struct Raw {
     io: DuplexStream,
     window: i64,
     lowered: bool,
+    settings: usize,
     gone: Option<u32>,
+    away: Option<u32>,
+    over: bool,
 }
 
 impl Raw {
@@ -499,7 +503,10 @@ impl Raw {
             io,
             window: 65_535,
             lowered: false,
+            settings: 0,
             gone: None,
+            away: None,
+            over: false,
         };
         raw.io
             .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
@@ -514,7 +521,7 @@ impl Raw {
         head.extend([kind, flags]);
         head.extend(stream.to_be_bytes());
         head.extend(payload);
-        self.io.write_all(&head).await.unwrap();
+        self.over |= self.io.write_all(&head).await.is_err();
     }
 
     async fn post(&mut self, stream: u32) {
@@ -535,12 +542,17 @@ impl Raw {
         .await
         {
             let mut payload = vec![0; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
-            self.io.read_exact(&mut payload).await.unwrap();
+            if self.io.read_exact(&mut payload).await.is_err() {
+                break;
+            }
             let word = |at: usize| u32::from_be_bytes(payload[at..at + 4].try_into().unwrap());
             match head[3] {
-                4 if head[4] == 0 => self.lowered |= payload == [0, 4, 0, 0, 0, 0],
+                4 if head[4] == 0 => {
+                    self.settings += 1;
+                    self.lowered |= payload == [0, 4, 0, 0, 0, 0];
+                }
                 3 => self.gone = Some(word(0)),
-                7 => panic!("GOAWAY {}", word(4)),
+                7 => self.away = Some(word(4)),
                 8 if head[5..] == [0; 4] => self.window += i64::from(word(0)),
                 _ => {}
             }
@@ -589,34 +601,161 @@ async fn a_frame_taken_from_a_window_before_it_was_lowered_is_let_in_and_no_more
         raw.data(1, 16 * KIB).await;
     }
     raw.hear(SETTLED).await;
-    assert_eq!(raw.gone, None);
+    assert_eq!((raw.gone, raw.away), (None, None));
     raw.data(1, 1).await;
     raw.hear(SETTLED).await;
     assert_eq!(raw.gone, Some(3));
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_client_that_never_acknowledges_the_lowered_window_stops_itself() {
-    const HELD: usize = 4 * MIB;
-    let (client, server) = tokio::io::duplex(4 * MIB);
-    let _streams = listen_holding(server, HELD);
-    let mut raw = Raw::dial(client).await;
-    raw.hear(SETTLED).await;
-    raw.frame(4, 1, 0, &[]).await;
-    let mut sent = 0;
-    'streams: for stream in 0..250 {
-        raw.post(2 * stream + 1).await;
-        for _ in 0..64 {
-            if raw.window < 16 * KIB as i64 {
-                raw.hear(SETTLED).await;
-            }
-            if raw.window < 16 * KIB as i64 {
-                break 'streams;
-            }
-            raw.data(2 * stream + 1, 16 * KIB).await;
-            sent += 16 * KIB;
+async fn a_client_that_never_acknowledges_settings_is_sent_away() {
+    for acknowledges_the_first in [true, false] {
+        let (client, server) = tokio::io::duplex(4 * MIB);
+        let _streams = listen_holding(server, 4 * MIB);
+        let mut raw = Raw::dial(client).await;
+        raw.hear(SETTLED).await;
+        if acknowledges_the_first {
+            raw.frame(4, 1, 0, &[]).await;
         }
+        let mut sent = 0;
+        'streams: for stream in 0..250 {
+            raw.post(2 * stream + 1).await;
+            for _ in 0..64 {
+                if raw.window < 16 * KIB as i64 {
+                    raw.hear(SETTLED).await;
+                }
+                if raw.away.is_some() {
+                    break 'streams;
+                }
+                raw.data(2 * stream + 1, 16 * KIB).await;
+                sent += 16 * KIB;
+            }
+        }
+        assert_eq!(raw.away, Some(4));
+        assert_eq!(raw.lowered, acknowledges_the_first);
+        assert!(sent <= 7 * MIB, "{sent}");
     }
-    assert!(raw.lowered);
-    assert!(sent <= 3 * HELD + 2 * MIB, "{sent}");
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as usize % sides
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_frames_a_client_sends_while_windows_are_lowered_panic() {
+    let games = std::env::var("H2_GAMES").map_or(300, |n| n.parse().unwrap());
+    let (mut lowered, mut away, mut reset) = (0, 0, 0);
+    for game in 1..=games {
+        let mut dice = Dice(u64::wrapping_mul(game, 0x9E37_79B9_7F4A_7C15));
+        let budget = ReceiveBudget::new([2 * MIB, 32 * MIB][dice.roll(2)]);
+        let (client, server) = tokio::io::duplex(64 * MIB);
+        let mut reads = Dice(dice.0 ^ 1);
+        let window = [START, MIB][dice.roll(2)] as u32;
+        let served = tokio::spawn({
+            let budget = budget.clone();
+            async move {
+                let mut connection = server::Builder::new()
+                    .initial_window_size(window)
+                    .initial_connection_window_size([MIB, 16 * MIB][reads.roll(2)] as u32)
+                    .max_concurrent_streams(100)
+                    .receive_budget(&budget)
+                    .handshake::<_, Bytes>(server)
+                    .await?;
+                connection.grow_receive_windows(MAX as u32);
+                connection.hold_new_streams_past(2 * MIB as u32);
+                let mut kept = Vec::new();
+                while let Some(stream) = connection.accept().await {
+                    let (request, respond) = stream?;
+                    let mut body = request.into_body();
+                    match reads.roll(4) {
+                        0 => kept.push((body, respond)),
+                        1 => drop(body),
+                        how => {
+                            let wait = Duration::from_millis(reads.roll(50) as u64);
+                            tokio::spawn(async move {
+                                let _respond = respond;
+                                body.flow_control().inherit_window(MIB as u32);
+                                while let Some(Ok(data)) = body.data().await {
+                                    if how == 3 {
+                                        tokio::time::sleep(wait).await;
+                                    }
+                                    let _ = body.flow_control().release_capacity(data.len());
+                                }
+                            });
+                        }
+                    }
+                    if reads.roll(8) == 0 {
+                        kept.clear();
+                    }
+                }
+                Ok::<_, crate::Error>(())
+            }
+        });
+        let mut raw = Raw::dial(client).await;
+        let (acknowledges, wild) = (dice.roll(4) > 0, dice.roll(4) == 0);
+        let (mut last, mut acknowledged) = (0, 0);
+        for _ in 0..400 {
+            let stream = (2 * dice.roll(last.max(1) + 2 * usize::from(wild)) + 1) as u32;
+            match dice.roll(12) {
+                _ if last == 0 && !wild => {
+                    raw.post(1).await;
+                    last = 1;
+                }
+                0..=2 => {
+                    raw.post(2 * last as u32 + 1).await;
+                    last += 1;
+                }
+                3 => raw.frame(3, 0, stream, &8u32.to_be_bytes()).await,
+                4 if wild => {
+                    raw.frame(0, 1, stream, &vec![0; dice.roll(16 * KIB)]).await;
+                }
+                5 if wild => {
+                    let mut padded = vec![0; 1 + dice.roll(16 * KIB)];
+                    padded[0] = dice.roll(256) as u8;
+                    raw.frame(0, 8, stream, &padded).await;
+                }
+                6 if wild && dice.roll(8) == 0 => raw.frame(4, 1, 0, &[]).await,
+                6 | 7 => {
+                    let credit = (1 + dice.roll(MIB) as u32).to_be_bytes();
+                    raw.frame(8, 0, [0, stream][dice.roll(2)], &credit).await;
+                }
+                _ => {
+                    for _ in 0..dice.roll(40) {
+                        let len = 1 + dice.roll(16 * KIB);
+                        if wild || raw.window >= len as i64 {
+                            raw.data(stream, len).await;
+                        }
+                    }
+                }
+            }
+            if dice.roll(3) == 0 {
+                raw.hear(Duration::from_millis(dice.roll(20) as u64)).await;
+                while acknowledges && acknowledged < raw.settings {
+                    acknowledged += 1;
+                    raw.frame(4, 1, 0, &[]).await;
+                }
+            }
+            if raw.over {
+                break;
+            }
+        }
+        lowered += usize::from(raw.lowered);
+        away += usize::from(raw.away.is_some());
+        reset += usize::from(raw.gone.is_some());
+        drop(raw);
+        if let Err(e) = served.await {
+            panic!("game {game}: {e}");
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(budget.free() % (2 * MIB), 0, "game {game}");
+    }
+    assert!(lowered > games as usize / 10, "{lowered} {away} {reset}");
+    println!("lowered {lowered}, sent away {away}, reset {reset} of {games}");
 }

@@ -632,7 +632,8 @@ does the same, so it must tell its probes apart and drop a lost one.
   `server.rs`/`client.rs`: `Builder::receive_budget`,
   `Connection::grow_receive_windows`; `share.rs`:
   `FlowControl::earned_window`, `inherit_window`. Off by default.
-- The initial window is a stream's own: not counted, never taken away.
+- The initial window is a stream's own and never taken away; what came into it
+  and is not read is counted.
 - Growth is taken from the budget before its credit goes out, and only when
   the stream is read: a window read within 1 s doubles, up to the limit given
   to `grow_receive_windows`. Growth goes as WINDOW_UPDATEs of that stream,
@@ -645,32 +646,33 @@ does the same, so it must tell its probes apart and drop a lost one.
   down to the initial window. A stream that stopped being read keeps its
   growth until it ends.
 - Connection credit goes back as DATA comes, as in section 14, while the
-  budget has room for what the streams hold unread past 64 KiB each; one
+  budget has room for what the streams hold unread; one
   connection's unread bytes may take three quarters of what is free, less a
   quarter of its use. Past that the credit waits for the read (`conn_owed`),
   as in a browser. No stream is reset for it, and frames are always read.
-- A stream is charged its growth or its unread bytes past 64 KiB, whichever
-  is more, so the credit it was given and the data that came for it are not
+- A stream is charged its growth or its unread bytes, whichever is more, so the credit it was given and the data that came for it are not
   counted twice.
 - DATA behind 64 KiB of unread is copied into a buffer of its size: a frame
   left in the read buffer keeps 3 to 4 bytes of heap for each of its own.
 - `server::Connection::hold_new_streams_past(unread)` (off by default) bounds
   a client that opens a stream per piece of an upload nobody reads: each piece
   fits the initial window, so stream windows alone stop nothing, and holding
-  back connection credit would stop the other streams too. Past `unread`
-  bytes unread on the connection SETTINGS lowers INITIAL_WINDOW_SIZE to 0; a
-  stream gets the window it would have had when it is read (`taken_back`,
-  given back by `poll_data`), so only streams nobody reads are left without
-  one. Below a quarter of `unread` the full value is announced again, and a
-  stream that already had its window back gives the raise up from what it
-  reads. An upload that is read never gets such a frame.
+  back connection credit would stop the other streams too. Once a connection
+  holds more than its part unread (a sixteenth of what the budget has free and
+  the connection itself uses, 1 MiB to `unread`), SETTINGS lowers
+  INITIAL_WINDOW_SIZE to 0; a stream gets the window it would have had when it
+  is read (`taken_back`, given back by `poll_data`), so only streams nobody
+  reads are left without one. Below a quarter of its part the full value is
+  announced again, and a stream that already had its window back gives the
+  raise up from what it reads.
 - While the window is lowered, DATA past a stream's window is taken up to what
   was lowered (`FlowControl::takes`): x/net takes a frame out of its window
   before it writes it, and may acknowledge the SETTINGS in between.
   More than that is a stream error, as before.
-- A peer that does not acknowledge the lowered window keeps sending into the
-  old one: past three times `unread` the connection's credit waits for the
-  reads, so what it may send ends with its connection window.
+- SETTINGS and the credit sent after them come to the peer in that order, so
+  one that spent the whole connection window it had when they went out, and
+  1 MiB more, without acknowledging them never will: the connection ends with
+  SETTINGS_TIMEOUT. Neither nginx nor x/net checks this. No timer.
 - Tests: `receive_budget_tests` (a link with a delay, in virtual time).
 
 ## Build manifest

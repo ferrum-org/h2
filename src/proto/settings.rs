@@ -87,8 +87,14 @@ impl Settings {
         }
     }
 
-    pub(crate) fn is_synced(&self) -> bool {
-        matches!(self.local, Local::Synced)
+    pub(crate) fn announce_initial_window(&mut self, due: impl FnOnce() -> Option<u32>) {
+        if let Local::Synced = self.local {
+            if let Some(size) = due() {
+                let mut frame = frame::Settings::default();
+                frame.set_initial_window_size(Some(size));
+                self.local = Local::ToSend(frame);
+            }
+        }
     }
 
     pub(crate) fn send_settings(&mut self, frame: frame::Settings) -> Result<(), UserError> {
