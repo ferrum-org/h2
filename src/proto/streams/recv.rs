@@ -74,6 +74,9 @@ pub(super) struct Recv {
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     stream_boost: WindowSize,
 
+    /// XRAY PATCH (section 24): [`crate::server::Builder::answer_malformed`].
+    answer_malformed: bool,
+
     /// If extended connect protocol is enabled.
     is_extended_connect_protocol_enabled: bool,
 }
@@ -136,6 +139,7 @@ impl Recv {
             unread: 0,
             window_growth: None,
             stream_boost: config.stream_boost,
+            answer_malformed: config.answer_malformed,
         }
     }
 
@@ -207,6 +211,7 @@ impl Recv {
             }
         }
 
+        let mut malformed = false;
         {
             use super::stream::ContentLength;
             use http::header;
@@ -215,6 +220,11 @@ impl Recv {
             for content_length in frame.fields().get_all(header::CONTENT_LENGTH) {
                 let content_length = match frame::parse_u64(content_length.as_bytes()) {
                     Ok(v) => v,
+                    Err(_) if self.answer_malformed => {
+                        malformed = true;
+                        first_content_length = None;
+                        break;
+                    }
                     Err(_) => {
                         proto_err!(stream: "could not parse content-length; stream={:?}", stream.id);
                         return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
@@ -271,7 +281,7 @@ impl Recv {
         }
 
         let stream_id = frame.stream_id();
-        let (pseudo, fields) = frame.into_parts();
+        let (mut pseudo, fields) = frame.into_parts();
 
         if pseudo.protocol.is_some()
             && counts.peer().is_server()
@@ -287,9 +297,33 @@ impl Recv {
         }
 
         if !pseudo.is_informational() {
-            let message = counts
+            let mut connect = false;
+            if self.answer_malformed {
+                if let Some(authority) = pseudo.authority.take() {
+                    match authority.parse::<http::uri::Authority>() {
+                        Ok(_) => pseudo.authority = Some(authority),
+                        Err(_) => malformed = true,
+                    }
+                }
+                connect = pseudo.method == Some(http::Method::CONNECT)
+                    && pseudo.protocol.is_none()
+                    && pseudo.scheme.is_some()
+                    && pseudo.path.is_some();
+                if connect {
+                    pseudo.method = Some(http::Method::GET);
+                }
+            }
+            let mut message = counts
                 .peer()
                 .convert_poll_message(pseudo, fields, stream_id)?;
+            if let peer::PollMessage::Server(request) = &mut message {
+                if connect {
+                    *request.method_mut() = http::Method::CONNECT;
+                }
+                if malformed {
+                    request.extensions_mut().insert(crate::ext::Malformed);
+                }
+            }
 
             // Push the frame onto the stream's recv buffer
             stream
@@ -1264,7 +1298,10 @@ impl Recv {
         T: AsyncWrite + Unpin,
         B: Buf,
     {
-        if let Some(incr) = self.flow.unclaimed_capacity(self.window_updates, self.in_flight_data) {
+        if let Some(incr) = self
+            .flow
+            .unclaimed_capacity(self.window_updates, self.in_flight_data)
+        {
             let frame = frame::WindowUpdate::new(StreamId::zero(), incr);
 
             // Ensure the codec has capacity
@@ -1436,6 +1473,7 @@ mod tests {
             window_updates: crate::Refresh::Half,
             connection_window_on_receive: 0,
             stream_boost: 0,
+            answer_malformed: false,
             peer_sized_data_frames: false,
         };
         let mut recv = Recv::new(peer::Dyn::Server, &config);

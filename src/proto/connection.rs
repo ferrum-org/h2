@@ -91,6 +91,8 @@ pub(crate) struct Config {
     pub connection_window_on_receive: u64,
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     pub stream_boost: WindowSize,
+    /// XRAY PATCH (section 24): [`crate::server::Builder::answer_malformed`].
+    pub answer_malformed: bool,
     pub peer_sized_data_frames: bool,
 }
 
@@ -160,6 +162,7 @@ where
                 window_updates: config.window_updates,
                 connection_window_on_receive: config.connection_window_on_receive,
                 stream_boost: config.stream_boost,
+                answer_malformed: config.answer_malformed,
                 peer_sized_data_frames: config.peer_sized_data_frames,
             }
         }

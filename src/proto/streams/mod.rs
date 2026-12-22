@@ -92,6 +92,8 @@ pub struct Config {
 
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     pub stream_boost: crate::proto::WindowSize,
+    /// XRAY PATCH (section 24): [`crate::server::Builder::answer_malformed`].
+    pub answer_malformed: bool,
 
     /// XRAY PATCH: DATA frames up to the peer's `SETTINGS_MAX_FRAME_SIZE`
     /// instead of one TLS record (§8).

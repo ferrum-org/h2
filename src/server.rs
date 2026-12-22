@@ -268,6 +268,9 @@ pub struct Builder {
     /// XRAY PATCH: when receive credit goes back.
     window_updates: crate::Refresh,
 
+    /// XRAY PATCH (section 24).
+    answer_malformed: bool,
+
     /// XRAY PATCH: return connection credit on receipt, like grpc-go
     /// (`u64::MAX`), or never (0).
     connection_window_on_receive: u64,
@@ -721,6 +724,7 @@ impl Builder {
             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
             data_frame_budget: proto::DataFrameBudget::Auto,
             window_updates: crate::window_updates_default(),
+            answer_malformed: crate::answer_malformed_default(),
             connection_window_on_receive: 0,
             peer_sized_data_frames: false,
             unadvertised_header_list_size: None,
@@ -1119,6 +1123,16 @@ impl Builder {
     /// [extended CONNECT protocol]: https://datatracker.ietf.org/doc/html/rfc8441#section-4
     pub fn enable_connect_protocol(&mut self) -> &mut Self {
         self.settings.set_enable_connect_protocol(Some(1));
+        self
+    }
+
+    /// XRAY PATCH (section 24): hand over a request whose `:authority` or
+    /// `content-length` is malformed, marked [`crate::ext::Malformed`], and
+    /// a CONNECT with `:scheme` and `:path`, instead of resetting them, for
+    /// a server that answers them. Defaults to
+    /// [`crate::with_answered_malformed`].
+    pub fn answer_malformed(&mut self, enabled: bool) -> &mut Self {
+        self.answer_malformed = enabled;
         self
     }
 
@@ -1656,10 +1670,9 @@ where
                             settings: self.builder.settings.clone(),
                             data_frame_budget: self.builder.data_frame_budget,
                             window_updates: self.builder.window_updates,
-                            connection_window_on_receive: self
-                                .builder
-                                .connection_window_on_receive,
+                            connection_window_on_receive: self.builder.connection_window_on_receive,
                             stream_boost: 0,
+                            answer_malformed: self.builder.answer_malformed,
                             peer_sized_data_frames: self.builder.peer_sized_data_frames,
                         },
                     );

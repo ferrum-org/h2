@@ -404,6 +404,7 @@ mod tests {
             window_updates: crate::Refresh::Half,
             connection_window_on_receive: 0,
             stream_boost: 0,
+            answer_malformed: false,
             peer_sized_data_frames: false,
         }
     }

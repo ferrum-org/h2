@@ -11,6 +11,11 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostAsAuthority;
 
+/// XRAY PATCH (section 24): marks a malformed request that
+/// [`crate::server::Builder::answer_malformed`] hands over.
+#[derive(Clone, Copy, Debug)]
+pub struct Malformed;
+
 /// Represents the `:protocol` pseudo-header used by
 /// the [Extended CONNECT Protocol].
 ///

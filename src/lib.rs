@@ -189,6 +189,21 @@ std::thread_local! {
     static WINDOW_UPDATES: std::cell::Cell<Refresh> = const { std::cell::Cell::new(Refresh::Half) };
     static BROWSER: std::cell::Cell<Option<BrowserReceive>> = const { std::cell::Cell::new(None) };
     static CONN_ON_RECEIVE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static ANSWER_MALFORMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// XRAY PATCH (section 24): runs `f` with every `server::Builder` it creates
+/// on this thread defaulting to [`server::Builder::answer_malformed`]. For
+/// stacks such as hyper that build h2 themselves.
+pub fn with_answered_malformed<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ANSWER_MALFORMED.with(|a| a.set(self.0));
+        }
+    }
+    let _reset = Reset(ANSWER_MALFORMED.with(|a| a.replace(true)));
+    f()
 }
 
 fn with_window_updates<R>(refresh: Refresh, f: impl FnOnce() -> R) -> R {
@@ -249,6 +264,10 @@ pub(crate) fn connection_window_on_receive_default() -> u64 {
 
 pub(crate) fn window_updates_default() -> Refresh {
     WINDOW_UPDATES.with(|w| w.get())
+}
+
+pub(crate) fn answer_malformed_default() -> bool {
+    ANSWER_MALFORMED.with(|a| a.get())
 }
 
 pub(crate) fn browser_default() -> Option<BrowserReceive> {

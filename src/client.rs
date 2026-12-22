@@ -698,7 +698,11 @@ impl Builder {
             connection_window_on_receive: crate::connection_window_on_receive_default(),
             browser: crate::browser_default(),
             peer_sized_data_frames: false,
-            pseudo_header_order: Default::default(),
+            pseudo_header_order: match crate::browser_default().map(|b| b.credit) {
+                Some(crate::BrowserCredit::Chrome) => PseudoHeaderOrder::XrayMasque,
+                Some(crate::BrowserCredit::Firefox) => PseudoHeaderOrder::Firefox,
+                None => PseudoHeaderOrder::default(),
+            },
         }
     }
 
@@ -1451,6 +1455,7 @@ where
                 window_updates: builder.window_updates,
                 connection_window_on_receive: builder.connection_window_on_receive,
                 stream_boost: builder.browser.map_or(0, |b| b.stream_boost),
+                answer_malformed: false,
                 peer_sized_data_frames: builder.peer_sized_data_frames,
             },
         );
@@ -1497,7 +1502,9 @@ where
     /// again changes `max_window` for later growth.
     pub fn set_stream_window_growth(&mut self, pool: &'static AtomicUsize, max_window: u32) {
         assert!(max_window <= proto::MAX_WINDOW_SIZE);
-        self.inner.streams().set_stream_window_growth(pool, max_window);
+        self.inner
+            .streams()
+            .set_stream_window_growth(pool, max_window);
     }
 
     /// Set a new `INITIAL_WINDOW_SIZE` setting (in octets) for stream-level

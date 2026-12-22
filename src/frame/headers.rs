@@ -86,8 +86,10 @@ pub enum PseudoHeaderOrder {
     GoHttp,
     /// grpc-go: `:method :scheme :path :authority`.
     GrpcGo,
-    /// Xray's MASQUE HTTP/2 client: `:method :authority :scheme :path`.
+    /// Chromium and Xray's MASQUE client: `:method :authority :scheme :path`.
     XrayMasque,
+    /// Firefox: `:method :path :authority :scheme`.
+    Firefox,
 }
 
 #[derive(Debug)]
@@ -747,6 +749,7 @@ impl Iterator for Iter {
                 PseudoHeaderOrder::GoHttp => [authority, method, path, scheme],
                 PseudoHeaderOrder::GrpcGo => [method, scheme, path, authority],
                 PseudoHeaderOrder::XrayMasque => [method, authority, scheme, path],
+                PseudoHeaderOrder::Firefox => [method, path, authority, scheme],
             };
             if let Some(field) = order.iter().find_map(|take| take(pseudo)) {
                 return Some(field);

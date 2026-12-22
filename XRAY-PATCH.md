@@ -516,6 +516,19 @@ does the same, so it must tell its probes apart and drop a lost one.
   edge, due credit kept until it goes, upstream's and x/net's rules
   unchanged).
 
+## 24. Browsers' pseudo-header order, and malformed requests a server answers
+
+- `frame::PseudoHeaderOrder::Firefox` is `:method :path :authority :scheme`
+  (captured from Firefox 148, 156 and 162; Chromium's is the MASQUE
+  client's order). A `client::Builder` made under `with_browser_receive`
+  takes its browser's order.
+- `server::Builder::answer_malformed` (`with_answered_malformed` for hyper):
+  a request whose `:authority` or `content-length` does not parse reaches
+  the server marked `ext::Malformed`, without that authority, and so does a
+  CONNECT with `:scheme` and `:path`, where h2 resets the stream. nginx
+  answers these with its 400 and 405 pages. Off by default.
+- Tests: `xray-transport-factory` `nginx_answers` and `browser_h2`.
+
 ## Build manifest
 
 `Cargo.toml` adds tokio's `time` feature (section 7) and tokio's `test-util`
