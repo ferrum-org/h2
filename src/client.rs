@@ -1459,6 +1459,7 @@ where
                 nginx: None,
                 browser: builder.browser.map(|b| b.credit),
                 peer_sized_data_frames: builder.peer_sized_data_frames,
+                go_send_growth: None,
             },
         );
         let send_request = SendRequest {

@@ -824,6 +824,9 @@ impl Inner {
                     return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
                 }
 
+                self.actions
+                    .send
+                    .stream_read(frame.size_increment(), &mut stream);
                 let res = self
                     .actions
                     .send

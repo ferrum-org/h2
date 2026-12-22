@@ -103,6 +103,7 @@ pub(crate) struct Config {
     /// XRAY PATCH (section 24): the browser a client sends its requests as.
     pub browser: Option<crate::BrowserCredit>,
     pub peer_sized_data_frames: bool,
+    pub go_send_growth: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -174,6 +175,7 @@ where
                 answer_malformed: config.answer_malformed || config.nginx.is_some(),
                 browser: config.browser,
                 peer_sized_data_frames: config.peer_sized_data_frames,
+                go_send_growth: config.go_send_growth,
             }
         }
         let nginx = config.nginx.map(NginxLimits::new);
