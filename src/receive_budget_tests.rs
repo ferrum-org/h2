@@ -335,3 +335,49 @@ async fn a_post_that_goes_on_for_another_gets_the_window_it_earned() {
         START as u32
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn uploads_to_a_site_that_paused_go_on_from_where_they_stopped() {
+    const POST: usize = MIB;
+    for (size, paused_at) in [(8 * MIB, 0), (8 * MIB, 3 * MIB), (256 * MIB, 40 * MIB)] {
+        let (client, server) = link(ROUND_TRIP);
+        let budget = ReceiveBudget::new(size);
+        let mut streams = listen(server, &budget);
+        let sender = dial(client, None).await;
+        let upload = tokio::spawn({
+            let sender = sender.clone();
+            async move {
+                for _ in 0..64 {
+                    let (response, mut send) = post(&sender).await;
+                    assert!(write(&mut send, vec![0; POST].into()).await);
+                    send.send_data(Bytes::new(), true).unwrap();
+                    response.await.unwrap();
+                }
+            }
+        });
+        let (mut got, mut earned, mut paused) = (0, 0, false);
+        for _ in 0..64 {
+            let (request, mut respond) = next(&mut streams).await;
+            let mut body = request.into_body();
+            body.flow_control().inherit_window(earned);
+            while let Some(data) = body.data().await {
+                let n = data.unwrap().len();
+                got += n;
+                if got > paused_at && !paused {
+                    paused = true;
+                    tokio::time::sleep(Duration::from_secs(600)).await;
+                }
+                body.flow_control().release_capacity(n).unwrap();
+            }
+            earned = body.flow_control().earned_window();
+            respond
+                .send_response(http::Response::new(()), true)
+                .unwrap();
+        }
+        assert_eq!(got, 64 * POST);
+        upload.await.unwrap();
+        drop(sender);
+        tokio::time::sleep(SETTLED).await;
+        assert_eq!(budget.free(), size);
+    }
+}
