@@ -12,6 +12,11 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
+/// XRAY PATCH (section 31): how many times `stalled_past` a connection holds
+/// before its credit waits for the reads: its peer does not take the lowered
+/// window, or what it held under way has been in long since.
+const IGNORED_AT: u64 = 3;
+
 #[derive(Debug)]
 pub(super) struct Recv {
     /// Initial window size of remote initiated streams
@@ -1032,13 +1037,15 @@ impl Recv {
         // Update stream level flow control
         stream
             .recv_flow
-            .send_data(sz)
+            .dec_recv_window(sz)
             .map_err(proto::Error::library_go_away)?;
 
         // Track the data as in-flight
         stream.in_flight_recv_data += sz;
         self.unread += sz as u64;
+        let ignored = u64::from(self.stalled_past) * IGNORED_AT;
         let owed = match &self.account {
+            Some(_) if ignored > 0 && self.unread > ignored => sz,
             Some(account) => {
                 let held = stream.in_flight_recv_data - stream.conn_owed;
                 stream.loan.receive(account, held)
