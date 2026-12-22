@@ -573,6 +573,7 @@ does the same, so it must tell its probes apart and drop a lost one.
   `MAX_CONCURRENT_STREAMS` at once, under the lock that counts the streams. A
   client with a pool sends it on another connection; in h2's queue it could
   wait behind tunnels that never end, or that wait for this very request.
+  `SendRequest::has_room` tells beforehand.
 - `SendStream::poll_request_sent`: a client whose body cannot be repeated
   begins it once the request left.
 - Tests: `xray-transport` `h2::client`.
