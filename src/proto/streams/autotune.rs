@@ -1,8 +1,10 @@
 use super::store;
 use super::stream::Stream;
+use crate::frame::StreamId;
 use crate::proto::{WindowSize, MAX_WINDOW_SIZE};
 use crate::{GrowthBudget, ReceiveAutotune};
 
+use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -21,6 +23,14 @@ const SOFT_GAIN: Gain = Gain(1, 1);
 const SEND_GAIN: Gain = Gain(2, 1);
 const LONGEST_CREDIT_LOOP: Gain = Gain(8, 1);
 const LEAST_STREAM_WINDOW: WindowSize = 32 * 1024;
+const PAST_HALF: WindowSize = 16 * 1024;
+/// How long past two least round trips credit may take.
+const CREDIT_SLACK: Duration = Duration::from_millis(500);
+/// The round trip taken before any sample.
+const UNSAMPLED_RTT: Duration = Duration::from_millis(100);
+/// How soon a reader that credits early credits again: well below
+/// Chromium's 5 s.
+const EARLY_CREDIT_WITHIN: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Default)]
 pub(super) struct PathModel {
@@ -230,9 +240,19 @@ impl Drop for Autotune {
     }
 }
 
+/// When a stream's reader credits what it read, as far as it showed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Reader {
+    #[default]
+    Unknown,
+    /// In steps that fit in the floor: capped there, it still goes on.
+    Early,
+    /// In larger steps, or not in time.
+    Late,
+}
+
 /// How much DATA a stream may have out: sent and not credited, or assigned
-/// to be sent. Always `floor`; past it what its credit earns, while the
-/// connection's `budget` lasts.
+/// to be sent.
 #[derive(Debug)]
 pub(super) struct SendCap {
     floor: WindowSize,
@@ -240,22 +260,15 @@ pub(super) struct SendCap {
     /// What the streams have out past their floors: the sum of their
     /// `send_growth`.
     growth: u64,
-    /// The peer credits as it reads, not only once much of its window is
-    /// read.
-    early_credit: bool,
+    /// What the connection's streams showed, for those that did not yet.
+    peer: Reader,
     /// The peer's SETTINGS_INITIAL_WINDOW_SIZE, and the smallest it sent.
     peer_initial: WindowSize,
     peer_smallest: WindowSize,
+    credit_deadlines: VecDeque<(Instant, StreamId)>,
     rtt: MinRtt,
     bound: Option<Instant>,
 }
-
-/// What a peer that credits past half its window must be sent past the half.
-const PAST_HALF: WindowSize = 16 * 1024;
-
-/// How soon a peer that credits as it reads credits a stream again. Well
-/// below Chromium's 5 s.
-const EARLY_CREDIT_WITHIN: Duration = Duration::from_secs(1);
 
 impl SendCap {
     pub(super) fn new(
@@ -267,9 +280,10 @@ impl SendCap {
             floor,
             budget: budget.map_or(u64::MAX, u64::from),
             growth: 0,
-            early_credit: false,
+            peer: Reader::Unknown,
             peer_initial,
             peer_smallest: MAX_WINDOW_SIZE,
+            credit_deadlines: VecDeque::new(),
             rtt: MinRtt::default(),
             bound: None,
         }
@@ -280,26 +294,40 @@ impl SendCap {
         self.peer_smallest = self.peer_smallest.min(size);
     }
 
+    pub(super) fn early_peer(&self) -> bool {
+        self.peer == Reader::Early
+    }
+
+    fn reader(&self, stream: &store::Ptr) -> Reader {
+        match stream.send_reader {
+            Reader::Unknown => self.peer,
+            known => known,
+        }
+    }
+
+    fn cap(&self, stream: &store::Ptr) -> WindowSize {
+        match self.reader(stream) {
+            Reader::Early => {
+                let free = self.budget.saturating_sub(self.growth);
+                let affords =
+                    free.saturating_add(u64::from(self.floor) + u64::from(stream.send_growth));
+                let earned = u64::from(stream.send_cap).min(affords) as WindowSize;
+                earned.max(self.floor)
+            }
+            // Enough for the credit of a peer that waits for half its window,
+            // and leaves the other half, by which `shows_early` tells.
+            Reader::Unknown => (self.peer_initial / 2 + PAST_HALF).max(self.floor),
+            Reader::Late => MAX_WINDOW_SIZE,
+        }
+    }
+
     fn out(&self, stream: &Stream) -> i64 {
         stream.send_unacked + i64::from(stream.send_flow.available().as_size())
     }
 
-    fn cap(&self, stream: &store::Ptr) -> WindowSize {
-        let free = self.budget.saturating_sub(self.growth);
-        let affords = free.saturating_add(u64::from(self.floor) + u64::from(stream.send_growth));
-        let earned = u64::from(stream.send_cap).min(affords) as WindowSize;
-        earned.max(self.least())
-    }
-
-    /// What a stream may have out whatever the budget. A peer may credit
-    /// nothing before half its window is read (Chromium) and looks like a
-    /// stopped reader until then: with less than that it would never go on.
-    fn least(&self) -> WindowSize {
-        if self.early_credit {
-            return self.floor;
-        }
-        self.floor
-            .max((self.peer_initial / 2).saturating_add(PAST_HALF))
+    pub(super) fn room(&self, stream: &store::Ptr) -> WindowSize {
+        let room = i64::from(self.cap(stream)) - self.out(stream);
+        room.clamp(0, i64::from(MAX_WINDOW_SIZE)) as WindowSize
     }
 
     /// Counts what `stream` has out past its floor, after a change of it.
@@ -317,6 +345,32 @@ impl SendCap {
         self.count(stream);
     }
 
+    /// `stream` has its whole cap out. If no credit comes in time, its
+    /// reader waits for more than that before it credits, or stopped.
+    pub(super) fn await_credit(&mut self, stream: &mut store::Ptr) {
+        if stream.send_reader == Reader::Early || self.room(stream) > 0 {
+            return;
+        }
+        let rtt = self.rtt.min().unwrap_or(UNSAMPLED_RTT);
+        let deadline = Instant::now() + rtt * 2 + CREDIT_SLACK;
+        stream.send_credit_deadline = Some(deadline);
+        self.credit_deadlines.push_back((deadline, stream.id));
+    }
+
+    pub(super) fn next_credit_deadline(&self) -> Option<Instant> {
+        self.credit_deadlines.front().map(|&(at, _)| at)
+    }
+
+    pub(super) fn pop_overdue(&mut self, now: Instant) -> Option<(Instant, StreamId)> {
+        let overdue = self.next_credit_deadline()? <= now;
+        overdue.then(|| self.credit_deadlines.pop_front())?
+    }
+
+    pub(super) fn credit_overdue(&mut self, stream: &mut store::Ptr) {
+        stream.send_credit_deadline = None;
+        stream.send_reader = Reader::Late;
+    }
+
     pub(super) fn rtt_sample(&mut self, rtt: Duration, now: Instant) {
         self.rtt.sample(rtt, now);
     }
@@ -331,15 +385,13 @@ impl SendCap {
 
     /// `stream` wants more than its cap.
     pub(super) fn capped(&mut self, stream: &mut store::Ptr, now: Instant) {
+        if self.reader(stream) != Reader::Early {
+            return;
+        }
         stream.send_limited = true;
         if stream.send_model.full {
             self.bound = Some(now);
         }
-    }
-
-    pub(super) fn room(&self, stream: &store::Ptr) -> WindowSize {
-        let room = i64::from(self.cap(stream)) - self.out(stream);
-        room.clamp(0, i64::from(MAX_WINDOW_SIZE)) as WindowSize
     }
 
     pub(super) fn sent(&self, stream: &mut store::Ptr, len: WindowSize, now: Instant) {
@@ -347,33 +399,49 @@ impl SendCap {
         stream.send_model.begin(now);
     }
 
-    /// A WINDOW_UPDATE of `credit` for `stream`.
-    pub(super) fn credited(&mut self, stream: &mut store::Ptr, credit: WindowSize, now: Instant) {
+    /// A WINDOW_UPDATE of `credit` for `stream`; whether it tells something
+    /// new about the peer.
+    pub(super) fn credited(
+        &mut self,
+        stream: &mut store::Ptr,
+        credit: WindowSize,
+        now: Instant,
+    ) -> bool {
         let sent = stream.send_unacked.clamp(0, i64::from(MAX_WINDOW_SIZE)) as WindowSize;
         let last = stream.send_credited.replace(now);
-        self.early_credit |= self.shows_early_credit(credit, sent, last, now);
+        let known = self.peer;
+        if credit > self.floor {
+            if stream.send_reader != Reader::Early {
+                stream.send_reader = Reader::Late;
+            }
+            if !self.early_peer() {
+                self.peer = Reader::Late;
+            }
+        } else if self.early_peer() || self.shows_early(stream, credit, last, now) {
+            stream.send_reader = Reader::Early;
+            self.peer = Reader::Early;
+        }
+        stream.send_credit_deadline = None;
         stream.send_unacked -= i64::from(credit);
         self.follow_rate(stream, credit.min(sent), now);
         self.count(stream);
+        self.peer != known
     }
 
-    /// Whether `credit` for a stream with `sent` bytes not credited, whose
-    /// `last` credit came before, could not be a late-crediting peer's.
-    /// With half its window left such a peer returns more than an eighth of
-    /// it at once (upstream h2 credits half of what is left, Chromium half
-    /// of all). Chromium sends less only once per stream after its HEADERS
-    /// and 5 s after the last credit. After a larger SETTINGS credit may
-    /// still go by the window before.
-    fn shows_early_credit(
+    /// Whether `credit`, no more than the floor, shows a reader that goes on
+    /// at the floor. Others credit as little only once their window is
+    /// almost used up (upstream h2, half of what is left), 5 s after the
+    /// last credit (Chromium, whatever was read), once as a stream begins
+    /// (Chromium), or by a window smaller than SETTINGS now give.
+    fn shows_early(
         &self,
+        stream: &store::Ptr,
         credit: WindowSize,
-        sent: WindowSize,
         last: Option<Instant>,
         now: Instant,
     ) -> bool {
-        let window = self.peer_initial.min(self.peer_smallest);
-        credit <= window / 8
-            && sent <= self.least()
+        let left = stream.send_flow.window_size().min(self.peer_smallest);
+        credit <= left / 8
             && last.map_or(false, |at| {
                 now.saturating_duration_since(at) < EARLY_CREDIT_WITHIN
             })

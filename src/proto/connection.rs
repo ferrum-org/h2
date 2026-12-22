@@ -9,6 +9,7 @@ use super::ping_pong::ReceivedPing;
 
 use bytes::Bytes;
 use futures_core::Stream;
+use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -53,11 +54,15 @@ where
     /// Ping/pong handler
     ping_pong: PingPong,
 
+    settings_first: bool,
+
     /// Connection settings
     settings: Settings,
 
     /// Stream state handler
     streams: Streams<B, P>,
+
+    credit_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
 
     /// A `tracing` span tracking the lifetime of the connection.
     span: tracing::Span,
@@ -98,6 +103,7 @@ pub(crate) struct Config {
     pub receive_autotune: Option<crate::ReceiveAutotune>,
     pub send_cap: Option<(WindowSize, Option<WindowSize>)>,
     pub settings_sent: tokio::time::Instant,
+    pub settings_first: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -189,8 +195,10 @@ where
                 go_away: GoAway::new(),
                 pending_refusal: None,
                 ping_pong,
+                settings_first: config.settings_first,
                 settings: Settings::new(config.settings, config.settings_sent),
                 streams,
+                credit_deadline: None,
                 span,
                 _phantom: PhantomData,
             },
@@ -383,6 +391,11 @@ where
                             // This will also handle flushing `self.codec`
                             ready!(self.inner.streams.poll_complete(cx, &mut self.codec))?;
 
+                            if self.inner.poll_credit_deadline(cx).is_ready() {
+                                self.inner.streams.uncap_overdue_streams();
+                                continue;
+                            }
+
                             if (self.inner.error.is_some()
                                 || self.inner.go_away.should_close_on_idle())
                                 && !self.inner.streams.has_streams()
@@ -447,7 +460,8 @@ where
             if frame.is_some() {
                 self.inner.ping_pong.frame_received();
                 let settings = matches!(&frame, Some(frame::Frame::Settings(s)) if !s.is_ack());
-                if !settings && !self.inner.settings.received_initial() {
+                if self.inner.settings_first && !settings && !self.inner.settings.received_initial()
+                {
                     proto_err!(conn: "first frame is not SETTINGS");
                     return Poll::Ready(Err(Error::library_go_away(Reason::PROTOCOL_ERROR)));
                 }
@@ -482,6 +496,19 @@ where
     P: Peer,
     B: Buf,
 {
+    fn poll_credit_deadline(&mut self, cx: &mut Context) -> Poll<()> {
+        let Some(at) = self.streams.next_credit_deadline() else {
+            return Poll::Pending;
+        };
+        let sleep = self
+            .credit_deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
+        if sleep.deadline() != at {
+            sleep.as_mut().reset(at);
+        }
+        sleep.as_mut().poll(cx)
+    }
+
     fn as_dyn(&mut self) -> DynConnection<'_, B> {
         let ConnectionInner {
             state,

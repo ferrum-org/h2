@@ -280,6 +280,8 @@ pub struct Builder {
 
     send_cap: Option<(u32, Option<u32>)>,
 
+    settings_first: bool,
+
     unadvertised_header_list_size: Option<u32>,
 }
 
@@ -739,6 +741,7 @@ impl Builder {
             peer_sized_data_frames: false,
             receive_autotune: crate::receive_autotune_default(),
             send_cap: None,
+            settings_first: false,
             unadvertised_header_list_size: None,
         }
     }
@@ -1173,11 +1176,18 @@ impl Builder {
     /// XRAY PATCH (section 25): a stream sends no more than `floor` bytes
     /// the client has not credited, or more as the client credits faster;
     /// with `growth`, the streams of a connection together no more than
-    /// that past their floors. Until the client shows that it credits as it
-    /// reads, every stream may be sent half its initial window and a frame,
-    /// so a client that credits only at half its window never stalls.
+    /// that past their floors. Only a stream whose client credits
+    /// it in small steps is held to this; any other gets the window the
+    /// client opened.
     pub fn send_cap(&mut self, floor: u32, growth: Option<u32>) -> &mut Self {
         self.send_cap = Some((floor, growth));
+        self
+    }
+
+    /// XRAY PATCH (section 1): refuses a client whose first frame is not
+    /// SETTINGS with GOAWAY `PROTOCOL_ERROR`. Off by default, as upstream.
+    pub fn settings_first(&mut self, required: bool) -> &mut Self {
+        self.settings_first = required;
         self
     }
 
@@ -1699,6 +1709,7 @@ where
                             peer_sized_data_frames: self.builder.peer_sized_data_frames,
                             receive_autotune: self.builder.receive_autotune.clone(),
                             send_cap: self.builder.send_cap,
+                            settings_first: self.builder.settings_first,
                             settings_sent: self.settings_sent,
                         },
                     );

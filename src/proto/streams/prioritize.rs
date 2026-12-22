@@ -135,7 +135,6 @@ impl Prioritize {
             .map_or(false, |cap| cap.rtt_probe_due(now))
     }
 
-    /// The peer's SETTINGS_INITIAL_WINDOW_SIZE changed.
     pub fn peer_initial_window(&mut self, size: WindowSize) {
         if let Some(cap) = &mut self.send_cap {
             cap.peer_initial_window(size);
@@ -164,18 +163,45 @@ impl Prioritize {
         }
     }
 
-    /// The peer credits `stream` with a WINDOW_UPDATE of `inc`; a larger
-    /// SETTINGS_INITIAL_WINDOW_SIZE opens the window too, but credits nothing.
     pub fn credited(&mut self, inc: WindowSize, stream: &mut store::Ptr) {
-        if let Some(cap) = &mut self.send_cap {
-            cap.credited(stream, inc, tokio::time::Instant::now());
+        let Some(cap) = &mut self.send_cap else {
+            return;
+        };
+        if !cap.credited(stream, inc, tokio::time::Instant::now()) {
+            return;
         }
+        stream.store_mut().for_each(|mut stream| {
+            if let Some(cap) = &mut self.send_cap {
+                cap.await_credit(&mut stream);
+            }
+            self.try_assign_capacity(&mut stream);
+        });
     }
 
     /// Counts what `stream` has out, after its assigned capacity changed.
     pub fn count_out(&mut self, stream: &mut Stream) {
         if let Some(cap) = &mut self.send_cap {
             cap.count(stream);
+        }
+    }
+
+    pub fn next_credit_deadline(&self) -> Option<tokio::time::Instant> {
+        self.send_cap.as_ref()?.next_credit_deadline()
+    }
+
+    pub fn uncap_overdue_streams(&mut self, now: tokio::time::Instant, store: &mut Store) {
+        while let Some(cap) = &mut self.send_cap {
+            let Some((deadline, id)) = cap.pop_overdue(now) else {
+                return;
+            };
+            let Some(mut stream) = store.find_mut(&id) else {
+                continue;
+            };
+            if stream.send_credit_deadline != Some(deadline) {
+                continue;
+            }
+            cap.credit_overdue(&mut stream);
+            self.try_assign_capacity(&mut stream);
         }
     }
 
@@ -915,7 +941,7 @@ impl Prioritize {
                     // Update the flow control
                     if let Some(cap) = &self.send_cap {
                         cap.sent(&mut stream, len, tokio::time::Instant::now());
-                        self.capped_data_sent = true;
+                        self.capped_data_sent |= cap.early_peer();
                     }
                     tracing::trace_span!("updating stream flow").in_scope(|| {
                         stream.send_data(len, self.max_buffer_size);
@@ -945,11 +971,11 @@ impl Prioritize {
                             }
                             (eos, len)
                         });
-                    // The last fragment, not the first of a split one: what
-                    // is still queued keeps the stream's growth.
-                    if frame.is_end_stream() {
-                        if let Some(cap) = &mut self.send_cap {
+                    if let Some(cap) = &mut self.send_cap {
+                        if frame.is_end_stream() {
                             cap.release(&mut stream);
+                        } else {
+                            cap.await_credit(&mut stream);
                         }
                     }
 
@@ -975,7 +1001,6 @@ impl Prioritize {
                     Frame::PushPromise(pp)
                 }
                 Some(Frame::Headers(headers)) => {
-                    // Trailers end the stream too.
                     if headers.is_end_stream() {
                         if let Some(cap) = &mut self.send_cap {
                             cap.release(&mut stream);

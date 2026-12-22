@@ -197,6 +197,13 @@ async fn read(body: &mut RecvStream, n: usize) -> usize {
     read
 }
 
+async fn read_a_little(body: &mut RecvStream) {
+    for _ in 0..2 {
+        read(body, CHUNK).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 async fn ping_rtt(ping: &mut crate::PingPong) -> Duration {
     let start = Instant::now();
     ping.ping(crate::Ping::opaque()).await.unwrap();
@@ -457,13 +464,13 @@ async fn capped_downloads_whose_readers_stop_or_crawl_hold_the_floor() {
     let link = link(64 * 1024, Duration::from_millis(10));
     serve_capped_downloads(link.server, 64 * MIB);
     let sender = xnet_client(link.client).await;
-    // Reads credit early, so the client is capped from here on.
     let mut first = open(&sender).await;
-    read(&mut first, 4 * CHUNK).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    read_a_little(&mut first).await;
     let mut stopped = Vec::new();
     for _ in 0..8 {
-        stopped.push(open(&sender).await);
+        let mut body = open(&sender).await;
+        read_a_little(&mut body).await;
+        stopped.push(body);
     }
     let mut slow = open(&sender).await;
     let start = Instant::now();
@@ -477,30 +484,21 @@ async fn capped_downloads_whose_readers_stop_or_crawl_hold_the_floor() {
     assert!(slow.flow_control().used_capacity() <= FLOOR as usize);
 }
 
-/// A client that has credited nothing may be one that credits only past
-/// half its window: its streams get that much, whatever the budget.
 #[tokio::test(start_paused = true)]
-async fn readers_that_stop_before_any_credit_hold_half_their_window_and_a_frame() {
-    for budget in [None, Some(MIB)] {
-        let link = link(64 * 1024, Duration::from_millis(10));
-        match budget {
-            None => serve_capped_downloads(link.server, 64 * MIB),
-            Some(growth) => serve_budgeted_downloads(link.server, growth, 64 * MIB),
-        }
-        let sender = xnet_client(link.client).await;
-        let mut stopped = Vec::new();
-        for _ in 0..8 {
-            stopped.push(open(&sender).await);
-        }
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        for body in &mut stopped {
-            assert_eq!(body.flow_control().used_capacity(), 2 * MIB + CHUNK);
-        }
+async fn readers_that_never_credit_hold_the_window_they_opened() {
+    let link = link(64 * 1024, Duration::from_millis(10));
+    serve_budgeted_downloads(link.server, MIB, 64 * MIB);
+    let sender = xnet_client(link.client).await;
+    let mut stopped = Vec::new();
+    for _ in 0..8 {
+        stopped.push(open(&sender).await);
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for body in &mut stopped {
+        assert_eq!(body.flow_control().used_capacity(), 4 * MIB);
     }
 }
 
-/// SETTINGS_INITIAL_WINDOW_SIZE opens the window without crediting what
-/// was sent: a stopped reader still holds the floor.
 #[tokio::test(start_paused = true)]
 async fn a_larger_initial_window_is_no_credit() {
     let link = link(64 * 1024, Duration::from_millis(10));
@@ -514,7 +512,7 @@ async fn a_larger_initial_window_is_no_credit() {
         .unwrap();
     let mut first = open_on(&sender, &mut connection).await;
     let drive = async {
-        read(&mut first, 4 * CHUNK).await;
+        read_a_little(&mut first).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
     tokio::select! {
@@ -522,6 +520,10 @@ async fn a_larger_initial_window_is_no_credit() {
         _ = drive => {}
     }
     let mut stopped = open_on(&sender, &mut connection).await;
+    tokio::select! {
+        _ = &mut connection => unreachable!(),
+        _ = read_a_little(&mut stopped) => {}
+    }
     for grow in [false, true] {
         if grow {
             connection.set_initial_window_size(8 * MIB as u32).unwrap();
@@ -604,8 +606,7 @@ async fn browser_client(io: DuplexStream, header_table: Option<u32>) -> client::
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_reader_crediting_at_half_its_window_is_not_capped_when_its_settings_say_a_header_table()
-{
+async fn a_reader_crediting_at_half_its_window_with_a_header_table_is_not_stalled() {
     let link = link(64 * 1024, Duration::from_millis(10));
     serve_capped_downloads(link.server, 64 * MIB);
     let sender = browser_client(link.client, Some(65536)).await;
@@ -622,8 +623,6 @@ async fn a_reader_crediting_at_half_its_window_without_a_header_table_is_not_sta
     read(&mut body, 16 * MIB).await;
 }
 
-/// Upstream h2's own receiving (hyper's too): credit once half the window
-/// is unclaimed, no header table.
 #[tokio::test(start_paused = true)]
 async fn an_h2_reader_with_its_default_credit_is_not_stalled() {
     let link = link(64 * 1024, Duration::from_millis(10));
@@ -835,8 +834,6 @@ async fn capped_downloads_that_stop_hold_their_floors_and_the_growth_budget() {
     );
 }
 
-/// A reader that credits at half its window gets its half from the
-/// budget: with 4 MiB it reads a Chromium window's worth on.
 #[tokio::test(start_paused = true)]
 async fn a_reader_crediting_at_half_its_window_is_not_stalled_within_the_budget() {
     let link = link(64 * 1024, Duration::from_millis(10));
@@ -846,29 +843,30 @@ async fn a_reader_crediting_at_half_its_window_is_not_stalled_within_the_budget(
     read(&mut body, 16 * MIB).await;
 }
 
-/// Once the client credits early, what streams that stopped before it have
-/// out counts against the budget: those opened later get what is left.
 #[tokio::test(start_paused = true)]
-async fn what_went_out_before_early_credit_counts_against_the_budget() {
-    const PAST_FLOOR: usize = 2 * MIB + CHUNK - FLOOR as usize;
-    for (growth, left) in [(4 * MIB, 4 * MIB - 2 * PAST_FLOOR), (2 * MIB, 0)] {
-        let link = link(64 * 1024, Duration::from_millis(10));
-        serve_budgeted_downloads(link.server, growth, usize::MAX);
-        let sender = xnet_client(link.client).await;
-        let mut stopped = [open(&sender).await, open(&sender).await];
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let mut read_on = open(&sender).await;
-        read(&mut read_on, 8 * MIB).await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        for body in &mut stopped {
-            assert_eq!(
-                body.flow_control().used_capacity(),
-                FLOOR as usize + PAST_FLOOR
-            );
-        }
-        let held = read_on.flow_control().used_capacity();
-        assert!(held <= FLOOR as usize + left, "{held} of {left} left");
+async fn readers_that_stop_after_their_first_credit_hold_their_floors_and_the_budget() {
+    const STREAMS: usize = 20;
+    const GROWTH: usize = 4 * MIB;
+    let link = link(64 * 1024, Duration::from_millis(10));
+    serve_budgeted_downloads(link.server, GROWTH, usize::MAX);
+    let sender = xnet_client(link.client).await;
+    let mut stopped = Vec::new();
+    for _ in 0..STREAMS {
+        let mut body = open(&sender).await;
+        read_a_little(&mut body).await;
+        stopped.push(body);
     }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let mut held = 0;
+    for body in &mut stopped {
+        let own = body.flow_control().used_capacity();
+        assert!(own >= FLOOR as usize - CHUNK, "{own} bytes held");
+        held += own;
+    }
+    assert!(
+        held <= STREAMS * FLOOR as usize + GROWTH,
+        "{held} bytes held past {STREAMS} floors and the budget"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1041,10 +1039,8 @@ async fn send_growth_stays_charged_until_the_last_data_fragment() {
     );
 }
 
-/// Downloads whose client credits at half its window all go on, also with
-/// a budget smaller than that half.
 #[tokio::test(start_paused = true)]
-async fn no_budget_stalls_late_crediting_downloads() {
+async fn late_crediting_downloads_share_the_link_whatever_the_budget() {
     for growth in [4 * MIB, 64 * 1024] {
         let link = link(64 * 1024, Duration::from_millis(10));
         serve_budgeted_downloads(link.server, growth, usize::MAX);
@@ -1061,15 +1057,13 @@ async fn no_budget_stalls_late_crediting_downloads() {
             reader.await.unwrap();
         }
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < Duration::from_secs(2),
             "{:?} with a budget of {growth}",
             start.elapsed()
         );
     }
 }
 
-/// Chromium opens each stream's window right after its HEADERS: that is
-/// no credit for DATA, on the first stream or a later one.
 #[tokio::test(start_paused = true)]
 async fn a_window_opened_with_the_request_is_no_early_credit() {
     let link = link(64 * 1024, Duration::from_millis(10));
@@ -1091,8 +1085,6 @@ async fn a_window_opened_with_the_request_is_no_early_credit() {
     }
 }
 
-/// What a stopped stream has out past its floor stays charged once the
-/// peer turns out to credit early.
 #[tokio::test(start_paused = true)]
 async fn a_stopped_stream_stays_charged_for_what_it_has_out() {
     const GROWTH: usize = 2 * MIB;
@@ -1100,13 +1092,134 @@ async fn a_stopped_stream_stays_charged_for_what_it_has_out() {
     serve_budgeted_downloads(link.server, GROWTH, 32 * MIB);
     let sender = xnet_client(link.client).await;
     let mut stopped = open(&sender).await;
+    read_a_little(&mut stopped).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    read(&mut stopped, CHUNK).await;
     let mut next = open(&sender).await;
     read(&mut next, 8 * MIB).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let held = stopped.flow_control().used_capacity() + next.flow_control().used_capacity();
     assert!(held <= 2 * FLOOR as usize + GROWTH, "{held} bytes held");
+}
+
+async fn client_crediting_as_told(io: DuplexStream, window: usize) -> client::SendRequest<Bytes> {
+    let (sender, connection) = client::Builder::new()
+        .initial_window_size(window as u32)
+        .initial_connection_window_size(64 * MIB as u32)
+        .eager_window_updates(true)
+        .handshake::<_, Bytes>(io)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    sender
+}
+
+async fn read_crediting_every(mut body: RecvStream, every: usize, n: usize) {
+    let (mut got, mut owed) = (0, 0);
+    while got < n {
+        let next = tokio::time::timeout(Duration::from_secs(5), body.data());
+        let chunk = next.await.expect("DATA stalled").unwrap().unwrap();
+        got += chunk.len();
+        owed += chunk.len();
+        if owed >= every {
+            body.flow_control().release_capacity(owed).unwrap();
+            owed = 0;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_is_not_stalled_however_much_it_reads_before_each_credit() {
+    for window in [MIB, 4 * MIB, 8 * MIB] {
+        for every in [1, window / 64, window / 8, window / 3, window / 2, window] {
+            for growth in [MIB, usize::MAX] {
+                let link = link(64 * 1024, Duration::from_millis(10));
+                if growth == usize::MAX {
+                    serve_capped_downloads(link.server, 32 * MIB);
+                } else {
+                    serve_budgeted_downloads(link.server, growth, 32 * MIB);
+                }
+                let sender = client_crediting_as_told(link.client, window).await;
+                let body = open(&sender).await;
+                let start = Instant::now();
+                read_crediting_every(body, every, 32 * MIB).await;
+                let took = start.elapsed();
+                assert!(
+                    took < Duration::from_secs(5),
+                    "{took:?} crediting every {every} of {window}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn readers_of_one_connection_that_credit_early_late_and_never_do_not_stall_each_other() {
+    const WINDOW: usize = 4 * MIB;
+    let credits = [CHUNK, 512 * 1024, WINDOW / 2, WINDOW];
+    for first in 0..credits.len() {
+        let link = link(64 * 1024, Duration::from_millis(10));
+        serve_budgeted_downloads(link.server, MIB, 32 * MIB);
+        let sender = client_crediting_as_told(link.client, WINDOW).await;
+        let mut readers = Vec::new();
+        let mut stopped = Vec::new();
+        for i in 0..credits.len() {
+            let every = credits[(first + i) % credits.len()];
+            stopped.push(open(&sender).await);
+            let body = open(&sender).await;
+            readers.push(tokio::spawn(read_crediting_every(body, every, 32 * MIB)));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        for reader in readers {
+            reader.await.unwrap();
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_reader_that_once_ran_its_window_dry_is_not_stalled() {
+    let link = link(64 * 1024, Duration::from_millis(10));
+    serve_capped_downloads(link.server, 64 * MIB);
+    let (sender, connection) = client::Builder::new()
+        .initial_window_size(4 * MIB as u32)
+        .initial_connection_window_size(16 * MIB as u32)
+        .handshake::<_, Bytes>(link.client)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let mut body = open(&sender).await;
+    for _ in 0..20 {
+        read(&mut body, MIB).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    for _ in 0..200 {
+        read(&mut body, CHUNK).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Once the client credits early, what streams that stopped before it have
+/// out counts against the budget: those opened later get what is left.
+#[tokio::test(start_paused = true)]
+async fn what_went_out_before_early_credit_counts_against_the_budget() {
+    const PAST_FLOOR: usize = 4 * MIB - FLOOR as usize;
+    for (growth, left) in [(8 * MIB, 8 * MIB - 2 * PAST_FLOOR), (2 * MIB, 0)] {
+        let link = link(64 * 1024, Duration::from_millis(10));
+        serve_budgeted_downloads(link.server, growth, usize::MAX);
+        let sender = xnet_client(link.client).await;
+        let mut stopped = [open(&sender).await, open(&sender).await];
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut read_on = open(&sender).await;
+        read(&mut read_on, 8 * MIB).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        for body in &mut stopped {
+            assert_eq!(
+                body.flow_control().used_capacity(),
+                FLOOR as usize + PAST_FLOOR
+            );
+        }
+        let held = read_on.flow_control().used_capacity();
+        assert!(held <= FLOOR as usize + left, "{held} of {left} left");
+    }
 }
 
 /// A stream keeps nothing of the budget once all it sent is credited, or
@@ -1160,13 +1273,13 @@ async fn a_client_raising_its_initial_window_is_not_taken_to_credit_early() {
     let link = link(64 * 1024, Duration::from_millis(10));
     serve_capped_downloads(link.server, 64 * MIB);
     let (sender, mut connection) = client::Builder::new()
-        .initial_window_size(MIB as u32)
+        .initial_window_size(INITIAL as u32)
         .initial_connection_window_size(64 * MIB as u32)
         .handshake::<_, Bytes>(link.client)
         .await
         .unwrap();
     let mut body = open_on(&sender, &mut connection).await;
-    for size in [MIB, 8 * MIB] {
+    for size in [INITIAL, 4 * MIB] {
         connection.set_initial_window_size(size as u32).unwrap();
         tokio::select! {
             _ = &mut connection => unreachable!(),
@@ -1230,4 +1343,34 @@ async fn small_credit_of_a_late_crediting_client_is_no_early_credit() {
     }
     let mut body = open(&sender).await;
     read(&mut body, 16 * MIB).await;
+}
+
+/// Chromium credits whatever was read once its last credit is 5 s old. A
+/// stream that trickles (a tunnel that idles) and then downloads goes on.
+#[tokio::test(start_paused = true)]
+async fn a_chromium_stream_that_trickles_first_is_not_stalled_when_it_downloads() {
+    let link = link(64 * 1024, Duration::from_millis(10));
+    let io = link.server;
+    tokio::spawn(async move {
+        let mut server = server::Builder::new()
+            .send_cap(FLOOR, None)
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        while let Some(Ok((_, mut respond))) = server.accept().await {
+            let mut send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            tokio::spawn(async move {
+                for _ in 0..4 {
+                    send.send_data(Bytes::from(vec![7; CHUNK]), false).unwrap();
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                }
+                send_whole_body(send, 16 * MIB).await;
+            });
+        }
+    });
+    let sender = browser_client(link.client, None).await;
+    let mut body = open(&sender).await;
+    read(&mut body, 4 * CHUNK + 16 * MIB).await;
 }

@@ -117,6 +117,10 @@ pub(super) struct Stream {
 
     pub send_limited: bool,
 
+    pub send_reader: super::autotune::Reader,
+
+    pub send_credit_deadline: Option<tokio::time::Instant>,
+
     /// Next node in the linked list of streams waiting to send window updates.
     pub next_window_update: Option<store::Key>,
 
@@ -231,6 +235,8 @@ impl Stream {
             send_model: Default::default(),
             send_paid: 0,
             send_limited: false,
+            send_reader: Default::default(),
+            send_credit_deadline: None,
             next_window_update: None,
             is_pending_window_update: false,
             reset_at: None,

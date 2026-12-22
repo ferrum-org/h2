@@ -1500,6 +1500,7 @@ where
                 peer_sized_data_frames: builder.peer_sized_data_frames,
                 receive_autotune: builder.receive_autotune.clone(),
                 send_cap: None,
+                settings_first: false,
                 settings_sent,
             },
         );
