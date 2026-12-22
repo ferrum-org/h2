@@ -569,6 +569,9 @@ does the same, so it must tell its probes apart and drop a lost one.
   below its last stream ID: a graceful GOAWAY names 2^31-1 first, and h2 went
   on opening the streams that waited. It fails with the peer's GOAWAY, as
   the streams above the last ID do.
+- A client whose write fails first takes the frames already received
+  (`Connection::recv_rest`), then ends with the error. The peer's GOAWAY or
+  REFUSED_STREAM among them, or a whole response, was lost before.
 - `client::Builder::refuse_over_limit`, off by default: once all that can go
   out has, a request still over the peer's `MAX_CONCURRENT_STREAMS` is refused
   (`Send::pop_over_limit`). A client with a pool sends it on another

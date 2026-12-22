@@ -361,15 +361,22 @@ where
             match self.inner.state {
                 // When open, continue to poll a frame
                 State::Open => {
-                    let result = match self.poll2(cx) {
+                    let polled = match self.poll2(cx) {
+                        // Ensure all window updates have been sent.
+                        //
+                        // This will also handle flushing `self.codec`
+                        Poll::Pending => {
+                            match ready!(self.inner.streams.poll_complete(cx, &mut self.codec)) {
+                                Ok(()) => Poll::Pending,
+                                Err(e) => Poll::Ready(Err(e.into())),
+                            }
+                        }
+                        ready => ready,
+                    };
+                    let result = match polled {
                         Poll::Ready(result) => result,
                         // The connection is not ready to make progress
                         Poll::Pending => {
-                            // Ensure all window updates have been sent.
-                            //
-                            // This will also handle flushing `self.codec`
-                            ready!(self.inner.streams.poll_complete(cx, &mut self.codec))?;
-
                             let fatal = self.inner.nginx.as_ref().is_some_and(|n| n.fatal);
                             if fatal && !self.inner.streams.has_streams() {
                                 self.inner.as_dyn().go_away_now(Reason::PROTOCOL_ERROR);
@@ -388,6 +395,9 @@ where
                         }
                     };
 
+                    if matches!(result, Err(Error::Io(..))) && !P::r#dyn().is_server() {
+                        self.recv_rest(cx);
+                    }
                     self.inner.as_dyn().handle_poll2_result(result)?
                 }
                 State::Closing(reason, initiator) => {
@@ -456,6 +466,19 @@ where
                 ReceivedFrame::Done => {
                     return Poll::Ready(Ok(()));
                 }
+            }
+        }
+    }
+
+    /// XRAY PATCH (section 26): what the peer said before a write to it failed.
+    fn recv_rest(&mut self, cx: &mut Context) {
+        while let Poll::Ready(Some(Ok(frame))) = Pin::new(&mut self.codec).poll_next(cx) {
+            if matches!(frame, frame::Frame::Ping(_)) {
+                continue;
+            }
+            match self.inner.as_dyn().recv_frame(Some(frame)) {
+                Ok(_) | Err(Error::Reset(..)) => {}
+                Err(_) => return,
             }
         }
     }
