@@ -348,6 +348,10 @@ where
         self.inner.streams.has_streams()
     }
 
+    pub(crate) fn has_unsent_data(&self) -> bool {
+        self.codec.has_unflushed_data() || self.inner.streams.has_unsent_data()
+    }
+
     /// Checks if there are any streams or references left
     pub fn has_streams_or_other_references(&self) -> bool {
         // If we poll() and realize that there are no streams or references

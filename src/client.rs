@@ -1424,6 +1424,8 @@ where
 
 // ===== impl Connection =====
 
+const CHROME_HEADERS_FRAME: usize = (1 << 14) - 1;
+
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 impl<T, B> Connection<T, B>
@@ -1457,6 +1459,9 @@ where
         let mut settings = builder.settings.clone();
         if let Some(browser) = builder.browser {
             settings.set_max_header_list_size(browser.header_list);
+            if browser.credit == crate::BrowserCredit::Chrome {
+                codec.set_headers_frame(CHROME_HEADERS_FRAME);
+            }
         }
         codec
             .buffer(settings.into())
@@ -1558,6 +1563,18 @@ where
         assert!(size <= proto::MAX_WINDOW_SIZE);
         self.inner.set_initial_window_size(size)?;
         Ok(())
+    }
+
+    /// Drives the connection until the DATA its streams queued, and the ends
+    /// of those not reset, are written and flushed, or the connection ends.
+    pub fn poll_sent(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), crate::Error>> {
+        match Pin::new(&mut *self).poll(cx) {
+            Poll::Pending => match self.inner.has_unsent_data() {
+                true => Poll::Pending,
+                false => Poll::Ready(Ok(())),
+            },
+            ended => ended,
+        }
     }
 
     /// Queue an immediate GOAWAY with debug data and fail active streams.

@@ -23,6 +23,9 @@ pub(super) struct Stream {
     /// The h2 stream identifier
     pub id: StreamId,
 
+    /// XRAY PATCH (section 24): as sent in its HEADERS, for later streams.
+    pub weight: u8,
+
     /// Current state of the stream
     pub state: State,
 
@@ -182,6 +185,7 @@ impl Stream {
 
         Stream {
             id,
+            weight: 0,
             state: State::default(),
             ref_count: 0,
             is_counted: false,

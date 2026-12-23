@@ -14,7 +14,9 @@ use std::io::{self, Cursor};
 // A macro to get around a method needing to borrow &mut self
 macro_rules! limited_write_buf {
     ($self:expr) => {{
-        let limit = $self.max_frame_size() + frame::HEADER_LEN;
+        let limit = $self
+            .headers_frame
+            .min($self.max_frame_size() + frame::HEADER_LEN);
         $self.buf.get_mut().limit(limit)
     }};
 }
@@ -24,6 +26,7 @@ pub struct FramedWrite<T, B> {
     /// Upstream `AsyncWrite`
     inner: T,
     final_flush_done: bool,
+    unflushed_data: bool,
 
     encoder: Encoder<B>,
 }
@@ -47,6 +50,8 @@ struct Encoder<B> {
     /// Max frame size, this is specified by the peer
     max_frame_size: FrameSize,
 
+    headers_frame: usize,
+
     /// Chain payloads bigger than this.
     chain_threshold: usize,
 
@@ -57,7 +62,6 @@ struct Encoder<B> {
 #[derive(Debug)]
 enum Next<B> {
     Data(frame::Data<B>),
-    Continuation(frame::Continuation),
 }
 
 /// Initialize the connection with this amount of write buffer.
@@ -96,12 +100,14 @@ where
         FramedWrite {
             inner,
             final_flush_done: false,
+            unflushed_data: false,
             encoder: Encoder {
                 hpack: hpack::Encoder::default(),
                 buf: Cursor::new(BytesMut::with_capacity(DEFAULT_BUFFER_CAPACITY)),
                 next: None,
                 last_data_frame: None,
                 max_frame_size: frame::DEFAULT_MAX_FRAME_SIZE,
+                headers_frame: usize::MAX,
                 chain_threshold,
                 min_buffer_capacity: chain_threshold + frame::HEADER_LEN,
             },
@@ -144,6 +150,7 @@ where
     /// `poll_ready` must be called first to ensure that a frame may be
     /// accepted.
     pub fn buffer(&mut self, item: Frame<B>) -> Result<(), UserError> {
+        self.unflushed_data |= matches!(item, Frame::Data(_));
         self.encoder.buffer(item)
     }
 
@@ -190,41 +197,40 @@ where
         let span = tracing::trace_span!("FramedWrite::flush");
         let _e = span.enter();
 
-        loop {
-            while !self.encoder.is_empty() {
-                let n = match self.encoder.next {
-                    Some(Next::Data(ref mut frame)) => {
-                        tracing::trace!(queued_data_frame = true);
-                        let mut buf = (&mut self.encoder.buf).chain(frame.payload_mut());
-                        ready!(poll_write_buf(Pin::new(&mut self.inner), cx, &mut buf))?
-                    }
-                    _ => {
-                        tracing::trace!(queued_data_frame = false);
-                        ready!(poll_write_buf(
-                            Pin::new(&mut self.inner),
-                            cx,
-                            &mut self.encoder.buf
-                        ))?
-                    }
-                };
-                if n == 0 {
-                    // No progress is possible; retrying would busy-loop.
-                    tracing::trace!("write returned zero, but non-zero bytes remaining");
-                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+        while !self.encoder.is_empty() {
+            let n = match self.encoder.next {
+                Some(Next::Data(ref mut frame)) => {
+                    tracing::trace!(queued_data_frame = true);
+                    let mut buf = (&mut self.encoder.buf).chain(frame.payload_mut());
+                    ready!(poll_write_buf(Pin::new(&mut self.inner), cx, &mut buf))?
                 }
-            }
-
-            match self.encoder.unset_frame() {
-                ControlFlow::Continue => (),
-                ControlFlow::Break => break,
+                _ => {
+                    tracing::trace!(queued_data_frame = false);
+                    ready!(poll_write_buf(
+                        Pin::new(&mut self.inner),
+                        cx,
+                        &mut self.encoder.buf
+                    ))?
+                }
+            };
+            if n == 0 {
+                // No progress is possible; retrying would busy-loop.
+                tracing::trace!("write returned zero, but non-zero bytes remaining");
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
         }
+        self.encoder.unset_frame();
 
         tracing::trace!("flushing buffer");
         // Flush the upstream
         ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+        self.unflushed_data = false;
 
         Poll::Ready(Ok(()))
+    }
+
+    pub(crate) fn has_unflushed_data(&self) -> bool {
+        self.unflushed_data
     }
 
     /// Close the codec
@@ -237,37 +243,26 @@ where
     }
 }
 
-#[must_use]
-enum ControlFlow {
-    Continue,
-    Break,
-}
-
 impl<B> Encoder<B>
 where
     B: Buf,
 {
-    fn unset_frame(&mut self) -> ControlFlow {
+    fn unset_frame(&mut self) {
         // Clear internal buffer
         self.buf.set_position(0);
         self.buf.get_mut().clear();
 
         // The data frame has been written, so unset it
-        match self.next.take() {
-            Some(Next::Data(frame)) => {
-                self.last_data_frame = Some(frame);
-                debug_assert!(self.is_empty());
-                ControlFlow::Break
-            }
-            Some(Next::Continuation(frame)) => {
-                // Buffer the continuation frame, then try to write again
-                let mut buf = limited_write_buf!(self);
-                if let Some(continuation) = frame.encode(&mut buf) {
-                    self.next = Some(Next::Continuation(continuation));
-                }
-                ControlFlow::Continue
-            }
-            None => ControlFlow::Break,
+        if let Some(Next::Data(frame)) = self.next.take() {
+            self.last_data_frame = Some(frame);
+        }
+    }
+
+    /// The whole header block goes in one write, as Chromium's and Go's.
+    fn buffer_continuations(&mut self, mut rest: Option<frame::Continuation>) {
+        while let Some(frame) = rest {
+            let mut buf = limited_write_buf!(self);
+            rest = frame.encode(&mut buf);
         }
     }
 
@@ -314,15 +309,13 @@ where
             }
             Frame::Headers(v) => {
                 let mut buf = limited_write_buf!(self);
-                if let Some(continuation) = v.encode(&mut self.hpack, &mut buf) {
-                    self.next = Some(Next::Continuation(continuation));
-                }
+                let rest = v.encode(&mut self.hpack, &mut buf);
+                self.buffer_continuations(rest);
             }
             Frame::PushPromise(v) => {
                 let mut buf = limited_write_buf!(self);
-                if let Some(continuation) = v.encode(&mut self.hpack, &mut buf) {
-                    self.next = Some(Next::Continuation(continuation));
-                }
+                let rest = v.encode(&mut self.hpack, &mut buf);
+                self.buffer_continuations(rest);
             }
             Frame::Settings(v) => {
                 v.encode(self.buf.get_mut());
@@ -381,6 +374,10 @@ impl<T, B> FramedWrite<T, B> {
     /// Returns the max frame size that can be sent
     pub fn max_frame_size(&self) -> usize {
         self.encoder.max_frame_size()
+    }
+
+    pub fn set_headers_frame(&mut self, whole: usize) {
+        self.encoder.headers_frame = whole;
     }
 
     /// Set the peer's max frame size.

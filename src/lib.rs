@@ -140,6 +140,9 @@ mod receive_budget_tests;
 #[cfg(test)]
 mod late_reset_tests;
 
+#[cfg(test)]
+mod browser_priority_tests;
+
 #[cfg(fuzzing)]
 #[cfg_attr(feature = "unstable", allow(missing_docs))]
 pub mod fuzz_bridge;

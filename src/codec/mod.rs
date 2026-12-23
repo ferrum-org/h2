@@ -89,6 +89,10 @@ impl<T, B> Codec<T, B> {
         self.inner.get_ref().max_frame_size()
     }
 
+    pub fn set_headers_frame(&mut self, whole: usize) {
+        self.framed_write().set_headers_frame(whole)
+    }
+
     /// Set the peer's max frame size.
     pub fn set_max_send_frame_size(&mut self, val: usize) {
         self.framed_write().set_max_frame_size(val)
@@ -175,6 +179,10 @@ where
     /// Flush buffered data to the wire
     pub fn flush(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
         self.framed_write().flush(cx)
+    }
+
+    pub(crate) fn has_unflushed_data(&self) -> bool {
+        self.inner.get_ref().has_unflushed_data()
     }
 
     /// Shutdown the send half

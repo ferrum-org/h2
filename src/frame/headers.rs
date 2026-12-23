@@ -296,6 +296,11 @@ impl Headers {
         self.stream_dep = Some(dependency);
     }
 
+    #[cfg(test)]
+    pub(crate) fn dependency(&self) -> Option<&StreamDependency> {
+        self.stream_dep.as_ref()
+    }
+
     pub fn into_parts(self) -> (Pseudo, HeaderMap) {
         (self.header_block.pseudo, self.header_block.fields)
     }

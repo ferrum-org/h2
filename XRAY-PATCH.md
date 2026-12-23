@@ -515,6 +515,15 @@ does the same, so it must tell its probes apart and drop a lost one.
   `proto::streams::flow_control::browser_tests` (each threshold at its
   edge, due credit kept until it goes, upstream's and x/net's rules
   unchanged).
+- Chromium cuts a header block into frames of 16383 bytes with their header
+  (quiche's `kSpdyInitialFrameSizeLimit` less one; seen from Chrome 159);
+  others fill the peer's frame size. The whole block is one write, so it
+  fills TLS records whatever its frames (`client.rs`,
+  `codec/framed_write.rs`; test
+  `a_long_header_block_goes_in_one_write_in_a_browsers_frames`).
+- `client::Connection::poll_sent` drives a connection until its streams' last
+  frames are written, for a client about to close it (test
+  `sent_waits_for_what_a_closed_stream_left_in_the_queue`).
 
 ## 24. Browsers' pseudo-header order, and malformed requests a server answers
 
@@ -528,9 +537,13 @@ does the same, so it must tell its probes apart and drop a lost one.
   CONNECT with `:scheme` and `:path`, where h2 resets the stream. nginx
   answers these with its 400 and 405 pages. Off by default.
 - A request under `with_browser_receive` carries the priority its browser
-  gives a page's `fetch()`: Chromium weight 220, exclusive, on the last
-  stream still open; Firefox weight 22 on stream 0.
-- Tests: `xray-transport-factory` `nginx_answers` and `browser_h2`.
+  gives it: Chromium the weight of its `priority` field's urgency (`u=0`
+  256, `u=1`, a `fetch()`'s, 220; without the field, as a CONNECT to a proxy,
+  147; captured from Chrome 159.0.8154.112), exclusive, on the newest open
+  stream of the nearest urgency at or above its own, or 0
+  (`Http2PriorityDependencies::OnStreamCreation`); Firefox weight 22 on stream 0.
+- Tests: `browser_priority_tests.rs`, `xray-transport-factory`
+  `nginx_answers` and `browser_h2`.
 
 ## 25. A stranger served as nginx serves it
 
