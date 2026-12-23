@@ -683,9 +683,10 @@ does the same, so it must tell its probes apart and drop a lost one.
   back connection credit would stop the other streams too. Once a connection
   holds more than its part unread (a sixteenth of what the budget has free and
   the connection itself uses, 1 MiB to `unread`), SETTINGS lowers
-  INITIAL_WINDOW_SIZE to 0; a stream gets the window it would have had when it
+  INITIAL_WINDOW_SIZE to 16 KiB (with 0 the first POST of every other tunnel
+  waited a round trip for its window); a stream gets the window it would have had when it
   is read (`taken_back`, given back by `poll_data`), so only streams nobody
-  reads are left without one. Below a quarter of its part the full value is
+  reads are left with the small one. Below a quarter of its part the full value is
   announced again, and a stream that already had its window back gives the
   raise up from what it reads.
 - While the window is lowered, DATA past a stream's window is taken up to what

@@ -436,6 +436,13 @@ async fn a_stopped_upload_holds_no_more_than_its_connection_allows_whatever_its_
             assert!(held <= HELD + 4 * MIB, "{size} at {window}: {held}");
 
             let began = Instant::now();
+            let (_response, mut send) = post(&sender).await;
+            send.send_data(vec![0; 10 * KIB].into(), true).unwrap();
+            let (request, _respond) = next(&mut streams).await;
+            assert_eq!(drain(&mut request.into_body()).await, 10 * KIB);
+            assert!(began.elapsed() < ROUND_TRIP, "{size} at {window}");
+
+            let began = Instant::now();
             for _ in 0..8 {
                 let (response, mut send) = post(&sender).await;
                 let writer = tokio::spawn(async move {
@@ -549,7 +556,7 @@ impl Raw {
             match head[3] {
                 4 if head[4] == 0 => {
                     self.settings += 1;
-                    self.lowered |= payload == [0, 4, 0, 0, 0, 0];
+                    self.lowered |= payload == [0, 4, 0, 0, 64, 0];
                 }
                 3 => self.gone = Some(word(0)),
                 7 => self.away = Some(word(4)),

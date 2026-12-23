@@ -16,6 +16,10 @@ use std::time::Instant;
 /// SETTINGS went out before it must have acknowledged them.
 const UNACKNOWLEDGED: u64 = 1 << 20;
 
+/// XRAY PATCH (section 31): the INITIAL_WINDOW_SIZE of a connection that holds
+/// too much unread: a new tunnel's first request fits.
+const LOWERED_WINDOW: WindowSize = 16 << 10;
+
 #[derive(Debug)]
 pub(super) struct Recv {
     /// Initial window size of remote initiated streams
@@ -735,17 +739,22 @@ impl Recv {
         self.stalled_past = unread;
     }
 
-    /// XRAY PATCH (section 31): the INITIAL_WINDOW_SIZE to announce: none for
-    /// new streams while the connection holds more than `stalled_past`
+    /// XRAY PATCH (section 31): the INITIAL_WINDOW_SIZE to announce: a small one
+    /// for new streams while the connection holds more than `stalled_past`
     /// unread, the full one again once it holds less than a quarter of that.
     pub fn due_initial_window(&self) -> Option<WindowSize> {
         let account = self.account.as_ref().filter(|_| self.stalled_past > 0)?;
         let part = account.part(self.stalled_past);
-        match self.init_window_sz {
-            0 if self.unread < part / 4 => Some(self.full_init_window_sz),
-            0 => None,
-            _ => (self.unread > part).then_some(0),
+        let (full, lowered) = (self.full_init_window_sz, self.lowered_window());
+        if self.init_window_sz < full {
+            (self.unread < part / 4).then_some(full)
+        } else {
+            (self.unread > part && lowered < full).then_some(lowered)
         }
+    }
+
+    fn lowered_window(&self) -> WindowSize {
+        LOWERED_WINDOW.min(self.full_init_window_sz)
     }
 
     pub fn initial_window_sent(&mut self) {
@@ -869,8 +878,10 @@ impl Recv {
         if let Some(target) = settings.initial_window_size() {
             let old_sz = self.init_window_sz;
             self.init_window_sz = target;
-            let held = self.stalled_past > 0 && (target == 0 || old_sz == 0);
-            if target > 0 {
+            let (full, lowered) = (self.full_init_window_sz, self.lowered_window());
+            let held = self.stalled_past > 0
+                && [(full, lowered), (lowered, full)].contains(&(old_sz, target));
+            if !held {
                 self.full_init_window_sz = target;
             }
 
