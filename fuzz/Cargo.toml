@@ -17,6 +17,7 @@ h2 = { path = "../", features = [ "unstable" ] }
 h2-support = { path = "../tests/h2-support" }
 futures = { version = "0.3", default-features = false, features = ["std"] }
 http = "1"
+bytes = "1"
 
 # Prevent this from interfering with workspaces
 [workspace]
@@ -37,5 +38,11 @@ doc = false
 [[bin]]
 name = "fuzz_e2e"
 path = "fuzz_targets/fuzz_e2e.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_server_windows"
+path = "fuzz_targets/fuzz_server_windows.rs"
 test = false
 doc = false
