@@ -4,7 +4,9 @@ use bytes::Bytes;
 use futures_core::Stream;
 use http::Method;
 use std::future::poll_fn;
+use std::future::Future;
 use std::pin::Pin;
+use std::task::{Context, Poll};
 use tokio::io::AsyncReadExt;
 
 #[tokio::test]
@@ -71,10 +73,44 @@ async fn chrome_places_a_request_by_its_priority_field() {
     }
 }
 
+/// Counts the bytes of each write.
+struct Writes(
+    tokio::io::DuplexStream,
+    std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+);
+
+impl tokio::io::AsyncRead for Writes {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for Writes {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.1.lock().unwrap().push(buf.len());
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// Chrome 159: frames of 16383 bytes with their header, one after another.
 #[tokio::test]
-async fn chrome_cuts_a_long_header_block_short_of_a_record() {
-    for (credit, first) in [
-        (crate::BrowserCredit::Chrome, 16374),
+async fn a_long_header_block_goes_in_one_write_in_a_browsers_frames() {
+    for (credit, whole) in [
+        (crate::BrowserCredit::Chrome, 16383),
         (crate::BrowserCredit::Firefox, 16393),
     ] {
         let browser = crate::BrowserReceive {
@@ -83,33 +119,83 @@ async fn chrome_cuts_a_long_header_block_short_of_a_record() {
             header_list: None,
         };
         let (near, mut far) = tokio::io::duplex(1 << 18);
+        let writes = std::sync::Arc::default();
+        let near = Writes(near, std::sync::Arc::clone(&writes));
         let builder = crate::with_browser_receive(browser, client::Builder::new);
-        let (sender, connection) = builder.handshake::<_, Bytes>(near).await.unwrap();
+        let (sender, mut connection) = builder.handshake::<_, Bytes>(near).await.unwrap();
         let mut sender = sender.ready().await.unwrap();
+        poll_fn(|cx| {
+            assert!(Pin::new(&mut connection).poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let opening: usize = writes.lock().unwrap().drain(..).sum();
+        far.read_exact(&mut vec![0; opening]).await.unwrap();
         let request = http::Request::get("https://example.test/").header("x", "X".repeat(40_000));
         let _open = sender
             .send_request(request.body(()).unwrap(), true)
             .unwrap();
         tokio::spawn(connection);
-        far.read_exact(&mut [0; 24]).await.unwrap();
         let mut frames = Vec::new();
         loop {
             let mut head = [0; 9];
             far.read_exact(&mut head).await.unwrap();
             let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
             far.read_exact(&mut vec![0; len]).await.unwrap();
-            if matches!(head[3], 1 | 9) {
-                frames.push(9 + len);
-                if head[4] & 4 != 0 {
-                    break;
-                }
+            frames.push(9 + len);
+            if head[4] & 4 != 0 {
+                break;
             }
         }
         assert!(frames.len() > 2, "{credit:?}: {frames:?}");
+        let (last, full) = frames.split_last().unwrap();
         assert!(
-            frames[..frames.len() - 1].iter().all(|&len| len == first),
+            full.iter().all(|&len| len == whole),
             "{credit:?}: {frames:?}"
         );
-        assert!(*frames.last().unwrap() <= first);
+        assert!(*last <= whole);
+        let block: usize = frames.iter().sum();
+        assert_eq!(*writes.lock().unwrap(), [block], "{credit:?}");
     }
+}
+
+#[tokio::test]
+async fn sent_waits_for_what_a_closed_stream_left_in_the_queue() {
+    let (near, far) = tokio::io::duplex(1 << 10);
+    let (sender, mut connection) = client::Builder::new()
+        .handshake::<_, Bytes>(near)
+        .await
+        .unwrap();
+    let mut server = crate::server::Builder::new().handshake::<_, Bytes>(far);
+    let (mut sender, mut server) = tokio::select! {
+        ready = async { (sender.ready().await.unwrap(), (&mut server).await.unwrap()) } => ready,
+        _ = &mut connection => unreachable!(),
+    };
+    let request = http::Request::post("https://example.test/");
+    let request = request.body(()).unwrap();
+    let (response, mut body) = sender.send_request(request, false).unwrap();
+    body.send_data(Bytes::from_static(&[7; 100_000]), true)
+        .unwrap();
+    let mut read = tokio::spawn(async move {
+        let (request, mut respond) = server.accept().await.unwrap().unwrap();
+        let answer = http::Response::new(());
+        respond.send_response(answer, true).unwrap();
+        let mut body = request.into_body();
+        let mut got = 0;
+        tokio::spawn(async move { while server.accept().await.is_some() {} });
+        while let Some(data) = body.data().await {
+            let len = data.unwrap().len();
+            got += len;
+            body.flow_control().release_capacity(len).unwrap();
+        }
+        got
+    });
+    tokio::select! {
+        answer = response => drop(answer.unwrap()),
+        _ = &mut connection => unreachable!(),
+    }
+    drop(body);
+    poll_fn(|cx| connection.poll_sent(cx)).await.unwrap();
+    drop(connection);
+    assert_eq!((&mut read).await.unwrap(), 100_000);
 }

@@ -1255,6 +1255,14 @@ where
         me.store.num_active_streams()
     }
 
+    pub(crate) fn has_unsent(&self) -> bool {
+        let me = &mut *self.inner.lock().unwrap();
+        let mut unsent = false;
+        me.store
+            .for_each(|stream| unsent |= stream.is_pending_send || !stream.pending_send.is_empty());
+        unsent
+    }
+
     pub fn has_streams(&self) -> bool {
         let me = self.inner.lock().unwrap();
         me.counts.has_streams()

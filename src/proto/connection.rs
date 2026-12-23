@@ -335,6 +335,13 @@ where
         self.inner.streams.has_streams()
     }
 
+    pub(crate) fn poll_sent(&mut self, cx: &mut Context) -> Poll<Result<(), Error>> {
+        match self.inner.streams.has_unsent() {
+            true => Poll::Pending,
+            false => self.codec.flush(cx).map_err(Error::from),
+        }
+    }
+
     /// Checks if there are any streams or references left
     pub fn has_streams_or_other_references(&self) -> bool {
         // If we poll() and realize that there are no streams or references

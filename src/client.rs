@@ -1412,7 +1412,7 @@ where
 
 // ===== impl Connection =====
 
-const CHROME_HEADERS_FRAME: usize = (1 << 14) - 10;
+const CHROME_HEADERS_FRAME: usize = (1 << 14) - 1;
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
@@ -1543,6 +1543,15 @@ where
         assert!(size <= proto::MAX_WINDOW_SIZE);
         self.inner.set_initial_window_size(size)?;
         Ok(())
+    }
+
+    /// Drives the connection until every frame its streams queued is written
+    /// and flushed, or the connection ends.
+    pub fn poll_sent(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), crate::Error>> {
+        match Pin::new(&mut *self).poll(cx) {
+            Poll::Pending => self.inner.poll_sent(cx).map_err(Into::into),
+            ended => ended,
+        }
     }
 
     /// Queue an immediate GOAWAY with debug data and fail active streams.

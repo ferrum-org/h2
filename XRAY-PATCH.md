@@ -515,11 +515,15 @@ does the same, so it must tell its probes apart and drop a lost one.
   `proto::streams::flow_control::browser_tests` (each threshold at its
   edge, due credit kept until it goes, upstream's and x/net's rules
   unchanged).
-- Chromium cuts a header block into frames of 16374 bytes with their header
-  (quiche's `kHttp2MaxControlFrameSendSize`), each within one TLS record;
-  others fill the peer's frame size, 9 bytes over a record
-  (`client.rs`, `codec/framed_write.rs`; test
-  `chrome_cuts_a_long_header_block_short_of_a_record`).
+- Chromium cuts a header block into frames of 16383 bytes with their header
+  (quiche's `kSpdyInitialFrameSizeLimit` less one; seen from Chrome 159);
+  others fill the peer's frame size. The whole block is one write, so it
+  fills TLS records whatever its frames (`client.rs`,
+  `codec/framed_write.rs`; test
+  `a_long_header_block_goes_in_one_write_in_a_browsers_frames`).
+- `client::Connection::poll_sent` drives a connection until its streams' last
+  frames are written, for a client about to close it (test
+  `sent_waits_for_what_a_closed_stream_left_in_the_queue`).
 
 ## 24. Browsers' pseudo-header order, and malformed requests a server answers
 
