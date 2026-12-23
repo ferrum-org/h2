@@ -428,10 +428,17 @@ impl Stream {
         }
     }
 
+    pub(super) fn settle(&mut self) {
+        if !self.is_recv || !self.state.is_recv_streaming() {
+            self.loan.close(self.in_flight_recv_data - self.conn_owed);
+        }
+    }
+
     /// Set the stream's state to `Closed` with the given reason and initiator.
     /// Notify the send, receive, and push tasks, if they exist.
     pub(super) fn set_reset(&mut self, reason: Reason, initiator: Initiator) {
         self.state.set_reset(self.id, reason, initiator);
+        self.settle();
         self.notify_send();
         self.notify_push();
         self.notify_recv();

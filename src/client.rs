@@ -355,9 +355,8 @@ pub struct Builder {
     /// XRAY PATCH: when receive credit goes back.
     window_updates: crate::Refresh,
 
-    /// XRAY PATCH: return connection credit on receipt, like grpc-go, while
-    /// the streams hold no more than this unread (0: never).
-    connection_window_on_receive: u64,
+    /// XRAY PATCH: return connection credit on receipt, like grpc-go.
+    connection_window_on_receive: bool,
 
     receive_budget: Option<std::sync::Arc<crate::ReceiveBudget>>,
 
@@ -698,7 +697,7 @@ impl Builder {
             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
             data_frame_budget: proto::DataFrameBudget::Auto,
             window_updates: crate::window_updates_default(),
-            connection_window_on_receive: crate::connection_window_on_receive_default(),
+            connection_window_on_receive: false,
             receive_budget: None,
             browser: crate::browser_default(),
             refuse_over_limit: false,
@@ -1234,17 +1233,7 @@ impl Builder {
     /// stalls no longer starves the others of connection credit. Off by
     /// default.
     pub fn connection_window_on_receive(&mut self, enabled: bool) -> &mut Self {
-        self.connection_window_on_receive = if enabled { u64::MAX } else { 0 };
-        self
-    }
-
-    /// XRAY PATCH: [`Self::connection_window_on_receive`] while the streams
-    /// hold no more than `limit` bytes unread; past it a stream's DATA gets
-    /// connection credit when it is read, as upstream's. Readers that stall
-    /// then hold the connection's credit only once they hold `limit`, and
-    /// the client buffers at most about `limit` plus the connection window.
-    pub fn connection_window_on_receive_up_to(&mut self, limit: u32) -> &mut Self {
-        self.connection_window_on_receive = limit as u64;
+        self.connection_window_on_receive = enabled;
         self
     }
 

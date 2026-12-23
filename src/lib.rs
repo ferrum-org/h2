@@ -200,7 +200,6 @@ pub struct BrowserReceive {
 std::thread_local! {
     static WINDOW_UPDATES: std::cell::Cell<Refresh> = const { std::cell::Cell::new(Refresh::Half) };
     static BROWSER: std::cell::Cell<Option<BrowserReceive>> = const { std::cell::Cell::new(None) };
-    static CONN_ON_RECEIVE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static ANSWER_MALFORMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -253,25 +252,6 @@ pub fn with_browser_receive<R>(browser: BrowserReceive, f: impl FnOnce() -> R) -
         BrowserCredit::Firefox => Refresh::Firefox,
     };
     with_window_updates(refresh, f)
-}
-
-/// XRAY PATCH (section 14): runs `f` with every `client::Builder` it
-/// creates on this thread defaulting to
-/// [`client::Builder::connection_window_on_receive_up_to`] `limit`. For
-/// stacks such as hyper that build h2 themselves.
-pub fn with_connection_window_on_receive_up_to<R>(limit: u32, f: impl FnOnce() -> R) -> R {
-    struct Reset(u32);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            CONN_ON_RECEIVE.with(|c| c.set(self.0));
-        }
-    }
-    let _reset = Reset(CONN_ON_RECEIVE.with(|c| c.replace(limit)));
-    f()
-}
-
-pub(crate) fn connection_window_on_receive_default() -> u64 {
-    CONN_ON_RECEIVE.with(|c| c.get()) as u64
 }
 
 pub(crate) fn window_updates_default() -> Refresh {

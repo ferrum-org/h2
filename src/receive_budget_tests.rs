@@ -11,6 +11,7 @@ use tokio::time::Instant;
 const ROUND_TRIP: Duration = Duration::from_millis(50);
 const START: usize = 64 * KIB;
 const MAX: usize = 16 * MIB;
+const OWN: usize = MIB;
 
 type Sender = client::SendRequest<Bytes>;
 type Accepted = (http::Request<RecvStream>, server::SendResponse<Bytes>);
@@ -231,6 +232,43 @@ async fn a_reader_that_slowed_down_gives_its_growth_back() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_stream_cut_off_holds_only_what_is_not_read() {
+    for cut in ["client reset", "server reset", "lost connection"] {
+        let (client, server) = link(ROUND_TRIP);
+        let budget = ReceiveBudget::new(256 * MIB);
+        let mut streams = listen(server, &budget);
+        let (sender, connection) = client::handshake(client).await.unwrap();
+        let connection = tokio::spawn(connection);
+        let (response, send) = post(&sender).await;
+        let upload = tokio::spawn(send_all(send, 40 * MIB, false));
+        let (request, mut respond) = next(&mut streams).await;
+        let mut body = [request.into_body()];
+        read(&mut body[0], 32 * MIB).await;
+        let left = unread(&mut body).await[0];
+        assert!(left > 4 * MIB);
+        assert!(256 * MIB - budget.free() > 8 * MIB, "{cut}");
+        match cut {
+            "client reset" => {
+                upload.abort();
+                drop(response);
+            }
+            "server reset" => respond.send_reset(crate::Reason::CANCEL),
+            _ => connection.abort(),
+        }
+        tokio::time::sleep(SETTLED).await;
+        assert_eq!(256 * MIB - budget.free(), left - OWN, "{cut}");
+        let [mut body] = body;
+        let mut rest = 0;
+        while let Some(Ok(data)) = body.data().await {
+            rest += data.len();
+            body.flow_control().release_capacity(data.len()).unwrap();
+        }
+        assert_eq!(rest, left, "{cut}");
+        assert_eq!(budget.free(), 256 * MIB, "{cut}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn greedy_connections_leave_a_stranger_more_than_its_start() {
     let budget = ReceiveBudget::new(256 * MIB);
     let (client, server) = link(ROUND_TRIP);
@@ -259,6 +297,30 @@ async fn greedy_connections_leave_a_stranger_more_than_its_start() {
     drop(held);
     tokio::time::sleep(SETTLED).await;
     assert!(budget.free() > 250 * MIB);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_budget_the_stopped_took_whole_leaves_a_new_connection_its_own_part() {
+    let budget = ReceiveBudget::new(8 * MIB);
+    let mut stopped = Vec::new();
+    for _ in 0..40 {
+        let (client, server) = link(ROUND_TRIP);
+        let mut streams = listen(server, &budget);
+        let sender = dial(client, None).await;
+        let responses = uploads(&sender, 64, 64 * KIB).await;
+        tokio::time::sleep(SETTLED).await;
+        let mut held = Vec::new();
+        while let Ok(stream) = streams.try_recv() {
+            held.push(stream);
+        }
+        stopped.push((sender, responses, held));
+    }
+    assert!(budget.free() < MIB, "{}", budget.free());
+    let (client, server) = link(ROUND_TRIP);
+    let mut streams = listen(server, &budget);
+    let sender = dial(client, None).await;
+    let took = upload_beside(&sender, &mut streams).await;
+    assert!(took < Duration::from_secs(4), "{took:?}");
 }
 
 #[tokio::test(start_paused = true)]

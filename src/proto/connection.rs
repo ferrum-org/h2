@@ -93,7 +93,7 @@ pub(crate) struct Config {
     pub settings: frame::Settings,
     pub data_frame_budget: DataFrameBudget,
     pub window_updates: crate::Refresh,
-    pub connection_window_on_receive: u64,
+    pub connection_window_on_receive: bool,
     pub receive_budget: Option<std::sync::Arc<crate::ReceiveBudget>>,
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     pub stream_boost: WindowSize,

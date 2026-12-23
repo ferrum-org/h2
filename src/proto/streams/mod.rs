@@ -88,10 +88,8 @@ pub struct Config {
     /// XRAY PATCH: when receive credit goes back.
     pub window_updates: crate::Refresh,
 
-    /// XRAY PATCH: connection credit returns on receipt, like grpc-go,
-    /// while what the streams hold unread stays within this many bytes: 0
-    /// never (upstream), `u64::MAX` always.
-    pub connection_window_on_receive: u64,
+    /// XRAY PATCH: connection credit returns on receipt, like grpc-go.
+    pub connection_window_on_receive: bool,
 
     pub receive_budget: Option<std::sync::Arc<ReceiveBudget>>,
 

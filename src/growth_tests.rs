@@ -26,6 +26,7 @@ fn one_way(mut from: ReadHalf<DuplexStream>, mut to: WriteHalf<DuplexStream>, de
                 return;
             }
         }
+        let _ = to.shutdown().await;
     });
 }
 

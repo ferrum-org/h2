@@ -280,26 +280,20 @@ does the same, so it must tell its probes apart and drop a lost one.
   `release_closed_capacity`, `clear_recv_buffer`), `proto/streams/mod.rs`,
   `proto/streams/stream.rs` (`conn_owed`), `proto/streams/flow_control.rs`
   (`check_short`), `proto/connection.rs`,
-  `client.rs`/`server.rs` (`Builder::connection_window_on_receive`,
-  client `Builder::connection_window_on_receive_up_to`), `lib.rs`
-  (`with_connection_window_on_receive_up_to`, for hyper): with it,
+  `client.rs` (`Builder::connection_window_on_receive`): with it,
   `recv_data` returns the connection part of a DATA frame's credit as soon
   as it is accepted, and releasing (or dropping) the data returns only the
   stream part. Each stream is still bounded by its own window. With a
-  limit, a frame gets its connection credit on receipt only while the
-  streams hold no more than the limit unread, counting it; past it the
-  stream owes the connection that frame's credit (`conn_owed`), paid as its
-  data is released, so the connection holds at most the limit plus its
-  window unread. While streams owe the connection credit, a browser's
-  receive rule (section 23) sends it once more of it is unclaimed than the
-  peer has left (`FlowControl::check_short`), as DATA comes and as it is
-  read: Chromium's rule waits for half the full window, and what streams
-  owe takes from the window the peer gets, so credit short of that rule
-  would never go. That holds past the limit and after it too, as streams
-  that went free the unread count but not what the others owe.
-  Off by default; `xray_grpc` enables it (no limit) on its
-  client and server, the XHTTP client without `h2Flow` with its connection
-  window as the limit, browser receive rules or not.
+  receive budget (section 31) a frame gets its connection credit on receipt
+  only while the budget has room for it; past that the stream owes the
+  connection that frame's credit (`conn_owed`), paid as its data is
+  released. While streams owe the connection credit, a browser's receive
+  rule (section 23) sends it once more of it is unclaimed than the peer has
+  left (`FlowControl::check_short`), as DATA comes and as it is read:
+  Chromium's rule waits for half the full window, and what streams owe takes
+  from the window the peer gets, so credit short of that rule would never go.
+  Off by default; `xray_grpc` enables it on its client when that has a pool
+  of stream windows (section 18).
 - Why: upstream returns connection credit only when the application reads,
   and gRPC's connection window equals its stream window. One tunnel whose
   reader stalls (a frozen Android app, a paused player, a slow upload
@@ -313,17 +307,9 @@ does the same, so it must tell its probes apart and drop a lost one.
   connection update per stream update either way. Tests: xray-grpc
   `vendor_patches::connection_credit_returns_on_receipt_while_the_stream_window_holds`
   and `stalled_tunnel_isolation`.
-- Why the limit: the XHTTP client keeps a 16 MiB connection window (Go's is
-  1 GiB) to bound what a server can make it buffer, and a browser credits
-  the connection as it reads (Chromium; Firefox counts received bytes).
-  Four stopped 4 MiB tunnels, three stopped Chrome ones or one stopped
-  Firefox one held the whole window and stalled every other tunnel on the
-  connection. Unbounded, gRPC's way, the client would buffer every
-  stream's window. Tests: xray-grpc
-  `vendor_patches::connection_credit_on_receipt_stops_at_the_unread_limit`,
-  `flow_control::browser_tests::past_the_limit_credit_goes_once_more_than_the_peer_has_left`,
-  xray-xhttp `browser_receive_tests::a_download_goes_on_past_stopped_readers`
-  (stopped tunnels that read nothing and ones that read a megabyte each).
+- Why the budget bounds it: unbounded, gRPC's way, a client buffers every
+  stream's window. Test:
+  `flow_control::browser_tests::past_the_limit_credit_goes_once_more_than_the_peer_has_left`.
 
 ## 15. Go's HPACK encoding choices
 
@@ -669,20 +655,25 @@ does the same, so it must tell its probes apart and drop a lost one.
   shared by the connections given it), `Account` (a connection's use of it)
   and `Loan` (a stream's). `recv.rs` calls it where DATA comes
   (`Loan::receive`), where it is read (`release`), where a stream goes on for
-  another (`inherit`) and where the receive half ends (`settle`).
+  another (`inherit`) and, through `Stream::settle`, wherever the receive
+  half ends: the last frame, a reset of either side, a lost connection. From
+  then on a stream holds what it has unread and no growth.
   `server.rs`/`client.rs`: `Builder::receive_budget`,
   `Connection::grow_receive_windows`; `share.rs`:
   `FlowControl::earned_window`, `inherit_window`. Off by default.
 - The initial window is a stream's own and never taken away; what came into it
   and is not read is counted.
+- The first 1 MiB of a connection is its own (`OWN`) and not taken from the
+  budget: once connections whose readers stopped have spent it, a stream of
+  another still grows to 1 MiB. Without it a new tunnel stayed at 64 KiB a
+  round trip.
 - Growth is taken from the budget before its credit goes out, and only when
   the stream is read: a window read within 1 s doubles, up to the limit given
   to `grow_receive_windows`. Growth goes as WINDOW_UPDATEs of that stream,
   so no other stream gets it and no SETTINGS change.
 - One stream may grow by a quarter of what is left once the connection's own
   use is taken from the budget's free bytes. So connections that hold much
-  grow less than one that holds nothing, and the budget is never handed out
-  whole. A stream past its part, or whose window took over 1 s to read,
+  grow less than one that holds nothing. A stream past its part, or whose window took over 1 s to read,
   gives growth back: what is read goes to the budget instead of the peer,
   down to the initial window. A stream that stopped being read keeps its
   growth until it ends.

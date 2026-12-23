@@ -6,7 +6,7 @@ use tokio::time::Instant;
 
 pub(super) const COPIED_PAST: WindowSize = 64 << 10;
 const CONNECTIONS: usize = 16;
-const LEAST: usize = 1 << 20;
+const OWN: usize = 1 << 20;
 const READ_WITHIN: Duration = Duration::from_secs(1);
 
 /// XRAY PATCH (section 31): memory for the DATA streams hold past their first
@@ -50,29 +50,38 @@ impl Account {
         self.max
     }
 
+    fn own_left(&self) -> usize {
+        OWN.saturating_sub(self.used.load(SeqCst))
+    }
+
     fn growth_of(&self, growth: WindowSize) -> usize {
-        let room = self.budget.free() + 2 * growth as usize;
-        room.saturating_sub(self.used.load(SeqCst)) / 6
+        let growth = growth as usize;
+        let room = self.budget.free() + 2 * growth;
+        let shared = room.saturating_sub(self.used.load(SeqCst)) / 6;
+        shared.max(growth + self.own_left())
     }
 
     fn unread_room(&self) -> usize {
-        (3 * self.budget.free()).saturating_sub(self.used.load(SeqCst)) / 4
+        let shared = (3 * self.budget.free()).saturating_sub(self.used.load(SeqCst)) / 4;
+        shared.max(self.own_left())
     }
 
     pub(super) fn part(&self, most: WindowSize) -> u64 {
         let part = (self.budget.free() + self.used.load(SeqCst)) / CONNECTIONS;
-        part.max(LEAST).min(most as usize) as u64
+        part.max(OWN).min(most as usize) as u64
     }
 
     fn take(&self, most: usize) -> WindowSize {
-        let taken = self.budget.0.take(most);
+        let own = most.min(self.own_left());
+        let taken = own + self.budget.0.take(most - own);
         self.used.fetch_add(taken, SeqCst);
         taken as WindowSize
     }
 
     fn give(&self, bytes: WindowSize) {
-        self.budget.0.give(bytes as usize);
-        self.used.fetch_sub(bytes as usize, SeqCst);
+        let bytes = bytes as usize;
+        let used = self.used.fetch_sub(bytes, SeqCst);
+        self.budget.0.give(bytes.min(used.saturating_sub(OWN)));
     }
 }
 

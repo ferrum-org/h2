@@ -78,10 +78,8 @@ pub(super) struct Recv {
     window_updates: crate::Refresh,
 
     /// XRAY PATCH: connection credit returns when DATA arrives (grpc-go), so
-    /// a stream whose reader stalls holds only its own stream window, while
-    /// the streams hold no more than this unread; past it a stream's DATA
-    /// gets it back when read. 0: always when read (upstream).
-    connection_window_on_receive: u64,
+    /// a stream whose reader stalls holds only its own stream window.
+    connection_window_on_receive: bool,
 
     /// XRAY PATCH (§14): what the streams hold unread.
     unread: u64,
@@ -535,6 +533,7 @@ impl Recv {
     ) -> Result<(), Error> {
         // Transition the state
         stream.state.recv_close()?;
+        stream.settle();
 
         if stream.ensure_content_length_zero().is_err() {
             proto_err!(stream: "recv_trailers: content-length is not zero; stream={:?};",  stream.id);
@@ -590,8 +589,7 @@ impl Recv {
     /// see [`FlowControl::check_short`]. With a limit, what the connection
     /// has in flight is what they owe.
     fn check_short(&mut self) {
-        let on_receive = self.connection_window_on_receive > 0 || self.account.is_some();
-        if on_receive && self.in_flight_data > 0 {
+        if self.account.is_some() && self.in_flight_data > 0 {
             self.flow.check_short(self.window_updates);
         }
     }
@@ -630,7 +628,7 @@ impl Recv {
             }
             _ => self.resize_window(capacity, stream),
         };
-        self.settle(stream);
+        stream.settle();
         let extra = i64::from(capacity).min(-stream.taken_back).max(0);
         stream.taken_back += extra;
         let capacity = capacity - extra as WindowSize;
@@ -691,14 +689,6 @@ impl Recv {
             .map_or(0, |free| free.min(want)) as WindowSize;
         stream.recv_growth += got;
         released + got
-    }
-
-    fn settle(&self, stream: &mut Stream) {
-        if !stream.is_recv || !stream.state.is_recv_streaming() {
-            stream
-                .loan
-                .close(stream.in_flight_recv_data - stream.conn_owed);
-        }
     }
 
     pub fn inherit_window(
@@ -1063,7 +1053,7 @@ impl Recv {
                 let held = stream.in_flight_recv_data - stream.conn_owed;
                 stream.loan.receive(account, held)
             }
-            None if self.unread <= self.connection_window_on_receive => 0,
+            None if self.connection_window_on_receive => 0,
             None => sz,
         };
         if owed < sz {
@@ -1073,7 +1063,7 @@ impl Recv {
             stream.conn_owed += owed;
             self.check_short();
         }
-        self.settle(stream);
+        stream.settle();
 
         // Auto-release padding overhead (pad_len field + padding bytes),
         // since the user only sees the data payload via `payload()`.
@@ -1263,6 +1253,7 @@ impl Recv {
 
         // Notify the stream
         stream.state.recv_reset(frame, stream.is_pending_send);
+        stream.settle();
 
         stream.notify_send();
         stream.notify_recv();
@@ -1275,6 +1266,7 @@ impl Recv {
     pub fn handle_error(&mut self, err: &proto::Error, stream: &mut Stream) {
         // Receive an error
         stream.state.handle_error(err);
+        stream.settle();
 
         // If a receiver is waiting, notify it
         stream.notify_send();
@@ -1295,6 +1287,7 @@ impl Recv {
 
     pub fn recv_eof(&mut self, stream: &mut Stream) {
         stream.state.recv_eof();
+        stream.settle();
         stream.notify_send();
         stream.notify_recv();
         stream.notify_push();
@@ -1334,7 +1327,7 @@ impl Recv {
                 self.release_connection_capacity(owed, task);
             }
         }
-        self.settle(stream);
+        stream.settle();
     }
 
     /// Get the max ID of streams we can receive.
@@ -1680,7 +1673,7 @@ mod tests {
             local_max_error_reset_streams: None,
             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
             window_updates: crate::Refresh::Half,
-            connection_window_on_receive: 0,
+            connection_window_on_receive: false,
             receive_budget: None,
             stream_boost: 0,
             answer_malformed: false,

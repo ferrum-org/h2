@@ -285,10 +285,6 @@ pub struct Builder {
     /// XRAY PATCH (section 25).
     nginx: Option<Nginx>,
 
-    /// XRAY PATCH: return connection credit on receipt, like grpc-go
-    /// (`u64::MAX`), or never (0).
-    connection_window_on_receive: u64,
-
     receive_budget: Option<std::sync::Arc<crate::ReceiveBudget>>,
 
     /// XRAY PATCH: DATA frames sized by the peer's limit, not a TLS record.
@@ -768,7 +764,6 @@ impl Builder {
             window_updates: crate::window_updates_default(),
             answer_malformed: crate::answer_malformed_default(),
             nginx: None,
-            connection_window_on_receive: 0,
             receive_budget: None,
             peer_sized_data_frames: false,
             go_send_growth: None,
@@ -1208,16 +1203,6 @@ impl Builder {
     /// with the reads past that. Off by default.
     pub fn receive_budget(&mut self, budget: &std::sync::Arc<crate::ReceiveBudget>) -> &mut Self {
         self.receive_budget = Some(budget.clone());
-        self
-    }
-
-    /// XRAY PATCH: return connection-window credit as DATA arrives, as
-    /// grpc-go does, instead of when the application releases it. Each
-    /// stream stays bounded by its own window, and a stream whose reader
-    /// stalls no longer starves the others of connection credit. Off by
-    /// default.
-    pub fn connection_window_on_receive(&mut self, enabled: bool) -> &mut Self {
-        self.connection_window_on_receive = if enabled { u64::MAX } else { 0 };
         self
     }
 
@@ -1742,7 +1727,7 @@ where
                             settings: self.builder.settings.clone(),
                             data_frame_budget: self.builder.data_frame_budget,
                             window_updates: self.builder.window_updates,
-                            connection_window_on_receive: self.builder.connection_window_on_receive,
+                            connection_window_on_receive: false,
                             receive_budget: self.builder.receive_budget.take(),
                             stream_boost: 0,
                             answer_malformed: self.builder.answer_malformed,
