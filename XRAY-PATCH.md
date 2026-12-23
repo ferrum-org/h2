@@ -304,7 +304,7 @@ does the same, so it must tell its probes apart and drop a lost one.
   BDP on, 5 runs each, medians; the BDP ramp makes single runs vary 10x):
   download 676 -> 444 connection updates, upload 1160 -> 1408; about one
   connection update per stream update either way. Tests: xray-grpc
-  `vendor_patches::connection_credit_returns_on_receipt_while_the_stream_window_holds`
+  `vendor_patches::connection_credit_on_receipt_lets_the_other_streams_go_on`
   and `stalled_tunnel_isolation`.
 - Why the budget bounds it: unbounded, gRPC's way, a client buffers every
   stream's window. Test:
