@@ -14,7 +14,9 @@ use std::io::{self, Cursor};
 // A macro to get around a method needing to borrow &mut self
 macro_rules! limited_write_buf {
     ($self:expr) => {{
-        let limit = $self.max_frame_size() + frame::HEADER_LEN;
+        let limit = $self
+            .headers_frame
+            .min($self.max_frame_size() + frame::HEADER_LEN);
         $self.buf.get_mut().limit(limit)
     }};
 }
@@ -46,6 +48,8 @@ struct Encoder<B> {
 
     /// Max frame size, this is specified by the peer
     max_frame_size: FrameSize,
+
+    headers_frame: usize,
 
     /// Chain payloads bigger than this.
     chain_threshold: usize,
@@ -102,6 +106,7 @@ where
                 next: None,
                 last_data_frame: None,
                 max_frame_size: frame::DEFAULT_MAX_FRAME_SIZE,
+                headers_frame: usize::MAX,
                 chain_threshold,
                 min_buffer_capacity: chain_threshold + frame::HEADER_LEN,
             },
@@ -381,6 +386,10 @@ impl<T, B> FramedWrite<T, B> {
     /// Returns the max frame size that can be sent
     pub fn max_frame_size(&self) -> usize {
         self.encoder.max_frame_size()
+    }
+
+    pub fn set_headers_frame(&mut self, whole: usize) {
+        self.encoder.headers_frame = whole;
     }
 
     /// Set the peer's max frame size.

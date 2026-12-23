@@ -89,6 +89,10 @@ impl<T, B> Codec<T, B> {
         self.inner.get_ref().max_frame_size()
     }
 
+    pub fn set_headers_frame(&mut self, whole: usize) {
+        self.framed_write().set_headers_frame(whole)
+    }
+
     /// Set the peer's max frame size.
     pub fn set_max_send_frame_size(&mut self, val: usize) {
         self.framed_write().set_max_frame_size(val)

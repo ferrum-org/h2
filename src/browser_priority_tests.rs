@@ -70,3 +70,46 @@ async fn chrome_places_a_request_by_its_priority_field() {
         );
     }
 }
+
+#[tokio::test]
+async fn chrome_cuts_a_long_header_block_short_of_a_record() {
+    for (credit, first) in [
+        (crate::BrowserCredit::Chrome, 16374),
+        (crate::BrowserCredit::Firefox, 16393),
+    ] {
+        let browser = crate::BrowserReceive {
+            credit,
+            stream_boost: 0,
+            header_list: None,
+        };
+        let (near, mut far) = tokio::io::duplex(1 << 18);
+        let builder = crate::with_browser_receive(browser, client::Builder::new);
+        let (sender, connection) = builder.handshake::<_, Bytes>(near).await.unwrap();
+        let mut sender = sender.ready().await.unwrap();
+        let request = http::Request::get("https://example.test/").header("x", "X".repeat(40_000));
+        let _open = sender
+            .send_request(request.body(()).unwrap(), true)
+            .unwrap();
+        tokio::spawn(connection);
+        far.read_exact(&mut [0; 24]).await.unwrap();
+        let mut frames = Vec::new();
+        loop {
+            let mut head = [0; 9];
+            far.read_exact(&mut head).await.unwrap();
+            let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+            far.read_exact(&mut vec![0; len]).await.unwrap();
+            if matches!(head[3], 1 | 9) {
+                frames.push(9 + len);
+                if head[4] & 4 != 0 {
+                    break;
+                }
+            }
+        }
+        assert!(frames.len() > 2, "{credit:?}: {frames:?}");
+        assert!(
+            frames[..frames.len() - 1].iter().all(|&len| len == first),
+            "{credit:?}: {frames:?}"
+        );
+        assert!(*frames.last().unwrap() <= first);
+    }
+}

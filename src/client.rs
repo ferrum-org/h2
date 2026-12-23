@@ -1412,6 +1412,8 @@ where
 
 // ===== impl Connection =====
 
+const CHROME_HEADERS_FRAME: usize = (1 << 14) - 10;
+
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 impl<T, B> Connection<T, B>
@@ -1445,6 +1447,9 @@ where
         let mut settings = builder.settings.clone();
         if let Some(browser) = builder.browser {
             settings.set_max_header_list_size(browser.header_list);
+            if browser.credit == crate::BrowserCredit::Chrome {
+                codec.set_headers_frame(CHROME_HEADERS_FRAME);
+            }
         }
         codec
             .buffer(settings.into())
