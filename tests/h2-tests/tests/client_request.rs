@@ -67,8 +67,8 @@ async fn recv_invalid_server_stream_id() {
         .handshake()
         // Write GET /
         .write(&[
-            0, 0, 0x10, 1, 5, 0, 0, 0, 1, 0x82, 0x87, 0x41, 0x8B, 0x9D, 0x29, 0xAC, 0x4B, 0x8F,
-            0xA8, 0xE9, 0x19, 0x97, 0x21, 0xE9, 0x84,
+            0, 0, 16, 1, 5, 0, 0, 0, 1, 65, 139, 157, 41, 172, 75, 143, 168, 233, 25, 151, 33, 233,
+            130, 132, 135,
         ])
         .write(SETTINGS_ACK)
         // Read response
@@ -960,31 +960,16 @@ async fn pending_send_request_gets_reset_by_peer_properly() {
     let (io, mut srv) = mock::new();
 
     let payload = Bytes::from(vec![0; (frame::DEFAULT_INITIAL_WINDOW_SIZE * 2) as usize]);
-    let max_frame_size = frame::DEFAULT_MAX_FRAME_SIZE as usize;
+    let data_frame = frame::DEFAULT_MAX_FRAME_SIZE as usize - 9;
 
     let srv = async {
         let settings = srv.assert_client_handshake().await;
         assert_default_settings!(settings);
         srv.recv_frame(frames::headers(1).request("GET", "https://http2.akamai.com/"))
             .await;
-        // Note that we can only send up to ~4 frames of data by default
-        srv.recv_frame(frames::data(1, &payload[0..max_frame_size]))
-            .await;
-        srv.recv_frame(frames::data(
-            1,
-            &payload[max_frame_size..(max_frame_size * 2)],
-        ))
-        .await;
-        srv.recv_frame(frames::data(
-            1,
-            &payload[(max_frame_size * 2)..(max_frame_size * 3)],
-        ))
-        .await;
-        srv.recv_frame(frames::data(
-            1,
-            &payload[(max_frame_size * 3)..(max_frame_size * 4 - 1)],
-        ))
-        .await;
+        for data in payload[..frame::DEFAULT_INITIAL_WINDOW_SIZE as usize].chunks(data_frame) {
+            srv.recv_frame(frames::data(1, data)).await;
+        }
 
         idle_ms(100).await;
 

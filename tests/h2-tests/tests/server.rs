@@ -667,10 +667,9 @@ async fn sends_reset_no_error_when_req_body_is_dropped() {
             .await;
         // server responded with data before consuming POST-request's body, resulting in `RST_STREAM(NO_ERROR)`.
         client.recv_frame(frames::headers(1).response(200)).await;
-        client.recv_frame(frames::data(1, vec![0; 16384])).await;
-        client
-            .recv_frame(frames::data(1, vec![0; 16384]).eos())
-            .await;
+        client.recv_frame(frames::data(1, vec![0; 16375])).await;
+        client.recv_frame(frames::data(1, vec![0; 16375])).await;
+        client.recv_frame(frames::data(1, vec![0; 18]).eos()).await;
         client
             .recv_frame(frames::reset(1).reason(Reason::NO_ERROR))
             .await;
@@ -707,16 +706,17 @@ async fn no_error_response_body_delivered_before_rst() {
             .send_frame(frames::headers(1).request("POST", "https://example.com/"))
             .await;
         client.recv_frame(frames::headers(1).response(200)).await;
-        client.recv_frame(frames::data(1, vec![0; 16384])).await;
-        client.recv_frame(frames::data(1, vec![0; 16384])).await;
-        client.recv_frame(frames::data(1, vec![0; 16384])).await;
-        client.recv_frame(frames::data(1, vec![0; 16383])).await;
+        client.recv_frame(frames::data(1, vec![0; 16375])).await;
+        client.recv_frame(frames::data(1, vec![0; 16375])).await;
+        client.recv_frame(frames::data(1, vec![0; 16375])).await;
+        client.recv_frame(frames::data(1, vec![0; 16375])).await;
+        client.recv_frame(frames::data(1, vec![0; 35])).await;
         // These window updates allow the full response to be delivered.
         client.send_frame(frames::window_update(0, 65535)).await;
         client.send_frame(frames::window_update(1, 65535)).await;
-        client.recv_frame(frames::data(1, vec![0; 16384])).await;
-        client.recv_frame(frames::data(1, vec![0; 16384])).await;
-        client.recv_frame(frames::data(1, vec![0; 1]).eos()).await;
+        client.recv_frame(frames::data(1, vec![0; 16375])).await;
+        client.recv_frame(frames::data(1, vec![0; 16375])).await;
+        client.recv_frame(frames::data(1, vec![0; 19]).eos()).await;
         client
             .recv_frame(frames::reset(1).reason(Reason::NO_ERROR))
             .await;

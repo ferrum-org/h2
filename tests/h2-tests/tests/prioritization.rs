@@ -4,6 +4,25 @@ use h2_support::prelude::*;
 use h2_support::DEFAULT_WINDOW_SIZE;
 use std::task::Context;
 
+const DATA_FRAME: usize = frame::DEFAULT_MAX_FRAME_SIZE as usize - 9;
+
+trait WriteData {
+    fn write_data(&mut self, data: &[u8], end: bool) -> &mut Self;
+}
+
+impl WriteData for mock_io::Builder {
+    fn write_data(&mut self, data: &[u8], end: bool) -> &mut Self {
+        let mut chunks = data.chunks(DATA_FRAME).peekable();
+        while let Some(chunk) = chunks.next() {
+            let last = end && chunks.peek().is_none();
+            let len = (chunk.len() as u32).to_be_bytes();
+            self.write(&[len[1], len[2], len[3], 0, last as u8, 0, 0, 0, 1])
+                .write(chunk);
+        }
+        self
+    }
+}
+
 #[tokio::test]
 async fn single_stream_send_large_body() {
     h2_support::trace_init!();
@@ -14,9 +33,8 @@ async fn single_stream_send_large_body() {
         .handshake()
         .write(frames::SETTINGS_ACK)
         .write(&[
-            // POST /
-            0, 0, 16, 1, 4, 0, 0, 0, 1, 131, 135, 65, 139, 157, 41, 172, 75, 143, 168, 233, 25, 151,
-            33, 233, 132,
+            0, 0, 16, 1, 4, 0, 0, 0, 1, 65, 139, 157, 41, 172, 75, 143, 168, 233, 25, 151, 33, 233,
+            131, 132, 135,
         ])
         .write(&[
             // DATA
@@ -84,13 +102,9 @@ async fn multiple_streams_with_payload_greater_than_default_window() {
             .await;
         srv.recv_frame(frames::headers(5).request("POST", "https://http2.akamai.com/"))
             .await;
-        srv.recv_frame(frames::data(1, &payload[0..16_384])).await;
-        srv.recv_frame(frames::data(1, &payload[16_384..(16_384 * 2)]))
-            .await;
-        srv.recv_frame(frames::data(1, &payload[(16_384 * 2)..(16_384 * 3)]))
-            .await;
-        srv.recv_frame(frames::data(1, &payload[(16_384 * 3)..(16_384 * 4 - 1)]))
-            .await;
+        for data in payload[..65_535].chunks(DATA_FRAME) {
+            srv.recv_frame(frames::data(1, data)).await;
+        }
         srv.send_frame(frames::settings()).await;
         srv.recv_frame(frames::settings_ack()).await;
         srv.send_frame(frames::headers(1).response(200).eos()).await;
@@ -141,20 +155,10 @@ async fn single_stream_send_extra_large_body_multi_frames_one_buffer() {
         .handshake()
         .write(frames::SETTINGS_ACK)
         .write(&[
-            // POST /
-            0, 0, 16, 1, 4, 0, 0, 0, 1, 131, 135, 65, 139, 157, 41, 172, 75, 143, 168, 233, 25, 151,
-            33, 233, 132,
+            0, 0, 16, 1, 4, 0, 0, 0, 1, 65, 139, 157, 41, 172, 75, 143, 168, 233, 25, 151, 33, 233,
+            131, 132, 135,
         ])
-        .write(&[
-            // DATA
-            0, 64, 0, 0, 0, 0, 0, 0, 1,
-        ])
-        .write(&payload[0..16_384])
-        .write(&[
-            // DATA
-            0, 64, 0, 0, 1, 0, 0, 0, 1,
-        ])
-        .write(&payload[16_384..])
+        .write_data(&payload, true)
         // Read response
         .read(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x89])
         .build();
@@ -207,38 +211,14 @@ async fn single_stream_send_body_greater_than_default_window() {
         .handshake()
         .write(frames::SETTINGS_ACK)
         .write(&[
-            // POST /
-            0, 0, 16, 1, 4, 0, 0, 0, 1, 131, 135, 65, 139, 157, 41, 172, 75, 143, 168, 233, 25, 151,
-            33, 233, 132,
+            0, 0, 16, 1, 4, 0, 0, 0, 1, 65, 139, 157, 41, 172, 75, 143, 168, 233, 25, 151, 33, 233,
+            131, 132, 135,
         ])
-        .write(&[
-            // DATA
-            0, 64, 0, 0, 0, 0, 0, 0, 1,
-        ])
-        .write(&payload[0..16_384])
-        .write(&[
-            // DATA
-            0, 64, 0, 0, 0, 0, 0, 0, 1,
-        ])
-        .write(&payload[16_384..(16_384 * 2)])
-        .write(&[
-            // DATA
-            0, 64, 0, 0, 0, 0, 0, 0, 1,
-        ])
-        .write(&payload[(16_384 * 2)..(16_384 * 3)])
-        .write(&[
-            // DATA
-            0, 63, 255, 0, 0, 0, 0, 0, 1,
-        ])
-        .write(&payload[(16_384 * 3)..(16_384 * 4 - 1)])
+        .write_data(&payload[..65_535], false)
         // Read window update
         .read(&[0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 64, 0])
         .read(&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 64, 0])
-        .write(&[
-            // DATA
-            0, 64, 0, 0, 1, 0, 0, 0, 1,
-        ])
-        .write(&payload[(16_384 * 4 - 1)..(16_384 * 5 - 1)])
+        .write_data(&payload[65_535..], true)
         // Read response
         .read(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x89])
         .build();
@@ -298,23 +278,14 @@ async fn single_stream_send_extra_large_body_multi_frames_multi_buffer() {
         .wait(Duration::from_millis(10))
         // Rest
         .write(&[
-            // POST /
-            0, 0, 16, 1, 4, 0, 0, 0, 1, 131, 135, 65, 139, 157, 41, 172, 75, 143, 168, 233, 25, 151,
-            33, 233, 132,
+            0, 0, 16, 1, 4, 0, 0, 0, 1, 65, 139, 157, 41, 172, 75, 143, 168, 233, 25, 151, 33, 233,
+            131, 132, 135,
         ])
         .write(frames::SETTINGS_ACK)
         .read(frames::SETTINGS_ACK)
-        .write(&[
-            // DATA
-            0, 64, 0, 0, 0, 0, 0, 0, 1,
-        ])
-        .write(&payload[0..16_384])
+        .write_data(&payload[..DATA_FRAME], false)
         .wait(Duration::from_millis(10))
-        .write(&[
-            // DATA
-            0, 64, 0, 0, 1, 0, 0, 0, 1,
-        ])
-        .write(&payload[16_384..])
+        .write_data(&payload[DATA_FRAME..], true)
         // Read response
         .read(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x89])
         .build();
@@ -401,17 +372,14 @@ async fn send_data_receive_window_update() {
         let f = frame::WindowUpdate::new(data.stream_id(), len as u32);
         mock.send(f.into()).await.unwrap();
 
-        for _ in 0..3usize {
+        for _ in 0..4 {
             let frame = mock.next().await.unwrap();
             let data = assert_data!(frame.unwrap());
-            assert_eq!(data.payload().len(), frame::DEFAULT_MAX_FRAME_SIZE as usize);
+            assert_eq!(data.payload().len(), DATA_FRAME);
         }
         let frame = mock.next().await.unwrap();
         let data = assert_data!(frame.unwrap());
-        assert_eq!(
-            data.payload().len(),
-            (frame::DEFAULT_MAX_FRAME_SIZE - 1) as usize
-        );
+        assert_eq!(data.payload().len(), 65_535 - 4 * DATA_FRAME);
     };
 
     join(mock, h2).await;
@@ -438,10 +406,11 @@ async fn stream_count_over_max_stream_limit_does_not_starve_capacity() {
         srv.recv_frame(frames::headers(1).request("POST", "http://example.com/"))
             .await;
 
-        srv.recv_frame(frames::data(1, vec![0; 16384])).await;
-        srv.recv_frame(frames::data(1, vec![0; 16384])).await;
-        srv.recv_frame(frames::data(1, vec![0; 16384])).await;
-        srv.recv_frame(frames::data(1, vec![0; 16383]).eos()).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 35]).eos()).await;
         srv.send_frame(frames::headers(1).response(200).eos()).await;
 
         // All of these connection capacities should be assigned to stream 3
@@ -453,10 +422,11 @@ async fn stream_count_over_max_stream_limit_does_not_starve_capacity() {
         // StreamId(3) should be able to send all of its request with the conn capacity
         srv.recv_frame(frames::headers(3).request("POST", "http://example.com/"))
             .await;
-        srv.recv_frame(frames::data(3, vec![0; 16384])).await;
-        srv.recv_frame(frames::data(3, vec![0; 16384])).await;
-        srv.recv_frame(frames::data(3, vec![0; 16384])).await;
-        srv.recv_frame(frames::data(3, vec![0; 16383]).eos()).await;
+        srv.recv_frame(frames::data(3, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(3, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(3, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(3, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(3, vec![0; 35]).eos()).await;
         srv.send_frame(frames::headers(3).response(200).eos()).await;
 
         // Then all the future stream is guaranteed to be send-able by induction

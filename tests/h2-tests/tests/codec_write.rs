@@ -75,8 +75,8 @@ async fn client_settings_header_table_size() {
         ])
         // Write GET / (1st)
         .write(&[
-            0, 0, 0x10, 1, 5, 0, 0, 0, 1, 0x82, 0x87, 0x41, 0x8B, 0x9D, 0x29, 0xAC, 0x4B, 0x8F,
-            0xA8, 0xE9, 0x19, 0x97, 0x21, 0xE9, 0x84,
+            0, 0, 16, 1, 5, 0, 0, 0, 1, 65, 139, 157, 41, 172, 75, 143, 168, 233, 25, 151, 33, 233,
+            130, 132, 135,
         ])
         .write(frames::SETTINGS_ACK)
         // Read response
@@ -85,8 +85,8 @@ async fn client_settings_header_table_size() {
         // - Sends 0x20 about size change
         // - Sends :authority as literal instead of indexed
         .write(&[
-            0, 0, 0x11, 1, 5, 0, 0, 0, 3, 0x20, 0x82, 0x87, 0x1, 0x8B, 0x9D, 0x29, 0xAC, 0x4B,
-            0x8F, 0xA8, 0xE9, 0x19, 0x97, 0x21, 0xE9, 0x84,
+            0, 0, 0x11, 1, 5, 0, 0, 0, 3, 0x20, 0x1, 0x8B, 0x9D, 0x29, 0xAC, 0x4B, 0x8F, 0xA8,
+            0xE9, 0x19, 0x97, 0x21, 0xE9, 0x82, 0x84, 0x87,
         ])
         .read(&[0, 0, 1, 1, 5, 0, 0, 0, 3, 137])
         .build();
@@ -127,7 +127,7 @@ async fn server_settings_header_table_size() {
         ])
         // Read response
         //.write(&[0, 0, 6, 1, 5, 0, 0, 0, 1, 136, 64, 129, 31, 129, 143])
-        .write(&[0, 0, 7, 1, 5, 0, 0, 0, 1, 32, 136, 0, 129, 31, 129, 143])
+        .write(&[0, 0, 7, 1, 5, 0, 0, 0, 1, 32, 136, 0, 1, b'a', 1, b'b'])
         .build();
 
     let mut srv = server::handshake(io).await.expect("handshake");

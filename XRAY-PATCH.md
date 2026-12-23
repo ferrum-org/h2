@@ -19,6 +19,11 @@ locking and HPACK Huffman optimizations are retained.
 
 ferrum's CI does not run this crate's tests; run them here with
 `cargo test -p h2 --lib --features unstable` (ferrum enables `unstable`).
+Upstream's integration tests are run with `cd tests/h2-tests && cargo test
+--no-fail-fast`, in a `CARGO_TARGET_DIR` no other h2 checkout shares. 28 of
+the 223 expect other bytes than upstream's: 16375-byte DATA frames (section
+8), three DATA frames already buffered when a blocked stream is reset
+(section 9), and the header blocks of sections 12 and 15.
 Each section's regression test in ferrum is in `crates/transport/grpc/tests/h2/vendor_patches.rs`
 (sections 1 ping observer, 4, 6, 7, 8, 10, 11, 14, 15; its module doc lists
 the rest), `xray_grpc::control` (1, `cancelled_ping_ignores_late_ack_payload`),

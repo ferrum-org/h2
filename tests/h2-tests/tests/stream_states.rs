@@ -15,8 +15,8 @@ async fn send_recv_headers_only() {
         .handshake()
         // Write GET /
         .write(&[
-            0, 0, 0x10, 1, 5, 0, 0, 0, 1, 0x82, 0x87, 0x41, 0x8B, 0x9D, 0x29, 0xAC, 0x4B, 0x8F,
-            0xA8, 0xE9, 0x19, 0x97, 0x21, 0xE9, 0x84,
+            0, 0, 16, 1, 5, 0, 0, 0, 1, 65, 139, 157, 41, 172, 75, 143, 168, 233, 25, 151, 33, 233,
+            130, 132, 135,
         ])
         .write(frames::SETTINGS_ACK)
         // Read response
@@ -47,9 +47,8 @@ async fn send_recv_data() {
     let mock = mock_io::Builder::new()
         .handshake()
         .write(&[
-            // POST /
-            0, 0, 16, 1, 4, 0, 0, 0, 1, 131, 135, 65, 139, 157, 41, 172, 75, 143, 168, 233, 25, 151,
-            33, 233, 132,
+            0, 0, 16, 1, 4, 0, 0, 0, 1, 65, 139, 157, 41, 172, 75, 143, 168, 233, 25, 151, 33, 233,
+            131, 132, 135,
         ])
         .write(frames::SETTINGS_ACK)
         .write(&[
@@ -415,8 +414,8 @@ async fn send_headers_recv_data_single_frame() {
         .handshake()
         // Write GET /
         .write(&[
-            0, 0, 16, 1, 5, 0, 0, 0, 1, 130, 135, 65, 139, 157, 41, 172, 75, 143, 168, 233, 25,
-            151, 33, 233, 132,
+            0, 0, 16, 1, 5, 0, 0, 0, 1, 65, 139, 157, 41, 172, 75, 143, 168, 233, 25, 151, 33, 233,
+            130, 132, 135,
         ])
         .write(frames::SETTINGS_ACK)
         // Read response
@@ -1151,9 +1150,8 @@ fn send_data_after_headers_eos() {
         .handshake()
         // Write GET /
         .write(&[
-            // GET /, no EOS
-            0, 0, 16, 1, 5, 0, 0, 0, 1, 131, 135, 65, 139, 157, 41, 172,
-            75, 143, 168, 233, 25, 151, 33, 233, 132
+            0, 0, 16, 1, 5, 0, 0, 0, 1, 65, 139, 157, 41, 172, 75, 143, 168, 233, 25, 151, 33, 233,
+            131, 132, 135,
         ])
         .build();
 
@@ -1315,7 +1313,7 @@ async fn rst_with_buffered_data() {
         srv.send_frame(frames::reset(1).cancel()).await;
         rx.await.unwrap();
         srv.unbounded_bytes().await;
-        srv.recv_frame(frames::data(1, vec![0; 16_384])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
     };
 
     // A large body
@@ -1369,7 +1367,7 @@ async fn err_with_buffered_data() {
             .await;
         rx.await.unwrap();
         srv.unbounded_bytes().await;
-        srv.recv_frame(frames::data(1, vec![0; 16_384])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
     };
 
     // A large body
@@ -1421,7 +1419,9 @@ async fn send_err_with_buffered_data() {
         srv.send_frame(frames::headers(1).response(204).eos()).await;
         rx.await.unwrap();
         srv.unbounded_bytes().await;
-        srv.recv_frame(frames::data(1, vec![0; 16_384])).await;
+        for _ in 0..3 {
+            srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        }
         srv.recv_frame(frames::reset(1).cancel()).await;
         srv.recv_frame(frames::go_away(0).no_error()).await;
     };

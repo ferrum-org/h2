@@ -11,8 +11,8 @@ async fn recv_trailers_only() {
         .handshake()
         // Write GET /
         .write(&[
-            0, 0, 0x10, 1, 5, 0, 0, 0, 1, 0x82, 0x87, 0x41, 0x8B, 0x9D, 0x29, 0xAC, 0x4B, 0x8F,
-            0xA8, 0xE9, 0x19, 0x97, 0x21, 0xE9, 0x84,
+            0, 0, 16, 1, 5, 0, 0, 0, 1, 65, 139, 157, 41, 172, 75, 143, 168, 233, 25, 151, 33, 233,
+            130, 132, 135,
         ])
         .write(frames::SETTINGS_ACK)
         // Read response
@@ -61,9 +61,9 @@ async fn send_trailers_immediately() {
         .handshake()
         // Write GET /
         .write(&[
-            0, 0, 0x10, 1, 4, 0, 0, 0, 1, 0x82, 0x87, 0x41, 0x8B, 0x9D, 0x29, 0xAC, 0x4B, 0x8F,
-            0xA8, 0xE9, 0x19, 0x97, 0x21, 0xE9, 0x84, 0, 0, 0x0A, 1, 5, 0, 0, 0, 1, 0x40, 0x83,
-            0xF6, 0x7A, 0x66, 0x84, 0x9C, 0xB4, 0x50, 0x7F,
+            0, 0, 16, 1, 4, 0, 0, 0, 1, 65, 139, 157, 41, 172, 75, 143, 168, 233, 25, 151, 33, 233,
+            130, 132, 135, 0, 0, 10, 1, 5, 0, 0, 0, 1, 64, 131, 246, 122, 102, 132, 156, 180, 80,
+            127,
         ])
         .write(frames::SETTINGS_ACK)
         // Read response

@@ -111,9 +111,8 @@ async fn send_data_without_requesting_capacity() {
     let mock = mock_io::Builder::new()
         .handshake()
         .write(&[
-            // POST /
-            0, 0, 16, 1, 4, 0, 0, 0, 1, 131, 135, 65, 139, 157, 41, 172, 75, 143, 168, 233, 25, 151,
-            33, 233, 132,
+            0, 0, 16, 1, 4, 0, 0, 0, 1, 65, 139, 157, 41, 172, 75, 143, 168, 233, 25, 151, 33, 233,
+            131, 132, 135,
         ])
         .write(&[
             // DATA
@@ -1132,10 +1131,11 @@ async fn reserved_capacity_assigned_in_multi_window_updates() {
         assert_default_settings!(settings);
         srv.recv_frame(frames::headers(1).request("POST", "https://http2.akamai.com/"))
             .await;
-        srv.recv_frame(frames::data(1, vec![0u8; 16_384])).await;
-        srv.recv_frame(frames::data(1, vec![0u8; 16_384])).await;
-        srv.recv_frame(frames::data(1, vec![0u8; 16_384])).await;
-        srv.recv_frame(frames::data(1, vec![0u8; 16_383])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 35])).await;
         idle_ms(100).await;
         // Increase the connection window
         srv.send_frame(frames::window_update(0, 10)).await;
@@ -1859,10 +1859,11 @@ async fn recv_settings_increase_window_size_after_using_some() {
         assert_default_settings!(settings);
         srv.recv_frame(frames::headers(1).request("POST", "https://http2.akamai.com/"))
             .await;
-        srv.recv_frame(frames::data(1, vec![0; 16_384])).await;
-        srv.recv_frame(frames::data(1, vec![0; 16_384])).await;
-        srv.recv_frame(frames::data(1, vec![0; 16_384])).await;
-        srv.recv_frame(frames::data(1, vec![0; 16_383])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 35])).await;
         srv.send_frame(frames::settings().initial_window_size(new_win_size as u32))
             .await;
         srv.recv_frame(frames::settings_ack()).await;
@@ -1942,10 +1943,11 @@ async fn reset_stream_waiting_for_capacity() {
             .await;
         srv.recv_frame(frames::headers(5).request("GET", "http://example.com/"))
             .await;
-        srv.recv_frame(frames::data(1, vec![0; 16384])).await;
-        srv.recv_frame(frames::data(1, vec![0; 16384])).await;
-        srv.recv_frame(frames::data(1, vec![0; 16384])).await;
-        srv.recv_frame(frames::data(1, vec![0; 16383]).eos()).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 35]).eos()).await;
         srv.send_frame(frames::headers(1).response(200)).await;
         // Assign enough connection window for stream 3...
         srv.send_frame(frames::window_update(0, 1)).await;
@@ -2115,10 +2117,11 @@ async fn scheduled_reset_with_excess_buffered_data_is_cleaned_up() {
         let _ = srv.assert_client_handshake().await;
         srv.recv_frame(frames::headers(1).request("POST", "https://example.com/"))
             .await;
-        srv.recv_frame(frames::data(1, vec![0; 16384])).await;
-        srv.recv_frame(frames::data(1, vec![0; 16384])).await;
-        srv.recv_frame(frames::data(1, vec![0; 16384])).await;
-        srv.recv_frame(frames::data(1, vec![0; 16383])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 35])).await;
         srv.send_frame(frames::window_update(0, 65535)).await;
         srv.send_frame(frames::headers(1).response(200)).await;
         srv.recv_frame(frames::reset(1).cancel()).await;
@@ -2554,10 +2557,11 @@ async fn reclaim_reserved_capacity() {
             .await;
         srv.send_frame(frames::headers(1).response(200)).await;
 
-        srv.recv_frame(frames::data(1, vec![0; 16384])).await;
-        srv.recv_frame(frames::data(1, vec![0; 16384])).await;
-        srv.recv_frame(frames::data(1, vec![0; 16384])).await;
-        srv.recv_frame(frames::data(1, vec![0; 16383])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+        srv.recv_frame(frames::data(1, vec![0; 35])).await;
         depleted_tx.send(()).unwrap();
 
         // By now, this peer's connection window is completely depleted.
@@ -2931,10 +2935,11 @@ async fn poll_capacity_woken_on_library_reset() {
                 .await;
 
             // 2. Receive the 65535-byte initial window (4 DATA frames at default MAX_FRAME_SIZE).
-            srv.recv_frame(frames::data(1, vec![0u8; 16_384])).await;
-            srv.recv_frame(frames::data(1, vec![0u8; 16_384])).await;
-            srv.recv_frame(frames::data(1, vec![0u8; 16_384])).await;
-            srv.recv_frame(frames::data(1, vec![0u8; 16_383])).await;
+            srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+            srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+            srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+            srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+            srv.recv_frame(frames::data(1, vec![0; 35])).await;
 
             // 3. Grow stream window to 2^31-1, to set up for overflow later.
             srv.send_frame(frames::window_update(0, 65535)).await;
@@ -2942,10 +2947,11 @@ async fn poll_capacity_woken_on_library_reset() {
                 .await;
 
             // 5. Receive the next 65535 bytes (connection-limited).
-            srv.recv_frame(frames::data(1, vec![0u8; 16_384])).await;
-            srv.recv_frame(frames::data(1, vec![0u8; 16_384])).await;
-            srv.recv_frame(frames::data(1, vec![0u8; 16_384])).await;
-            srv.recv_frame(frames::data(1, vec![0u8; 16_383])).await;
+            srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+            srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+            srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+            srv.recv_frame(frames::data(1, vec![0; 16375])).await;
+            srv.recv_frame(frames::data(1, vec![0; 35])).await;
 
             // 6. Overflow: stream window 2147418112 + 65536 = 2^31 > 2^31-1.
             srv.send_frame(frames::window_update(1, 65536)).await;
