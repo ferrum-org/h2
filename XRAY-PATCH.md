@@ -157,14 +157,13 @@ does the same, so it must tell its probes apart and drop a lost one.
 - `codec/framed_write.rs` (`write_records`, called from `poll_ready`): when a
   chained DATA frame blocks the next one and the buffer plus that payload
   make at least two records (2 x 16384 bytes), write their largest multiple
-  of 16384 bytes and copy the rest (< 16 KiB) into the write buffer;
-  otherwise copy the whole payload into the buffer. Either way the frame
-  is done and the next one is accepted, instead of writing everything and
-  flushing. The buffer grows once from 16 KiB to 2 x 16384 + 265 bytes on
-  a connection that sends bulk DATA. What is buffered goes out with the
-  next frames or at the batch's flush. A payload that does not fit (only a
-  frame above 16 KiB, which section 8 rules out) takes the old
-  write-and-flush path.
+  of 16384 bytes and hold the rest (< 16 KiB) as `Bytes` behind the write
+  buffer; otherwise hold the whole payload. A payload under 1 KiB, one
+  behind another held, and any on a transport without vectored writes is
+  copied into the buffer instead, which then grows once from 16 KiB to
+  2 x 16384 + 265 bytes. Either way the frame is done and the next one is
+  accepted, instead of writing everything and flushing. What is buffered
+  goes out with the next frames or at the batch's flush.
 - Why: TLS under h2 cuts a record at every write. Section 8 lines up full
   frames; this covers frames that do not line up (a gRPC message whose read
   was not a multiple of 16375 bytes, the gRPC client's 32 KiB writes, 8 KiB
@@ -173,8 +172,8 @@ does the same, so it must tell its probes apart and drop a lost one.
   carries at least two records, so one `writev` (and one rustls write)
   per two full DATA frames instead of per frame: for a gRPC download through
   ferrum, 63k -> 33k `writev` and 1350 -> 950 M kernel instructions per GB
-  (loopback, Go client, 2026-10-09). The cost is one copy of at most every
-  other full payload (16 KiB, hot in cache). Test:
+  (loopback, Go client, 2026-10-09). `Prioritized::copy_to_bytes` hands a
+  `Bytes` payload over without a copy. Test:
   `xray_grpc::owned::tests::messages_that_split_frames_still_go_out_in_full_tls_records`.
 - Why §8, §9 and XHTTP's write stage (`xray_xhttp` `Prefixed::staged`)
   stay. These were measured on 2026-10-11 with a Go 022ba0f client and a

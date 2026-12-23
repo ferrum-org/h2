@@ -3,7 +3,7 @@ use crate::codec::UserError::*;
 use crate::frame::{self, Frame, FrameSize};
 use crate::hpack;
 
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -41,6 +41,8 @@ struct Encoder<B> {
     /// TODO: Should this be a ring buffer?
     buf: Cursor<BytesMut>,
 
+    held: Option<Held>,
+
     /// Next frame to encode
     next: Option<Next<B>>,
 
@@ -64,6 +66,67 @@ enum Next<B> {
     Data(frame::Data<B>),
 }
 
+#[derive(Debug)]
+struct Held {
+    at: usize,
+    payload: Bytes,
+}
+
+struct Buffered<'a> {
+    buf: &'a mut Cursor<BytesMut>,
+    held: &'a mut Option<Held>,
+}
+
+impl Buffered<'_> {
+    fn ahead(&self) -> usize {
+        let start = self.buf.position() as usize;
+        match &*self.held {
+            Some(held) => held.at - start,
+            None => self.buf.remaining(),
+        }
+    }
+}
+
+impl Buf for Buffered<'_> {
+    fn remaining(&self) -> usize {
+        self.buf.remaining() + self.held.as_ref().map_or(0, |held| held.payload.len())
+    }
+
+    fn chunk(&self) -> &[u8] {
+        match (self.ahead(), &*self.held) {
+            (0, Some(held)) => &held.payload,
+            (ahead, _) => &self.buf.chunk()[..ahead],
+        }
+    }
+
+    fn chunks_vectored<'a>(&'a self, dst: &mut [io::IoSlice<'a>]) -> usize {
+        let (before, after) = self.buf.chunk().split_at(self.ahead());
+        let held = self.held.as_ref().map_or(&[][..], |held| &held.payload);
+        let chunks = [before, held, after].into_iter().filter(|c| !c.is_empty());
+        let mut filled = 0;
+        for (slot, chunk) in dst.iter_mut().zip(chunks) {
+            *slot = io::IoSlice::new(chunk);
+            filled += 1;
+        }
+        filled
+    }
+
+    fn advance(&mut self, mut n: usize) {
+        let ahead = self.ahead().min(n);
+        self.buf.advance(ahead);
+        n -= ahead;
+        if let Some(held) = self.held.as_mut().filter(|_| n > 0) {
+            let taken = held.payload.len().min(n);
+            held.payload.advance(taken);
+            n -= taken;
+            if held.payload.is_empty() {
+                *self.held = None;
+            }
+        }
+        self.buf.advance(n);
+    }
+}
+
 /// Initialize the connection with this amount of write buffer.
 ///
 /// The minimum MAX_FRAME_SIZE is 16kb, so always be able to send a HEADERS
@@ -85,6 +148,8 @@ const CHAIN_THRESHOLD_WITHOUT_VECTORED_IO: usize = 1024;
 /// frame boundary (grpc-go: a 32 KiB `bufio.Writer` under `tls.Conn`).
 const RECORD: usize = 16 * 1_024;
 
+const HOLD_THRESHOLD: usize = 1024;
+
 // TODO: Make generic
 impl<T, B> FramedWrite<T, B>
 where
@@ -104,6 +169,7 @@ where
             encoder: Encoder {
                 hpack: hpack::Encoder::default(),
                 buf: Cursor::new(BytesMut::with_capacity(DEFAULT_BUFFER_CAPACITY)),
+                held: None,
                 next: None,
                 last_data_frame: None,
                 max_frame_size: frame::DEFAULT_MAX_FRAME_SIZE,
@@ -155,37 +221,54 @@ where
     }
 
     /// Once the buffer and the chained DATA payload make two records, writes
-    /// their whole records; the payload, or what is left of it (< `RECORD`),
-    /// is copied into the buffer, where the next frames top it up. So a
-    /// write before a flush carries at least two records: half the syscalls
-    /// of one per frame, for one copy of at most every other payload.
+    /// their whole records; the payload, or what is left of it, is held
+    /// behind the buffer (copied into it behind one held already), where the
+    /// next frames top it up. So a write before a flush carries at least two
+    /// records: half the syscalls of one per frame.
     fn write_records(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
-        let Some(Next::Data(frame)) = &mut self.encoder.next else {
+        let Encoder {
+            buf,
+            held,
+            next: Some(Next::Data(frame)),
+            min_buffer_capacity,
+            ..
+        } = &mut self.encoder
+        else {
             return Poll::Ready(Ok(()));
         };
-        let buf = &mut self.encoder.buf;
-        while buf.remaining() + frame.payload().remaining() >= 2 * RECORD {
-            let whole = (buf.remaining() + frame.payload().remaining()) / RECORD * RECORD;
-            let mut records = (&mut *buf).chain(frame.payload_mut()).take(whole);
+        let mut buffered = Buffered {
+            buf: &mut *buf,
+            held: &mut *held,
+        };
+        while buffered.remaining() + frame.payload().remaining() >= 2 * RECORD {
+            let whole = (buffered.remaining() + frame.payload().remaining()) / RECORD * RECORD;
+            let mut records = (&mut buffered).chain(frame.payload_mut()).take(whole);
             if ready!(poll_write_buf(Pin::new(&mut self.inner), cx, &mut records))? == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
         }
         let start = buf.position() as usize;
         let rest = buf.get_ref().len() - start;
-        let need = rest + frame.payload().remaining() + self.encoder.min_buffer_capacity;
-        if need > 2 * RECORD + self.encoder.min_buffer_capacity {
-            return Poll::Ready(Ok(())); // A frame above `RECORD`: flush it.
-        }
         let bytes = buf.get_mut();
         bytes.copy_within(start.., 0);
         bytes.truncate(rest);
-        if need > bytes.capacity() {
-            // Grown once per connection that sends bulk DATA.
-            bytes.reserve(2 * RECORD + self.encoder.min_buffer_capacity - rest);
-        }
-        bytes.put(frame.payload_mut());
         buf.set_position(0);
+        if let Some(held) = held {
+            held.at -= start;
+        }
+        let left = frame.payload().remaining();
+        if held.is_none() && left >= HOLD_THRESHOLD && self.inner.is_write_vectored() {
+            *held = Some(Held {
+                at: rest,
+                payload: frame.payload_mut().copy_to_bytes(left),
+            });
+        } else {
+            let bytes = buf.get_mut();
+            if rest + left + *min_buffer_capacity > bytes.capacity() {
+                bytes.reserve(2 * RECORD + *min_buffer_capacity - rest);
+            }
+            bytes.put(frame.payload_mut());
+        }
         if let Some(Next::Data(frame)) = self.encoder.next.take() {
             self.encoder.last_data_frame = Some(frame);
         }
@@ -198,19 +281,19 @@ where
         let _e = span.enter();
 
         while !self.encoder.is_empty() {
+            let mut buffered = Buffered {
+                buf: &mut self.encoder.buf,
+                held: &mut self.encoder.held,
+            };
             let n = match self.encoder.next {
                 Some(Next::Data(ref mut frame)) => {
                     tracing::trace!(queued_data_frame = true);
-                    let mut buf = (&mut self.encoder.buf).chain(frame.payload_mut());
+                    let mut buf = buffered.chain(frame.payload_mut());
                     ready!(poll_write_buf(Pin::new(&mut self.inner), cx, &mut buf))?
                 }
                 _ => {
                     tracing::trace!(queued_data_frame = false);
-                    ready!(poll_write_buf(
-                        Pin::new(&mut self.inner),
-                        cx,
-                        &mut self.encoder.buf
-                    ))?
+                    ready!(poll_write_buf(Pin::new(&mut self.inner), cx, &mut buffered))?
                 }
             };
             if n == 0 {
@@ -359,7 +442,7 @@ where
     fn is_empty(&self) -> bool {
         match self.next {
             Some(Next::Data(ref frame)) => !frame.payload().has_remaining(),
-            _ => !self.buf.has_remaining(),
+            _ => !self.buf.has_remaining() && self.held.is_none(),
         }
     }
 }
