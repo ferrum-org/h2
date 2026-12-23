@@ -806,7 +806,6 @@ impl Recv {
         }
 
         self.clear_recv_buffer(stream, task, counts);
-        self.settle(stream);
     }
 
     /// Set the "target" connection window size.

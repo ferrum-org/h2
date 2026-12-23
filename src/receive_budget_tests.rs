@@ -498,6 +498,8 @@ struct Raw {
     io: DuplexStream,
     window: i64,
     lowered: bool,
+    initial: i64,
+    first: i64,
     settings: usize,
     gone: Option<u32>,
     away: Option<u32>,
@@ -510,6 +512,8 @@ impl Raw {
             io,
             window: 65_535,
             lowered: false,
+            initial: 0,
+            first: 0,
             settings: 0,
             gone: None,
             away: None,
@@ -538,6 +542,7 @@ impl Raw {
 
     async fn data(&mut self, stream: u32, len: usize) {
         self.window -= len as i64;
+        self.first -= if stream == 1 { len as i64 } else { 0 };
         self.frame(0, 0, stream, &vec![0; len]).await;
     }
 
@@ -557,10 +562,15 @@ impl Raw {
                 4 if head[4] == 0 => {
                     self.settings += 1;
                     self.lowered |= payload == [0, 4, 0, 0, 64, 0];
+                    for entry in payload.chunks(6).filter(|entry| entry[1] == 4) {
+                        self.initial =
+                            i64::from(u32::from_be_bytes(entry[2..].try_into().unwrap()));
+                    }
                 }
                 3 => self.gone = Some(word(0)),
                 7 => self.away = Some(word(4)),
                 8 if head[5..] == [0; 4] => self.window += i64::from(word(0)),
+                8 if head[5..] == [0, 0, 0, 1] => self.first += i64::from(word(0)),
                 _ => {}
             }
         }
@@ -612,6 +622,57 @@ async fn a_frame_taken_from_a_window_before_it_was_lowered_is_let_in_and_no_more
     raw.data(1, 1).await;
     raw.hear(SETTLED).await;
     assert_eq!(raw.gone, Some(3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_upload_that_is_read_keeps_its_window_through_a_lowering_and_no_more_after() {
+    const FULL: i64 = MIB as i64;
+    let (client, server) = tokio::io::duplex(4 * MIB);
+    let mut streams = listen_holding(server, 4 * MIB);
+    let mut raw = Raw::dial(client).await;
+    raw.hear(SETTLED).await;
+    raw.frame(4, 1, 0, &[]).await;
+    raw.post(1).await;
+    let (request, _respond) = next(&mut streams).await;
+    let reader = tokio::spawn(async move { drain(&mut request.into_body()).await });
+    let mut stopped = Vec::new();
+    while !raw.lowered {
+        let stream = 2 * stopped.len() as u32 + 3;
+        raw.post(stream).await;
+        for _ in 0..32 {
+            raw.data(stream, 16 * KIB).await;
+        }
+        raw.hear(SETTLED).await;
+        stopped.push(next(&mut streams).await);
+    }
+    raw.frame(4, 1, 0, &[]).await;
+    raw.data(1, 16 * KIB).await;
+    raw.hear(SETTLED).await;
+    assert_eq!(raw.initial, 16 * KIB as i64);
+    assert!(raw.initial + raw.first >= FULL / 2, "{}", raw.first);
+
+    for (request, _) in &mut stopped {
+        while let Ok(Some(data)) = tokio::time::timeout(SETTLED, request.body_mut().data()).await {
+            let n = data.unwrap().len();
+            request
+                .body_mut()
+                .flow_control()
+                .release_capacity(n)
+                .unwrap();
+        }
+    }
+    raw.hear(SETTLED).await;
+    assert_eq!(raw.initial, FULL);
+    raw.frame(4, 1, 0, &[]).await;
+    for _ in 0..100 {
+        raw.data(1, 16 * KIB).await;
+        raw.hear(SETTLED).await;
+    }
+    let window = raw.initial + raw.first;
+    assert!((FULL / 2..=FULL).contains(&window), "{window}");
+    assert_eq!((raw.gone, raw.away), (None, None));
+    raw.frame(0, 1, 1, &[]).await;
+    assert_eq!(reader.await.unwrap(), 101 * 16 * KIB);
 }
 
 #[tokio::test(start_paused = true)]
@@ -765,4 +826,323 @@ async fn no_frames_a_client_sends_while_windows_are_lowered_panic() {
     }
     assert!(lowered > games as usize / 10, "{lowered} {away} {reset}");
     println!("lowered {lowered}, sent away {away}, reset {reset} of {games}");
+}
+
+async fn empty_end(window: u32, budget: bool) -> (Option<u32>, Option<u32>) {
+    let (client, io) = tokio::io::duplex(4 * MIB);
+    let (accepted, mut streams) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut b = server::Builder::new();
+        b.initial_window_size(window)
+            .initial_connection_window_size(MIB as u32);
+        if budget {
+            b.receive_budget(&ReceiveBudget::new(64 * MIB));
+        }
+        let mut c = b.handshake::<_, Bytes>(io).await.unwrap();
+        while let Some(Ok(s)) = c.accept().await {
+            let _ = accepted.send(s);
+        }
+    });
+    let mut raw = Raw::dial(client).await;
+    raw.post(1).await;
+    for _ in 0..3 {
+        raw.data(1, 16 * KIB).await;
+    }
+    raw.data(1, 16 * KIB - 1).await;
+    raw.hear(SETTLED).await;
+    raw.frame(4, 1, 0, &[]).await;
+    raw.frame(0, 1, 1, &[]).await;
+    raw.hear(SETTLED).await;
+    let _s = streams.recv().await;
+    (raw.gone, raw.away)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_end_past_a_lowered_window_is_let_in() {
+    for (w, b) in [
+        (65_536, true),
+        (16_384, true),
+        (16_384, false),
+        (32_768, false),
+    ] {
+        assert_eq!(
+            empty_end(w, b).await,
+            (None, None),
+            "window {w}, budget {b}"
+        );
+    }
+}
+
+struct Upload {
+    id: u32,
+    win: i64,
+    taken: usize,
+    ended: bool,
+    dead: bool,
+    sent: usize,
+}
+
+async fn play(seed: u64, start: u32, max_frame: usize) -> (bool, bool) {
+    let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let total = [4 * MIB, 32 * MIB, 192 * MIB][dice.roll(3)];
+    let budget = ReceiveBudget::new(total);
+    let (client, io) = tokio::io::duplex(256 * MIB);
+    let conn_window = [(1u32 << 31) - 1, MIB as u32][dice.roll(2)];
+    let (accepted, mut streams) = mpsc::unbounded_channel::<Accepted>();
+    let b2 = budget.clone();
+    let served = tokio::spawn(async move {
+        let mut c = server::Builder::new()
+            .initial_window_size(start)
+            .initial_connection_window_size(conn_window)
+            .max_frame_size(max_frame.max(16_384) as u32)
+            .max_concurrent_streams(128)
+            .receive_budget(&b2)
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        c.grow_receive_windows(MAX as u32);
+        c.hold_new_streams_past(16 * MIB as u32);
+        while let Some(s) = c.accept().await {
+            match s {
+                Ok(s) => drop(accepted.send(s)),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    });
+    let mut io = client;
+    io.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+        .await
+        .unwrap();
+    let (mut conn, mut init) = (65_535i64, 65_535i64);
+    let mut ss: Vec<Upload> = vec![];
+    let mut bodies: Vec<Option<(Accepted, bool)>> = vec![];
+    let mut buf: Vec<u8> = vec![];
+    let (mut lowered, mut raised) = (false, false);
+    let mut got = std::collections::HashMap::<u32, usize>::new();
+    let mut next = 1u32;
+    let frame = |kind: u8, flags: u8, id: u32, n: usize| {
+        let mut f = (n as u32).to_be_bytes()[1..].to_vec();
+        f.extend([kind, flags]);
+        f.extend(id.to_be_bytes());
+        f.resize(9 + n, 0);
+        f
+    };
+    let steps = 1500;
+    for step in 0..steps + 400 {
+        let finishing = step >= steps;
+        while let Ok(s) = streams.try_recv() {
+            let stalls = dice.roll(3) > 0;
+            bodies.push(Some((s, stalls)));
+        }
+        if finishing {
+            bodies.iter_mut().flatten().for_each(|b| b.1 = false);
+        }
+        for slot in bodies.iter_mut() {
+            let Some((s, stalls)) = slot else { continue };
+            if *stalls && dice.roll(200) > 0 {
+                continue;
+            }
+            let id = s.0.body().stream_id().as_u32();
+            let mut end = false;
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            for _ in 0..(if finishing { 1 << 20 } else { dice.roll(30) }) {
+                match s.0.body_mut().poll_data(&mut cx) {
+                    std::task::Poll::Ready(Some(Ok(d))) => {
+                        *got.entry(id).or_default() += d.len();
+                        s.0.body_mut()
+                            .flow_control()
+                            .release_capacity(d.len())
+                            .unwrap();
+                    }
+                    std::task::Poll::Ready(Some(Err(e))) => panic!("seed {seed}: body {id}: {e}"),
+                    std::task::Poll::Ready(None) => {
+                        end = true;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            if end || (!finishing && dice.roll(3000) == 0) {
+                if !end {
+                    let i = ss.iter().position(|s| s.id == id).unwrap();
+                    ss[i].dead = true;
+                } else {
+                    let _ = s.1.send_response(http::Response::new(()), true);
+                }
+                *slot = None;
+            } else if !finishing && dice.roll(40) == 0 {
+                s.0.body_mut().flow_control().inherit_window(MIB as u32);
+            }
+        }
+        let mut writes: Vec<Vec<u8>> = vec![];
+        for s in ss.iter_mut().filter(|s| s.taken > 0) {
+            if dice.roll(3) > 0 || finishing {
+                writes.push(frame(0, 0, s.id, std::mem::take(&mut s.taken)));
+            }
+        }
+        for i in (1..writes.len()).rev() {
+            writes.swap(i, dice.roll(i + 1));
+        }
+        if !finishing && ss.iter().filter(|s| !s.dead).count() < 100 && dice.roll(4) == 0 {
+            ss.push(Upload {
+                id: next,
+                win: init,
+                taken: 0,
+                ended: false,
+                dead: false,
+                sent: 0,
+            });
+            let mut h = frame(1, 4, next, 6);
+            h[9..].copy_from_slice(&[0x83, 0x84, 0x86, 0x41, 1, b'a']);
+            writes.push(h);
+            next += 2;
+        }
+        for s in ss.iter_mut().filter(|s| !s.ended && !s.dead) {
+            if s.taken == 0 && s.win > 0 && conn > 0 && !finishing && dice.roll(2) == 0 {
+                let n = s.win.min(conn).min(max_frame as i64);
+                let n = if dice.roll(3) == 0 {
+                    1 + dice.roll(n as usize)
+                } else {
+                    n as usize
+                };
+                s.win -= n as i64;
+                conn -= n as i64;
+                s.sent += n;
+                s.taken = n;
+            } else if s.taken == 0 && (finishing || dice.roll(60) == 0) {
+                writes.push(frame(0, 1, s.id, 0));
+                s.ended = true;
+            }
+        }
+        for w in writes {
+            io.write_all(&w).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(1 + dice.roll(20) as u64)).await;
+        if dice.roll(3) == 0 || finishing {
+            let mut tmp = [0; 65536];
+            while let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(1), io.read(&mut tmp)).await
+            {
+                assert!(n > 0, "seed {seed}: closed");
+                buf.extend(&tmp[..n]);
+            }
+        }
+        while buf.len() >= 9 {
+            let n = u32::from_be_bytes([0, buf[0], buf[1], buf[2]]) as usize;
+            if buf.len() < 9 + n {
+                break;
+            }
+            let f: Vec<u8> = buf.drain(..9 + n).collect();
+            let id = u32::from_be_bytes(f[5..9].try_into().unwrap());
+            let word = |at: usize| u32::from_be_bytes(f[at..at + 4].try_into().unwrap());
+            match f[3] {
+                4 if f[4] == 0 => {
+                    for e in f[9..].chunks(6).filter(|e| e[1] == 4) {
+                        let v = i64::from(u32::from_be_bytes(e[2..6].try_into().unwrap()));
+                        if v == 16_384 && init > v {
+                            lowered = true;
+                        } else if lowered && v > init {
+                            raised = true;
+                        }
+                        ss.iter_mut().for_each(|s| s.win += v - init);
+                        init = v;
+                    }
+                    io.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await.unwrap();
+                }
+                8 if id == 0 => conn += i64::from(word(9)),
+                8 => {
+                    let s = ss.iter_mut().find(|s| s.id == id).unwrap();
+                    s.win += i64::from(word(9));
+                    assert!(s.win <= (1 << 31) - 1);
+                }
+                3 => {
+                    let s = ss.iter_mut().find(|s| s.id == id).unwrap();
+                    assert!(s.dead, "seed {seed}: stream {id} reset {}", word(9));
+                }
+                7 => panic!("seed {seed}: GOAWAY {}", word(13)),
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        bodies.iter().all(Option::is_none),
+        "seed {seed}: bodies left"
+    );
+    for s in ss.iter().filter(|s| !s.dead) {
+        assert_eq!(
+            got.get(&s.id).copied().unwrap_or(0),
+            s.sent,
+            "seed {seed} stream {}",
+            s.id
+        );
+    }
+    assert_eq!(
+        init,
+        i64::from(start),
+        "seed {seed}: the full window came back"
+    );
+    assert_eq!(budget.free(), total, "seed {seed}: every byte came back");
+    drop(io);
+    let _ = served.await;
+    assert_eq!(budget.free(), total, "seed {seed}: after close");
+    (lowered, raised)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_keeps_to_its_windows_is_never_refused() {
+    let games: u64 = std::env::var("H2_GAMES").map_or(40, |n| n.parse().unwrap());
+    let (mut lowered, mut raised) = (0, 0);
+    for seed in 1..=games {
+        let start = [1 << 16, 1 << 20][(seed % 2) as usize];
+        let frame = [16_384, 512 * KIB][(seed / 2 % 2) as usize];
+        let (l, r) = play(seed, start, frame).await;
+        lowered += usize::from(l);
+        raised += usize::from(r);
+    }
+    assert!(raised > games as usize / 10, "{lowered} {raised}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_reader_gets_its_window_back_when_it_is_lowered() {
+    let (client, io) = tokio::io::duplex(4 * MIB);
+    tokio::spawn(async move {
+        let mut c = server::Builder::new()
+            .initial_window_size(START as u32)
+            .initial_connection_window_size((1 << 31) - 1)
+            .receive_budget(&ReceiveBudget::new(16 * MIB))
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        c.grow_receive_windows(MAX as u32);
+        c.hold_new_streams_past(MIB as u32);
+        let mut first = true;
+        let mut kept = vec![];
+        while let Some(Ok((request, mut respond))) = c.accept().await {
+            if std::mem::take(&mut first) {
+                tokio::spawn(async move {
+                    drain(&mut request.into_body()).await;
+                    respond
+                        .send_response(http::Response::new(()), true)
+                        .unwrap();
+                });
+            } else {
+                kept.push((request, respond));
+            }
+        }
+    });
+    let sender = dial(client, None).await;
+    let (response, mut send) = post(&sender).await;
+    write(&mut send, Bytes::from(vec![0; 20 * KIB])).await;
+    tokio::time::sleep(SETTLED).await;
+    let _stalled = uploads(&sender, 30, MIB).await;
+    tokio::time::sleep(SETTLED).await;
+    let rest = async {
+        write(&mut send, Bytes::from(vec![0; 100 * KIB])).await;
+        send.send_data(Bytes::new(), true).unwrap();
+        response.await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(600), rest)
+        .await
+        .expect("the upload went on");
 }

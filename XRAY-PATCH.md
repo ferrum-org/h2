@@ -692,7 +692,7 @@ does the same, so it must tell its probes apart and drop a lost one.
 - While the window is lowered, DATA past a stream's window is taken up to what
   was lowered (`FlowControl::takes`): x/net takes a frame out of its window
   before it writes it, and may acknowledge the SETTINGS in between.
-  More than that is a stream error, as before.
+  More than that is a stream error, as before; an empty frame takes no window.
 - SETTINGS and the credit sent after them come to the peer in that order, so
   one that spent the whole connection window it had when they went out, and
   1 MiB more, without acknowledging them never will: the connection ends with
