@@ -665,7 +665,7 @@ does the same, so it must tell its probes apart and drop a lost one.
 - The first 1 MiB of a connection is its own (`OWN`) and not taken from the
   budget: once connections whose readers stopped have spent it, a stream of
   another still grows to 1 MiB. Without it a new tunnel stayed at 64 KiB a
-  round trip.
+  round trip. Unread bytes get no credit for it once the budget is spent.
 - Growth is taken from the budget before its credit goes out, and only when
   the stream is read: a window read within 1 s doubles, up to the limit given
   to `grow_receive_windows`. Growth goes as WINDOW_UPDATEs of that stream,

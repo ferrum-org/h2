@@ -62,8 +62,7 @@ impl Account {
     }
 
     fn unread_room(&self) -> usize {
-        let shared = (3 * self.budget.free()).saturating_sub(self.used.load(SeqCst)) / 4;
-        shared.max(self.own_left())
+        (3 * self.budget.free()).saturating_sub(self.used.load(SeqCst)) / 4
     }
 
     pub(super) fn part(&self, most: WindowSize) -> u64 {
