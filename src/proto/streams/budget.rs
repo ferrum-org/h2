@@ -30,6 +30,7 @@ impl ReceiveBudget {
 pub(super) struct Account {
     budget: Arc<ReceiveBudget>,
     used: Arc<AtomicUsize>,
+    own: Arc<AtomicUsize>,
     max: WindowSize,
 }
 
@@ -38,6 +39,7 @@ impl Account {
         Account {
             budget,
             used: Default::default(),
+            own: Default::default(),
             max: 0,
         }
     }
@@ -51,7 +53,7 @@ impl Account {
     }
 
     fn own_left(&self) -> usize {
-        OWN.saturating_sub(self.used.load(SeqCst))
+        OWN - self.own.load(SeqCst)
     }
 
     fn growth_of(&self, growth: WindowSize) -> usize {
@@ -70,17 +72,25 @@ impl Account {
         part.max(OWN).min(most as usize) as u64
     }
 
-    fn take(&self, most: usize) -> WindowSize {
+    fn take_for_growth(&self, most: usize) -> WindowSize {
         let own = most.min(self.own_left());
-        let taken = own + self.budget.0.take(most - own);
+        self.own.fetch_add(own, SeqCst);
+        self.used.fetch_add(own, SeqCst);
+        own as WindowSize + self.take_shared(most - own)
+    }
+
+    fn take_shared(&self, most: usize) -> WindowSize {
+        let taken = self.budget.0.take(most);
         self.used.fetch_add(taken, SeqCst);
         taken as WindowSize
     }
 
     fn give(&self, bytes: WindowSize) {
         let bytes = bytes as usize;
-        let used = self.used.fetch_sub(bytes, SeqCst);
-        self.budget.0.give(bytes.min(used.saturating_sub(OWN)));
+        let own = bytes.min(self.own.load(SeqCst));
+        self.own.fetch_sub(own, SeqCst);
+        self.used.fetch_sub(bytes, SeqCst);
+        self.budget.0.give(bytes - own);
     }
 }
 
@@ -108,7 +118,7 @@ impl Loan {
         if need == 0 {
             return 0;
         }
-        let taken = account.take(account.unread_room().min(need as usize));
+        let taken = account.take_shared(account.unread_room().min(need as usize));
         self.count(account, self.counted + taken);
         need - taken
     }
@@ -167,7 +177,7 @@ impl Loan {
         }
         let covered = self.counted.saturating_sub(self.growth);
         let more = allowed - self.growth;
-        let taken = account.take(more.saturating_sub(covered) as usize);
+        let taken = account.take_for_growth(more.saturating_sub(covered) as usize);
         self.count(account, self.counted + taken);
         let more = more.min(covered + taken);
         self.growth += more;

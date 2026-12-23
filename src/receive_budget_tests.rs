@@ -11,7 +11,6 @@ use tokio::time::Instant;
 const ROUND_TRIP: Duration = Duration::from_millis(50);
 const START: usize = 64 * KIB;
 const MAX: usize = 16 * MIB;
-const OWN: usize = MIB;
 
 type Sender = client::SendRequest<Bytes>;
 type Accepted = (http::Request<RecvStream>, server::SendResponse<Bytes>);
@@ -256,7 +255,7 @@ async fn a_stream_cut_off_holds_only_what_is_not_read() {
             _ => connection.abort(),
         }
         tokio::time::sleep(SETTLED).await;
-        assert_eq!(256 * MIB - budget.free(), left - OWN, "{cut}");
+        assert_eq!(256 * MIB - budget.free(), left, "{cut}");
         let [mut body] = body;
         let mut rest = 0;
         while let Some(Ok(data)) = body.data().await {
