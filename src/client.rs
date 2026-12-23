@@ -1545,11 +1545,14 @@ where
         Ok(())
     }
 
-    /// Drives the connection until every frame its streams queued is written
-    /// and flushed, or the connection ends.
+    /// Drives the connection until the DATA its streams queued, and the ends
+    /// of those not reset, are written and flushed, or the connection ends.
     pub fn poll_sent(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), crate::Error>> {
         match Pin::new(&mut *self).poll(cx) {
-            Poll::Pending => self.inner.poll_sent(cx).map_err(Into::into),
+            Poll::Pending => match self.inner.has_unsent_data() {
+                true => Poll::Pending,
+                false => Poll::Ready(Ok(())),
+            },
             ended => ended,
         }
     }

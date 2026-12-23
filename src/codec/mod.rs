@@ -181,6 +181,10 @@ where
         self.framed_write().flush(cx)
     }
 
+    pub(crate) fn has_unflushed_data(&self) -> bool {
+        self.inner.get_ref().has_unflushed_data()
+    }
+
     /// Shutdown the send half
     pub fn shutdown(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
         self.framed_write().shutdown(cx)

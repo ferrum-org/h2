@@ -1255,11 +1255,13 @@ where
         me.store.num_active_streams()
     }
 
-    pub(crate) fn has_unsent(&self) -> bool {
+    pub(crate) fn has_unsent_data(&self) -> bool {
         let me = &mut *self.inner.lock().unwrap();
         let mut unsent = false;
-        me.store
-            .for_each(|stream| unsent |= stream.is_pending_send || !stream.pending_send.is_empty());
+        me.store.for_each(|stream| {
+            unsent |= stream.buffered_send_data > 0
+                || !stream.pending_send.is_empty() && !stream.state.is_scheduled_reset();
+        });
         unsent
     }
 

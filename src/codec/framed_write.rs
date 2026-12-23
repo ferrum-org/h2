@@ -26,6 +26,7 @@ pub struct FramedWrite<T, B> {
     /// Upstream `AsyncWrite`
     inner: T,
     final_flush_done: bool,
+    unflushed_data: bool,
 
     encoder: Encoder<B>,
 }
@@ -99,6 +100,7 @@ where
         FramedWrite {
             inner,
             final_flush_done: false,
+            unflushed_data: false,
             encoder: Encoder {
                 hpack: hpack::Encoder::default(),
                 buf: Cursor::new(BytesMut::with_capacity(DEFAULT_BUFFER_CAPACITY)),
@@ -148,6 +150,7 @@ where
     /// `poll_ready` must be called first to ensure that a frame may be
     /// accepted.
     pub fn buffer(&mut self, item: Frame<B>) -> Result<(), UserError> {
+        self.unflushed_data |= matches!(item, Frame::Data(_));
         self.encoder.buffer(item)
     }
 
@@ -221,8 +224,13 @@ where
         tracing::trace!("flushing buffer");
         // Flush the upstream
         ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+        self.unflushed_data = false;
 
         Poll::Ready(Ok(()))
+    }
+
+    pub(crate) fn has_unflushed_data(&self) -> bool {
+        self.unflushed_data
     }
 
     /// Close the codec
