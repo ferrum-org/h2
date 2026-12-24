@@ -134,6 +134,7 @@ impl DataEvent {
     /// Whether the small `payload` is now part of this event.
     fn join(&mut self, payload: &[u8]) -> bool {
         match self {
+            _ if payload.is_empty() => true,
             DataEvent::Joined(joined) if joined.len() < JOINED_DATA => {
                 joined.extend_from_slice(payload);
                 true

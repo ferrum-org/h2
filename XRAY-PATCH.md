@@ -240,7 +240,8 @@ does the same, so it must tell its probes apart and drop a lost one.
   size: at worst (1-byte and 256-byte frames in turn) two events per 257
   bytes. The reader gets the same bytes in fewer pieces. A frame that finds
   the queue empty, a stream that is read, and the small tail of a bulk write
-  are handed on as before, without a copy.
+  are handed on as before, without a copy. An empty last frame behind unread
+  data adds nothing to the queue.
 - Empty DATA frames without END_STREAM carry nothing and are never queued.
   Upstream allows 100 in a connection's life. Here they are a flood by nginx's
   rule (`ngx_http_v2_read_handler`): their bytes on the wire, header and
