@@ -5,9 +5,12 @@ use std::sync::Arc;
 use tokio::time::Instant;
 
 pub(super) const COPIED_PAST: WindowSize = 64 << 10;
+pub(super) const WHOLE_FRAME: usize = 8 << 10;
 const CONNECTIONS: usize = 16;
 const OWN: usize = 1 << 20;
 const READ_WITHIN: Duration = Duration::from_secs(1);
+const FREELY: WindowSize = 1 << 20;
+const READ_IN_ROUND_TRIPS: u32 = 2;
 
 /// XRAY PATCH (section 31): memory for the DATA streams hold past their first
 /// 64 KiB, shared by the connections given it.
@@ -32,6 +35,7 @@ pub(super) struct Account {
     used: Arc<AtomicUsize>,
     own: Arc<AtomicUsize>,
     max: WindowSize,
+    round_trip: Option<Duration>,
 }
 
 impl Account {
@@ -41,6 +45,7 @@ impl Account {
             used: Default::default(),
             own: Default::default(),
             max: 0,
+            round_trip: None,
         }
     }
 
@@ -54,6 +59,10 @@ impl Account {
 
     fn own_left(&self) -> usize {
         OWN - self.own.load(SeqCst)
+    }
+
+    pub(super) fn acknowledged_after(&mut self, took: Duration) {
+        self.round_trip = Some(self.round_trip.map_or(took, |least| least.min(took)));
     }
 
     fn growth_of(&self, growth: WindowSize) -> usize {
@@ -130,7 +139,7 @@ impl Loan {
         read: WindowSize,
         held: WindowSize,
     ) -> WindowSize {
-        self.weigh(start, account.max, read);
+        self.weigh(start, account, read);
         let credit = self.resize(account, read);
         self.settle(held);
         credit
@@ -151,7 +160,8 @@ impl Loan {
         self.settle(held);
     }
 
-    fn weigh(&mut self, start: WindowSize, max: WindowSize, read: WindowSize) {
+    fn weigh(&mut self, start: WindowSize, account: &Account, read: WindowSize) {
+        let (max, round_trip) = (account.max, account.round_trip);
         let now = Instant::now();
         let since = *self.since.get_or_insert(now);
         let window = start + self.growth;
@@ -161,9 +171,13 @@ impl Loan {
             self.since = Some(now);
             self.read = 0;
         } else if self.read >= window {
-            let window = window.saturating_mul(2).min(max);
-            self.earned = self.earned.max(window.saturating_sub(start));
-            self.since = None;
+            let took = now.duration_since(since);
+            let short = |round_trip| took < round_trip * READ_IN_ROUND_TRIPS;
+            if window < FREELY || round_trip.map_or(true, short) {
+                let window = window.saturating_mul(2).min(max);
+                self.earned = self.earned.max(window.saturating_sub(start));
+            }
+            self.since = Some(now);
             self.read = 0;
         }
     }

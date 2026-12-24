@@ -148,6 +148,7 @@ use tracing::instrument::{Instrument, Instrumented};
 pub struct Handshake<T, B: Buf = Bytes> {
     /// The config to pass to Connection::new after handshake succeeds.
     builder: Builder,
+    settings_sent_at: tokio::time::Instant,
     /// The current state of the handshake.
     state: Handshaking<T, B>,
     /// Span tracking the handshake
@@ -470,6 +471,7 @@ where
 
         Handshake {
             builder,
+            settings_sent_at: tokio::time::Instant::now(),
             state,
             span,
         }
@@ -1695,9 +1697,11 @@ where
                                 .builder
                                 .local_max_error_reset_streams,
                             settings: self.builder.settings.clone(),
+                            settings_sent_at: self.settings_sent_at,
                             window_updates: self.builder.window_updates,
                             connection_window_on_receive: false,
                             receive_budget: self.builder.receive_budget.take(),
+                            shares_read_buffer: self.builder.receive_buffer_idle_timeout.is_some(),
                             stream_boost: 0,
                             answer_malformed: self.builder.answer_malformed,
                             nginx: self.builder.nginx,

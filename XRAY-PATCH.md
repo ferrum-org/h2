@@ -349,6 +349,11 @@ does the same, so it must tell its probes apart and drop a lost one.
     if smaller), like `SetMaxDynamicTableSize`; upstream sent one only when
     the capped size changed;
   - sensitive values are never-indexed literals in both.
+- A name is looked up by its hash (FNV-1a): the static table has an index of
+  slots made at compile time, an entry of the dynamic one keeps its name's
+  hash, and the strings are compared only when the hashes match. A field took
+  61 name comparisons in the static table and one an entry in the dynamic one.
+  The bytes written do not change.
 - Why: the header block bytes are on the wire; every h2 peer ferrum stands
   in for encodes them like this. Before, a CONNECT (h2mux, the HTTP
   outbound), any `:status` other than the seven static ones, every XHTTP
@@ -688,7 +693,13 @@ does the same, so it must tell its probes apart and drop a lost one.
   more.
 - Growth is taken from the budget before its credit goes out, and only when
   the stream is read: a window read within 1 s doubles, up to the limit given
-  to `grow_receive_windows`. Growth goes as WINDOW_UPDATEs of that stream,
+  to `grow_receive_windows`; past 1 MiB it has to be read within 2 round
+  trips. A window larger than that adds no speed, only a queue: on a fast
+  link every stream went to 16 MiB, four of them outgrew the CPU cache and
+  each byte was read from memory once more (+40% cycles). The round trip is
+  the shortest time a SETTINGS of ours took to be acknowledged: the first one
+  goes while nothing is queued, and unlike the socket's it reaches through a
+  relay to the peer itself. Growth goes as WINDOW_UPDATEs of that stream,
   so no other stream gets it and no SETTINGS change.
 - One stream may grow by a quarter of what is left once the connection's own
   use is taken from the budget's free bytes. So connections that hold much
@@ -703,8 +714,11 @@ does the same, so it must tell its probes apart and drop a lost one.
   as in a browser. No stream is reset for it, and frames are always read.
 - A stream is charged its growth or its unread bytes, whichever is more, so the credit it was given and the data that came for it are not
   counted twice.
-- DATA behind 64 KiB of unread is copied into a buffer of its size: a frame
-  left in the read buffer keeps 3 to 4 bytes of heap for each of its own.
+- DATA behind 64 KiB of unread is copied into a buffer of its size when it
+  shares its read buffer: such a frame keeps 3 to 4 bytes of heap for each of
+  its own. A frame of 8 KiB and more has a buffer to itself (section 35) and
+  stays there, unless the connection reads into an arena (section 7,
+  `receive_buffer_idle_timeout`).
 - `server::Connection::hold_new_streams_past(unread)` (off by default) bounds
   a client that opens a stream per piece of an upload nobody reads: each piece
   fits the initial window, so stream windows alone stop nothing, and holding
@@ -765,7 +779,7 @@ does the same, so it must tell its probes apart and drop a lost one.
 
 ## 33. A burst of cancelled requests waits, it does not end the connection
 
-- `proto/connection.rs` (`poll_users`), `proto/streams/streams.rs` (`is_accept_behind`),
+- `proto/connection.rs` (`poll_users`), `proto/streams/streams.rs` (`behind`),
   `proto/streams/recv.rs` (`accept_waiting`), `proto/streams/counts.rs`
   (`hold_cancelled`, `forgive_cancelled`).
 - A server reads no further while more than `max_pending_accept_reset_streams`
@@ -815,3 +829,16 @@ The upstream `clear_recv_buffer_caps_capacity_before_overflow` unit test now
 unlinks/removes its synthetic stream after its assertions, so it also passes
 with `unstable` (which enables the store's leak assertion). No runtime
 cleanup assertion is weakened.
+
+## 35. A large DATA frame is read into a buffer of its size
+
+- `codec/framed_read.rs` (`prepare_read_buffer`): once a DATA frame past
+  8 KiB came, an empty read buffer is reserved for one more like it, up to
+  16 KiB and a frame head. It goes when nothing is left to read.
+- Why: tokio-util's buffer starts with 8192 bytes and a Go client's DATA frame
+  is 8201. Each frame came 9 bytes short, so the codec took a larger buffer
+  and moved the whole frame there: one copy of every byte, and the frame
+  still had a buffer to itself.
+- Not with an arena, and not for a connection whose last frame was anything
+  else: how many WINDOW_UPDATEs one read takes decides how a sender's streams
+  share the connection (`growth_tests`).

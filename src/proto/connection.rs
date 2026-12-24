@@ -14,6 +14,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::AsyncRead;
+use tokio::time::Instant;
 
 /// An H2 connection
 #[derive(Debug)]
@@ -95,9 +96,13 @@ pub(crate) struct Config {
     pub remote_reset_stream_max: usize,
     pub local_error_reset_streams_max: Option<usize>,
     pub settings: frame::Settings,
+    pub settings_sent_at: Instant,
     pub window_updates: crate::Refresh,
     pub connection_window_on_receive: bool,
     pub receive_budget: Option<std::sync::Arc<crate::ReceiveBudget>>,
+
+    /// XRAY PATCH (section 35): DATA frames share a read arena.
+    pub shares_read_buffer: bool,
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     pub stream_boost: WindowSize,
     /// XRAY PATCH (section 24): [`crate::server::Builder::answer_malformed`].
@@ -153,6 +158,7 @@ where
                 window_updates: config.window_updates,
                 connection_window_on_receive: config.connection_window_on_receive,
                 receive_budget: config.receive_budget.clone(),
+                shares_read_buffer: config.shares_read_buffer,
                 stream_boost: config.stream_boost,
                 answer_malformed: config.answer_malformed || config.nginx.is_some(),
                 browser: config.browser,
@@ -175,7 +181,7 @@ where
                 cancelled_wait: None,
                 nginx,
                 ping_pong: PingPong::new(),
-                settings: Settings::new(config.settings),
+                settings: Settings::new(config.settings, config.settings_sent_at),
                 streams,
                 span,
                 _phantom: PhantomData,
@@ -762,17 +768,18 @@ where
     /// XRAY PATCH (section 33): whoever accepts, or holds a stream the peer
     /// has reset, goes first; the latter for a while only.
     fn poll_users(&mut self, cx: &mut Context) -> Poll<()> {
-        if self.streams.is_accept_behind(cx) {
-            return Poll::Pending;
-        }
-        if self.streams.is_cancelled_behind(cx) {
-            let wait = || Box::pin(tokio::time::sleep(super::HELD_CANCELLED_WAIT));
-            ready!(self
-                .cancelled_wait
-                .get_or_insert_with(wait)
-                .as_mut()
-                .poll(cx));
-            self.streams.forgive_cancelled();
+        match self.streams.behind(cx) {
+            Some(streams::Behind::Accept) => return Poll::Pending,
+            Some(streams::Behind::Cancelled) => {
+                let wait = || Box::pin(tokio::time::sleep(super::HELD_CANCELLED_WAIT));
+                ready!(self
+                    .cancelled_wait
+                    .get_or_insert_with(wait)
+                    .as_mut()
+                    .poll(cx));
+                self.streams.forgive_cancelled();
+            }
+            None => {}
         }
         self.cancelled_wait = None;
         Poll::Ready(())
