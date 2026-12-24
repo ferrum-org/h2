@@ -1,11 +1,13 @@
-use crate::growth_tests::{link, open, read, send_all, serve, unread, KIB, MIB, SETTLED};
+use crate::growth_tests::{
+    changing_link, link, open, read, send_all, serve, unread, KIB, MIB, SETTLED,
+};
 use crate::{client, server, ReceiveBudget, RecvStream, SendStream};
 
 use bytes::Bytes;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 const ROUND_TRIP: Duration = Duration::from_millis(50);
@@ -213,17 +215,38 @@ async fn a_slow_site_keeps_the_window_it_started_with() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_window_past_the_round_trip_grows_no_more() {
+async fn a_reader_behind_the_network_gets_no_more_than_1_mib() {
     let (client, server) = link(ROUND_TRIP / 25);
     let budget = ReceiveBudget::new(256 * MIB);
     let mut streams = listen(server, &budget);
     let sender = dial(client, None).await;
-    let _responses = uploads(&sender, 1, 128 * MIB).await;
+    let _responses = uploads(&sender, 1, 256 * MIB).await;
     let (request, _respond) = next(&mut streams).await;
     let mut body = request.into_body();
-    read(&mut body, 128 * MIB).await;
+    let until = Instant::now() + Duration::from_secs(5);
+    let got = read_at(&mut body, 16 * MIB, until).await;
+    assert!(got > 32 * MIB, "{got}");
     let grown = 256 * MIB - budget.free();
     assert!(grown <= MIB, "{grown}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_that_keeps_up_fills_a_path_that_grew_longer() {
+    let (round_trip, changes) = watch::channel(ROUND_TRIP / 5);
+    let (client, server) = changing_link(changes);
+    let budget = ReceiveBudget::new(64 * MIB);
+    let mut streams = listen(server, &budget);
+    let sender = dial(client, None).await;
+    let _responses = uploads(&sender, 1, 512 * MIB).await;
+    let (request, _respond) = next(&mut streams).await;
+    let mut body = request.into_body();
+    read(&mut body, 64 * MIB).await;
+    round_trip.send(4 * ROUND_TRIP).unwrap();
+    read(&mut body, 64 * MIB).await;
+    let start = Instant::now();
+    read(&mut body, 128 * MIB).await;
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
 }
 
 #[tokio::test(start_paused = true)]

@@ -1,6 +1,8 @@
 use super::recv::RecvHeaderBlockError;
 use super::store::{self, Entry, Resolve, Store};
-use super::{Buffer, BufferStatus, Config, Counts, Prioritized, Recv, Send, Stream, StreamId};
+use super::{
+    Buffer, BufferStatus, Config, Counts, NetworkWait, Prioritized, Recv, Send, Stream, StreamId,
+};
 use crate::codec::{Codec, SendError, UserError};
 use crate::ext::Protocol;
 use crate::frame::{self, Frame, Reason};
@@ -184,6 +186,12 @@ where
         if let Some(account) = &mut me.actions.recv.account {
             account.grow_to(max);
         }
+    }
+
+    pub fn network_wait(&self) -> Option<Arc<NetworkWait>> {
+        let me = self.inner.lock().unwrap();
+        let account = me.actions.recv.account.as_ref()?;
+        Some(account.network_wait().clone())
     }
 
     pub fn stalled_past(&self, unread: WindowSize) {

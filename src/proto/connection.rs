@@ -55,6 +55,10 @@ where
     /// XRAY PATCH (section 25).
     nginx: Option<NginxLimits>,
 
+    /// XRAY PATCH (section 31).
+    network_wait: Option<std::sync::Arc<streams::NetworkWait>>,
+    nothing_to_read_since: Option<tokio::time::Instant>,
+
     /// Ping/pong handler
     ping_pong: PingPong,
 
@@ -178,6 +182,8 @@ where
                 pending_refusal: None,
                 cancelled_wait: None,
                 nginx,
+                network_wait: streams.network_wait(),
+                nothing_to_read_since: None,
                 ping_pong: PingPong::new(),
                 settings: Settings::new(config.settings),
                 streams,
@@ -453,11 +459,9 @@ where
                 ready!(self.inner.poll_users(cx));
             }
 
-            match self
-                .inner
-                .as_dyn()
-                .recv_frame(ready!(Pin::new(&mut self.codec).poll_next(cx)?))?
-            {
+            let frame = Pin::new(&mut self.codec).poll_next(cx)?;
+            self.inner.count_network_wait(frame.is_pending());
+            match self.inner.as_dyn().recv_frame(ready!(frame))? {
                 ReceivedFrame::Settings(frame) => {
                     self.inner.settings.recv_settings(
                         frame,
@@ -763,6 +767,21 @@ where
     P: Peer,
     B: Buf,
 {
+    /// XRAY PATCH (section 31).
+    fn count_network_wait(&mut self, nothing_to_read: bool) {
+        let Some(wait) = &self.network_wait else {
+            return;
+        };
+        if !nothing_to_read {
+            if let Some(since) = self.nothing_to_read_since.take() {
+                wait.add(since.elapsed());
+            }
+        } else if wait.is_counted() {
+            self.nothing_to_read_since
+                .get_or_insert_with(tokio::time::Instant::now);
+        }
+    }
+
     /// XRAY PATCH (section 33): whoever accepts, or holds a stream the peer
     /// has reset, goes first; the latter for a while only.
     fn poll_users(&mut self, cx: &mut Context) -> Poll<()> {

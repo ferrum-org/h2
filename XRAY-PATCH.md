@@ -693,15 +693,16 @@ does the same, so it must tell its probes apart and drop a lost one.
   more.
 - Growth is taken from the budget before its credit goes out, and only when
   the stream is read: a window read within 1 s doubles, up to the limit given
-  to `grow_receive_windows`; past 1 MiB it has to be read within 2 round
-  trips. A window larger than that adds no speed, only a queue: on a fast
-  link every stream went to 16 MiB, four of them outgrew the CPU cache and
-  each byte was read from memory once more (+40% cycles). The round trip is
-  the shortest time on the connection from a WINDOW_UPDATE to the first byte
-  past the window before it: never less than the real one, and close to it
-  while the queue is short. The acknowledgement of SETTINGS does not do: x/net
-  writes it behind its first megabytes. Nor does the socket's round trip,
-  which ends at a relay. Growth goes as WINDOW_UPDATEs of that stream,
+  to `grow_receive_windows`; past 1 MiB only if the reader waited for the
+  network a quarter of that time or more: it had read all there was, and the
+  connection had nothing to read either (`NetworkWait`, counted once a stream
+  may hold 1 MiB). A reader or a CPU that is behind gains nothing from a larger
+  window but a queue: on a fast link four streams of 16 MiB outgrew the CPU
+  cache and each byte was read from memory once more (+40% cycles). No round
+  trip is measured: seen from here, the time from a WINDOW_UPDATE to its bytes
+  is the path's or the queue's, and the least one of a connection held a
+  window at 8 MiB on a path of 50 ms and at a fraction of the path once its
+  round trip had grown. Growth goes as WINDOW_UPDATEs of that stream,
   so no other stream gets it and no SETTINGS change.
 - One stream may grow by a quarter of what is left once the connection's own
   use is taken from the budget's free bytes. So connections that hold much

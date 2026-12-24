@@ -3,20 +3,25 @@ use crate::{client, server, RecvStream, SendStream};
 use bytes::Bytes;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 pub(crate) const KIB: usize = 1 << 10;
 pub(crate) const MIB: usize = 1 << 20;
 pub(crate) const SETTLED: Duration = Duration::from_secs(5);
 
-fn one_way(mut from: ReadHalf<DuplexStream>, mut to: WriteHalf<DuplexStream>, delay: Duration) {
+fn one_way(
+    mut from: ReadHalf<DuplexStream>,
+    mut to: WriteHalf<DuplexStream>,
+    delay: watch::Receiver<Duration>,
+) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
     tokio::spawn(async move {
         let mut buf = vec![0; 16 * KIB];
         let mut free_at = Instant::now();
         while let Ok(n @ 1..) = from.read(&mut buf).await {
             free_at = free_at.max(Instant::now()) + Duration::from_micros(n as u64 / 50);
-            let _ = tx.send((free_at + delay, buf[..n].to_vec()));
+            let _ = tx.send((free_at + *delay.borrow() / 2, buf[..n].to_vec()));
         }
     });
     tokio::spawn(async move {
@@ -31,12 +36,16 @@ fn one_way(mut from: ReadHalf<DuplexStream>, mut to: WriteHalf<DuplexStream>, de
 }
 
 pub(crate) fn link(round_trip: Duration) -> (DuplexStream, DuplexStream) {
+    changing_link(watch::channel(round_trip).1)
+}
+
+pub(crate) fn changing_link(round_trip: watch::Receiver<Duration>) -> (DuplexStream, DuplexStream) {
     let (client, client_end) = tokio::io::duplex(16 * KIB);
     let (server, server_end) = tokio::io::duplex(16 * KIB);
     let (client_read, client_write) = tokio::io::split(client_end);
     let (server_read, server_write) = tokio::io::split(server_end);
-    one_way(client_read, server_write, round_trip / 2);
-    one_way(server_read, client_write, round_trip / 2);
+    one_way(client_read, server_write, round_trip.clone());
+    one_way(server_read, client_write, round_trip);
     (client, server)
 }
 
