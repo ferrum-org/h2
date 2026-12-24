@@ -439,6 +439,11 @@ where
             }
             ready!(self.poll_ready(cx))?;
 
+            // XRAY PATCH (section 33)
+            if P::r#dyn().is_server() && self.inner.streams.poll_behind(cx) {
+                return Poll::Pending;
+            }
+
             match self
                 .inner
                 .as_dyn()
@@ -456,9 +461,6 @@ where
                     self.inner.pending_refusal = Some(id);
                 }
                 ReceivedFrame::Continue => (),
-                // XRAY PATCH (section 33): `poll_accept` hands one out and
-                // polls again.
-                ReceivedFrame::AcceptBehind => return Poll::Pending,
                 ReceivedFrame::Done => {
                     return Poll::Ready(Ok(()));
                 }
@@ -681,9 +683,6 @@ where
                 if opened {
                     self.count_request(id);
                 }
-                if let streams::RecvOutcome::AcceptBehind = outcome {
-                    return Ok(ReceivedFrame::AcceptBehind);
-                }
             }
             Some(Data(frame)) => {
                 tracing::trace!(?frame, "recv DATA");
@@ -753,7 +752,6 @@ where
 enum ReceivedFrame {
     Refused(StreamId),
     Settings(frame::Settings),
-    AcceptBehind,
     Continue,
     Done,
 }

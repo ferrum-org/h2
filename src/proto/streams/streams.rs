@@ -76,9 +76,6 @@ const FIREFOX_FETCH_WEIGHT: u8 = 21;
 pub(crate) enum RecvOutcome {
     /// The frame was handled, including any intentional ignoring of it.
     Processed,
-    /// XRAY PATCH (section 33): handled, and its user has streams to accept
-    /// before the connection reads on.
-    AcceptBehind,
     /// The connection must send REFUSED_STREAM for this stream ID.
     Refused(StreamId),
 }
@@ -217,6 +214,17 @@ where
                 send_buffer: self.send_buffer.clone(),
             }
         })
+    }
+
+    /// XRAY PATCH (section 33): whether the user is behind with what the peer
+    /// has asked for. The task is woken once it is not.
+    pub fn poll_behind(&mut self, cx: &Context) -> bool {
+        let mut me = self.inner.lock().unwrap();
+        let behind = me.actions.recv.is_accept_behind() || me.counts.is_cancelled_behind();
+        if behind {
+            me.actions.task = Some(cx.waker().clone());
+        }
+        behind
     }
 
     /// Count a refused stream toward the local error reset limit.
@@ -713,10 +721,7 @@ impl Inner {
             actions.reset_on_recv_stream_err_deferred(send_buffer, stream, counts, res)
         })?;
 
-        match self.actions.recv.is_accept_behind() {
-            true => Ok(RecvOutcome::AcceptBehind),
-            false => Ok(RecvOutcome::Processed),
-        }
+        Ok(RecvOutcome::Processed)
     }
 
     fn recv_data<B>(
@@ -844,6 +849,7 @@ impl Inner {
 
         self.counts.transition(stream, |counts, stream| {
             actions.recv.recv_reset(frame, stream);
+            counts.hold_cancelled(stream);
             actions.send.handle_error(send_buffer, stream, counts);
             assert!(stream.state.is_closed());
             Ok(())
@@ -1856,6 +1862,9 @@ fn drop_stream_ref(inner: &Mutex<Inner>, key: store::Key) {
     // closed (does not have to go through logic below
     // of canceling the stream), we should notify the task
     // (connection) so that it can close properly
+    if stream.ref_count == 0 {
+        me.counts.release_cancelled(&mut stream);
+    }
     if stream.ref_count == 0 && stream.is_closed() {
         if let Some(task) = actions.task.take() {
             task.wake();

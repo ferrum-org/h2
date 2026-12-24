@@ -45,6 +45,9 @@ pub const USELESS_ALLOWANCE: u64 = 1 << 20;
 /// XRAY PATCH (section 32): what a stream opened here counts for, in payload
 /// bytes: eight times this holds its answer's headers and trailers, come late.
 pub const OPENED_STREAM: u64 = 256;
+/// XRAY PATCH (section 33): how many streams the peer reset may be held by
+/// their users before the connection waits for them.
+pub const HELD_CANCELLED_MAX: usize = 1024;
 // RFC 9113 suggests allowing at minimum 100 streams, it seems reasonable to
 // by default allow a portion of that to be remembered as reset for some time.
 pub const DEFAULT_RESET_STREAM_MAX: usize = 50;

@@ -764,19 +764,22 @@ does the same, so it must tell its probes apart and drop a lost one.
 
 ## 33. A burst of cancelled requests waits, it does not end the connection
 
-- `proto/streams/recv.rs` (`accept_waiting`, `is_accept_behind`),
-  `proto/connection.rs` (`ReceivedFrame::AcceptBehind`).
-- A server reads no further once more than `max_pending_accept_reset_streams`
-  (20) streams wait for `poll_accept`; it takes one and reads on. Upstream
-  counted those of them the peer had reset and ended the connection at the
-  21st (GOAWAY `too_many_resets`), and leaked that count when a stream was
-  reset twice or had failed before.
+- `proto/connection.rs` (`poll2`), `proto/streams/streams.rs` (`poll_behind`),
+  `proto/streams/recv.rs` (`accept_waiting`), `proto/streams/counts.rs`
+  (`hold_cancelled`).
+- A server reads no further while more than `max_pending_accept_reset_streams`
+  (20) streams wait for `poll_accept`, or while 1024 streams the peer has
+  reset are still held by their users (`HELD_CANCELLED_MAX`); it reads on as
+  one is accepted or let go. Upstream counted the reset ones among those that
+  wait and ended the connection at the 21st (GOAWAY `too_many_resets`).
 - Why: it reads all that has arrived before it accepts, so 21 tunnels opened
   and left within one stall of the server ended all the others. grpc-go and
   x/net serve such a burst.
-- The queue stays as short as it was, so a rapid reset costs its sender what
-  it costs here. Only `poll_accept` frees the queue: `poll_closed` alone stays
-  pending behind it.
+- What a rapid reset can hold stays bounded: a reset stream counts against no
+  concurrency limit, and its user may need a while to notice, or to deliver
+  what came before the reset. Upstream has no bound on those once accepted.
+- Only `poll_accept` frees the queue: `poll_closed` alone stays pending behind
+  it.
 - Tests: `reset_streams_dont_grow_memory_continuously` (h2-tests),
   `tunnels_that_leave_end_no_neighbour` and `h2_abuse_is_refused`
   (workspace).
