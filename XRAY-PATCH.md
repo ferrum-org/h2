@@ -223,7 +223,7 @@ does the same, so it must tell its probes apart and drop a lost one.
 ## 11. Small DATA is joined, not counted
 
 - `proto/streams/recv.rs` (`DataEvent`, `recv_data`), `proto/streams/buffer.rs`
-  (`back_mut`), `proto/streams/counts.rs` (`takes_data_frame`), `proto/mod.rs`
+  (`back_mut`), `proto/streams/counts.rs` (`record_data_frame`), `proto/mod.rs`
   (`SMALL_DATA`, `JOINED_DATA`, `EMPTY_DATA_ALLOWANCE`).
 - Upstream counts what small (< 256 B) unread DATA frames take beside their
   payload, half the connection window per connection, and ends the connection
@@ -722,6 +722,26 @@ does the same, so it must tell its probes apart and drop a lost one.
   1 MiB more, without acknowledging them never will: the connection ends with
   SETTINGS_TIMEOUT. Neither nginx nor x/net checks this. No timer.
 - Tests: `receive_budget_tests` (a link with a delay, in virtual time).
+
+## 32. Late DATA ends no connection
+
+- `proto/streams/streams.rs`, `proto/streams/recv.rs` (`recv_data`).
+- DATA for a stream this side has forgotten (over 50 resets in a second, or a
+  second after one) is ignored; its connection credit goes back. Upstream
+  answered each frame with RST_STREAM(STREAM_CLOSED) and counted it as an
+  error of its own, 1024 in a connection's life, then GOAWAY
+  `too_many_internal_resets`: applications that left while small messages
+  were still coming spent them within a second. A server that answers
+  malformed requests (section 24) did ignore it.
+- DATA after END_STREAM on a stream still answered resets that stream
+  (STREAM_CLOSED), and on a closed one is ignored. Upstream ended the
+  connection (PROTOCOL_ERROR). Go Xray's gRPC client sends it when an
+  application leaves in the middle of a write: it closes the send side while
+  another goroutine is sending.
+- nginx, x/net and grpc-go end the stream or ignore the frame, too. Empty
+  frames count as in section 11.
+- Tests: `late_data_for_forgotten_streams_ends_no_connection`,
+  `data_after_end_stream_ends_that_stream_alone` (h2-tests).
 
 ## Build manifest
 

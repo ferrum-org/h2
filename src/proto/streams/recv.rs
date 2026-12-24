@@ -990,7 +990,13 @@ impl Recv {
 
         let sz = sz as WindowSize;
 
-        let is_ignoring_frame = stream.state.is_local_error();
+        // XRAY PATCH (section 32): what comes behind a stream's end.
+        if stream.state.is_recv_end_stream() && !stream.state.is_closed() {
+            tracing::debug!("DATA after END_STREAM; stream={:?}", stream.id);
+            self.consume_connection_window(sz)?;
+            return Err(Error::library_reset(stream.id, Reason::STREAM_CLOSED));
+        }
+        let is_ignoring_frame = stream.state.is_closed();
 
         if !is_ignoring_frame && !stream.state.is_recv_streaming() {
             // TODO: There are cases where this can be a stream error of
@@ -1011,7 +1017,7 @@ impl Recv {
 
         if is_ignoring_frame {
             tracing::trace!(
-                "recv_data; frame ignored on locally reset {:?} for some time",
+                "recv_data; frame ignored on closed {:?} for some time",
                 stream.id,
             );
             return self.ignore_data(sz);
@@ -1360,11 +1366,6 @@ impl Recv {
     /// Get the max ID of streams we can receive.
     ///
     /// This gets lowered if we send a GOAWAY frame.
-    /// XRAY PATCH (section 25): nginx passes over what a closed stream gets.
-    pub fn answers_malformed(&self) -> bool {
-        self.answer_malformed
-    }
-
     pub fn max_stream_id(&self) -> StreamId {
         self.max_stream_id
     }

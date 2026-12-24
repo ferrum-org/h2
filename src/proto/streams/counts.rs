@@ -1,4 +1,5 @@
 use super::*;
+use crate::Reason;
 
 #[derive(Debug)]
 pub(super) struct Counts {
@@ -69,14 +70,21 @@ impl Counts {
     }
 
     /// XRAY PATCH (section 11): counts a DATA frame that does not end its
-    /// stream. False once the empty ones are a flood, by nginx's measure.
-    pub fn takes_data_frame(&mut self, payload_len: usize, flow_len: usize) -> bool {
+    /// stream. An error once the empty ones are a flood, by nginx's measure.
+    pub fn record_data_frame(&mut self, payload_len: usize, flow_len: usize) -> Result<(), Error> {
         self.recv_payload += payload_len as u64;
         if payload_len != 0 {
-            return true;
+            return Ok(());
         }
         self.recv_empty_data += (crate::frame::HEADER_LEN + flow_len) as u64;
-        self.recv_empty_data / 8 <= self.recv_payload + EMPTY_DATA_ALLOWANCE
+        if self.recv_empty_data / 8 <= self.recv_payload + EMPTY_DATA_ALLOWANCE {
+            return Ok(());
+        }
+        tracing::debug!("too many empty DATA frames");
+        Err(Error::library_go_away_data(
+            Reason::ENHANCE_YOUR_CALM,
+            "too_many_data_frames",
+        ))
     }
 
     /// Returns true when the next opened stream will reach capacity of outbound streams
@@ -352,13 +360,13 @@ mod tests {
     fn empty_data_frames_are_a_flood_where_nginx_says_so() {
         for (payload, padding) in [(1, 0), (1 << 20, 0), (1, 256)] {
             let mut counts = counts();
-            assert!(counts.takes_data_frame(payload, payload));
+            counts.record_data_frame(payload, payload).unwrap();
             let allowed = 8 * (payload as u64 + EMPTY_DATA_ALLOWANCE + 1);
             let frames = (allowed - 1) / (crate::frame::HEADER_LEN + padding) as u64;
             for _ in 0..frames {
-                assert!(counts.takes_data_frame(0, padding));
+                counts.record_data_frame(0, padding).unwrap();
             }
-            assert!(!counts.takes_data_frame(0, padding));
+            assert!(counts.record_data_frame(0, padding).is_err());
         }
     }
 }

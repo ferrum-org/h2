@@ -714,7 +714,8 @@ async fn padded_data_on_forgotten_stream_releases_connection_capacity() {
         // flow_controlled_len. There used to be a bug where the padded
         // frame would release only 16378 (payload) instead of 16384.
         srv.recv_frame(frames::window_update(0, 16_384 * 2)).await;
-        srv.recv_frame(frames::reset(1).stream_closed()).await;
+        // XRAY PATCH (section 32): and the frame is ignored.
+        srv.ping_pong([2; 8]).await;
     };
 
     let client = async move {
@@ -3181,6 +3182,104 @@ async fn small_data_for_a_dropped_stream_stops_no_other() {
         let response = Response::builder().status(200).body(()).unwrap();
         other.send_response(response, true).unwrap();
         while server.next().await.is_some() {}
+    };
+
+    join(client, server).await;
+}
+
+/// XRAY PATCH (section 32).
+#[tokio::test]
+async fn late_data_for_forgotten_streams_ends_no_connection() {
+    h2_support::trace_init!();
+    let (io, mut client) = mock::new();
+
+    let client = async move {
+        let settings = client.assert_server_handshake().await;
+        assert_default_settings!(settings);
+        for stream in [1, 3] {
+            client
+                .send_frame(frames::headers(stream).request("POST", "https://example.com/"))
+                .await;
+            client.recv_frame(frames::reset(stream).cancel()).await;
+        }
+        for _ in 0..1_000 {
+            client.send_frame(frames::data(1, "late")).await;
+            client.send_frame(frames::data(3, "late")).await;
+        }
+        client
+            .send_frame(
+                frames::headers(5)
+                    .request("GET", "https://example.com/")
+                    .eos(),
+            )
+            .await;
+        client
+            .recv_frame(frames::headers(5).response(200).eos())
+            .await;
+    };
+
+    let server = async move {
+        let mut server = server::Builder::new()
+            .max_concurrent_reset_streams(0)
+            .max_local_error_reset_streams(Some(10))
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let (_request, mut answer) = server.next().await.unwrap().unwrap();
+            answer.send_reset(Reason::CANCEL);
+        }
+        let (_request, mut answer) = server.next().await.unwrap().unwrap();
+        let response = Response::builder().status(200).body(()).unwrap();
+        answer.send_response(response, true).unwrap();
+        while let Some(request) = server.next().await {
+            request.unwrap();
+        }
+    };
+
+    join(client, server).await;
+}
+
+/// XRAY PATCH (section 32).
+#[tokio::test]
+async fn data_after_end_stream_ends_that_stream_alone() {
+    h2_support::trace_init!();
+    let (io, mut client) = mock::new();
+
+    let client = async move {
+        let settings = client.assert_server_handshake().await;
+        assert_default_settings!(settings);
+        for stream in [1, 3] {
+            client
+                .send_frame(frames::headers(stream).request("POST", "https://example.com/"))
+                .await;
+        }
+        client.send_frame(frames::data(1, "end").eos()).await;
+        client.send_frame(frames::data(1, "more")).await;
+        client.recv_frame(frames::reset(1).stream_closed()).await;
+        client.send_frame(frames::data(1, "more")).await;
+        client.send_frame(frames::data(3, "end").eos()).await;
+        client
+            .recv_frame(frames::headers(3).response(200).eos())
+            .await;
+    };
+
+    let server = async move {
+        let mut server = server::handshake(io).await.unwrap();
+        let (_cut, _answer) = server.next().await.unwrap().unwrap();
+        let (request, mut answer) = server.next().await.unwrap().unwrap();
+        let work = async move {
+            let mut body = request.into_body();
+            assert_eq!(body.data().await.unwrap().unwrap(), "end");
+            let response = Response::builder().status(200).body(()).unwrap();
+            answer.send_response(response, true).unwrap();
+        };
+        let drive = async move {
+            while let Some(request) = server.next().await {
+                request.unwrap();
+            }
+        };
+        join(work, drive).await;
     };
 
     join(client, server).await;

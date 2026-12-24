@@ -749,7 +749,7 @@ impl Inner {
                 }
 
                 if self.actions.may_have_forgotten_stream(peer, id) {
-                    tracing::debug!("recv_data for old stream={:?}, sending STREAM_CLOSED", id,);
+                    tracing::debug!("recv_data for old stream={:?}, ignoring", id);
 
                     let sz = frame.flow_controlled_len();
                     // This should have been enforced at the codec::FramedRead layer, so
@@ -757,11 +757,8 @@ impl Inner {
                     assert!(sz <= super::MAX_WINDOW_SIZE as usize);
                     let sz = sz as WindowSize;
                     self.actions.recv.ignore_data(sz)?;
-
-                    if self.actions.recv.answers_malformed() {
-                        return Ok(());
-                    }
-                    return Err(Error::library_reset(id, Reason::STREAM_CLOSED));
+                    // XRAY PATCH (section 32)
+                    return (self.counts).record_data_frame(frame.payload().len(), sz as usize);
                 }
 
                 proto_err!(conn: "recv_data: stream not found; id={:?}", id);
@@ -773,15 +770,11 @@ impl Inner {
 
         self.counts.transition(stream, |counts, stream| {
             let sz = frame.flow_controlled_len();
-            let is_end_stream = frame.is_end_stream();
+            let is_final = frame.is_end_stream() && stream.state.is_recv_streaming();
             let payload_len = frame.payload().len();
             let mut res = actions.recv.recv_data(frame, stream);
-            if res.is_ok() && !is_end_stream && !counts.takes_data_frame(payload_len, sz) {
-                tracing::debug!("too many empty DATA frames");
-                res = Err(Error::library_go_away_data(
-                    Reason::ENHANCE_YOUR_CALM,
-                    "too_many_data_frames",
-                ));
+            if res.is_ok() && !is_final {
+                res = counts.record_data_frame(payload_len, sz);
             }
 
             // Any stream error after receiving a DATA frame means
