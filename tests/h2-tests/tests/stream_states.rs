@@ -375,16 +375,7 @@ async fn reset_streams_dont_grow_memory_continuously() {
             client.send_frame(frames::reset(n).protocol_error()).await;
         }
 
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            client.recv_frame(
-                frames::go_away((MAX * 2 + 1) as u32)
-                    .data("too_many_resets")
-                    .calm(),
-            ),
-        )
-        .await
-        .expect("client goaway");
+        client.ping_pong([7; 8]).await;
     };
 
     let srv = async move {
@@ -394,11 +385,21 @@ async fn reset_streams_dont_grow_memory_continuously() {
             .await
             .expect("handshake");
 
-        poll_fn(|cx| srv.poll_closed(cx))
-            .await
-            .expect_err("server should error");
+        poll_fn(|cx| {
+            assert!(srv.poll_closed(cx).is_pending());
+            match srv.num_wired_streams() {
+                0 => Poll::Pending,
+                _ => Poll::Ready(()),
+            }
+        })
+        .await;
         // specifically, not 50;
-        assert_eq!(21, srv.num_wired_streams());
+        assert_eq!(MAX + 1, srv.num_wired_streams());
+        for _ in 0..N {
+            srv.next().await.unwrap().unwrap();
+            assert!(srv.num_wired_streams() <= MAX + 1);
+        }
+        assert!(srv.next().await.is_none());
     };
     join(srv, client).await;
 }
@@ -730,9 +731,8 @@ async fn skipped_stream_ids_are_implicitly_closed() {
         // send the response on a lower-numbered stream, which should be
         // implicitly closed.
         srv.send_frame(frames::headers(3).response(299)).await;
-        // however, our client choose to send a RST_STREAM because it
-        // can't tell if it had previously reset '3'.
-        srv.recv_frame(frames::reset(3).stream_closed()).await;
+        // however, our client ignores it because it can't tell if it had
+        // previously reset '3'.
         srv.send_frame(frames::headers(5).response(200).eos()).await;
     };
 

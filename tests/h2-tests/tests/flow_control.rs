@@ -3242,31 +3242,99 @@ async fn late_data_for_forgotten_streams_ends_no_connection() {
 
 /// XRAY PATCH (section 32).
 #[tokio::test]
+async fn late_headers_of_forgotten_streams_end_no_connection() {
+    h2_support::trace_init!();
+    const LEFT: u32 = 30;
+    let (io, mut srv) = mock::new();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        let request = |id| frames::headers(id).request("POST", "https://example.com/");
+        for id in (0..LEFT).map(|at| 2 * at + 1) {
+            srv.recv_frame(request(id)).await;
+            srv.recv_frame(frames::reset(id).cancel()).await;
+        }
+        for id in (0..LEFT).map(|at| 2 * at + 1) {
+            let name = format!("x-late-{}", id);
+            let late = frames::headers(id).response(200);
+            srv.send_frame(late.field(&name[..], "indexed")).await;
+            srv.send_frame(frames::headers(id).field("grpc-status", "0").eos())
+                .await;
+        }
+        let id = 2 * LEFT + 1;
+        srv.recv_frame(request(id).eos()).await;
+        let answer = frames::headers(id)
+            .response(200)
+            .field("x-late-1", "indexed");
+        srv.send_frame(answer.field("grpc-status", "0").eos()).await;
+    };
+
+    let h2 = async move {
+        let (mut client, mut h2) = client::Builder::new()
+            .max_concurrent_reset_streams(0)
+            .max_local_error_reset_streams(Some(10))
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        let request = || {
+            Request::builder()
+                .method(Method::POST)
+                .uri("https://example.com/")
+                .body(())
+                .unwrap()
+        };
+        for _ in 0..LEFT {
+            client = h2.drive(client.ready()).await.unwrap();
+            let (response, mut stream) = client.send_request(request(), false).unwrap();
+            h2.drive(idle_ms(1)).await;
+            stream.send_reset(Reason::CANCEL);
+            drop(response);
+            h2.drive(idle_ms(1)).await;
+        }
+        client = h2.drive(client.ready()).await.unwrap();
+        let (response, _) = client.send_request(request(), true).unwrap();
+        let response = h2.drive(response).await.unwrap();
+        assert_eq!(response.headers()["x-late-1"], "indexed");
+        assert_eq!(response.headers()["grpc-status"], "0");
+        drop(client);
+        h2.await.unwrap();
+    };
+
+    join(srv, h2).await;
+}
+
+/// XRAY PATCH (section 32).
+#[tokio::test]
 async fn data_after_end_stream_ends_that_stream_alone() {
     h2_support::trace_init!();
+    const CUT: u32 = 30;
     let (io, mut client) = mock::new();
 
     let client = async move {
         let settings = client.assert_server_handshake().await;
         assert_default_settings!(settings);
-        for stream in [1, 3] {
-            client
-                .send_frame(frames::headers(stream).request("POST", "https://example.com/"))
-                .await;
+        let request = |id| frames::headers(id).request("POST", "https://example.com/");
+        client.send_frame(request(1)).await;
+        for id in (1..=CUT).map(|at| 2 * at + 1) {
+            client.send_frame(request(id)).await;
+            client.send_frame(frames::data(id, "end").eos()).await;
+            client.send_frame(frames::data(id, "more")).await;
+            client.recv_frame(frames::reset(id).stream_closed()).await;
+            client.send_frame(frames::data(id, "more")).await;
         }
         client.send_frame(frames::data(1, "end").eos()).await;
-        client.send_frame(frames::data(1, "more")).await;
-        client.recv_frame(frames::reset(1).stream_closed()).await;
-        client.send_frame(frames::data(1, "more")).await;
-        client.send_frame(frames::data(3, "end").eos()).await;
         client
-            .recv_frame(frames::headers(3).response(200).eos())
+            .recv_frame(frames::headers(1).response(200).eos())
             .await;
     };
 
     let server = async move {
-        let mut server = server::handshake(io).await.unwrap();
-        let (_cut, _answer) = server.next().await.unwrap().unwrap();
+        let mut server = server::Builder::new()
+            .max_local_error_reset_streams(Some(10))
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
         let (request, mut answer) = server.next().await.unwrap().unwrap();
         let work = async move {
             let mut body = request.into_body();

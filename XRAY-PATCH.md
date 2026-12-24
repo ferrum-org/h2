@@ -11,9 +11,7 @@ Every hunk belongs to one of the sections below.
 Rebased onto 0.4.20 on 2026-10-22, retaining all 13 local patch sections
 (sections 15 and 16 came later).
 The receive arenas and WINDOW_UPDATE coalescing stay on `FramedRead`;
-upstream's new `FrameDecoder` owns only frame decoding. The per-stream
-small-DATA allowance composes with upstream's dynamically resized automatic
-budget and preserves outstanding charges across a window change. Upstream's
+upstream's new `FrameDecoder` owns only frame decoding. Upstream's
 protocol validation, shutdown/stream accounting fixes, reduced send-buffer
 locking and HPACK Huffman optimizations are retained.
 
@@ -245,8 +243,10 @@ does the same, so it must tell its probes apart and drop a lost one.
 - Empty DATA frames without END_STREAM carry nothing and are never queued.
   Upstream allows 100 in a connection's life. Here they are a flood by nginx's
   rule (`ngx_http_v2_read_handler`): their bytes on the wire, header and
-  padding, past eight times 1 MiB plus the payload received. nginx counts all
-  frames so; x/net and grpc-go have no limit on DATA frames, small or empty.
+  padding, past eight times 1 MiB plus the payload received
+  (`record_useless`, which late HEADERS of section 32 go through, too). nginx
+  counts all frames so; x/net and grpc-go have no limit on DATA frames, small
+  or empty.
 - Tests: `small_data_nobody_reads_yet_stops_no_stream`,
   `small_data_for_a_dropped_stream_stops_no_other` (h2-tests),
   `empty_data_frames_are_a_flood_where_nginx_says_so` (this crate),
@@ -254,8 +254,9 @@ does the same, so it must tell its probes apart and drop a lost one.
   (h2-tests) read two small frames as one; upstream's three
   `too_many_*_data_frames_sends_goaway` are gone,
   `a_burst_of_small_first_messages_on_new_streams_is_not_a_flood`,
-  `small_messages_nobody_reads_yet_end_no_connection` and `h2_abuse_is_refused`
-  (workspace).
+  `one_byte_frames_nobody_reads_are_bounded`,
+  `thousands_of_small_grpc_messages_end_no_neighbour` and `h2_abuse_is_refused`
+  (workspace; the fork's branches have no CI of their own).
 
 ## 12. Request pseudo-header order
 
@@ -725,25 +726,57 @@ does the same, so it must tell its probes apart and drop a lost one.
   SETTINGS_TIMEOUT. Neither nginx nor x/net checks this. No timer.
 - Tests: `receive_budget_tests` (a link with a delay, in virtual time).
 
-## 32. Late DATA ends no connection
+## 32. Late DATA and HEADERS end no connection
 
-- `proto/streams/streams.rs`, `proto/streams/recv.rs` (`recv_data`).
+- `proto/streams/streams.rs` (`recv_headers`, `recv_data`, `Actions::reset`),
+  `proto/streams/recv.rs` (`recv_data`), `proto/streams/counts.rs`
+  (`record_useless`), `frame/headers.rs` (`list_size`).
 - DATA for a stream this side has forgotten (over 50 resets in a second, or a
-  second after one) is ignored; its connection credit goes back. Upstream
-  answered each frame with RST_STREAM(STREAM_CLOSED) and counted it as an
-  error of its own, 1024 in a connection's life, then GOAWAY
-  `too_many_internal_resets`: applications that left while small messages
-  were still coming spent them within a second. A server that answers
-  malformed requests (section 24) did ignore it.
+  second after one) is ignored; its connection credit goes back. So are
+  HEADERS a client gets for one, a response or trailers: HPACK has decoded
+  them by then, so its table stays right. Upstream answered each frame with
+  RST_STREAM(STREAM_CLOSED) and counted it as an error of its own, 1024 in a
+  connection's life, then GOAWAY `too_many_internal_resets`: applications
+  that left before the answer spent them in some 50 000 gRPC tunnels, and
+  within a second when small messages were still coming.
+- A late HEADERS frame is a useless one in section 11's count, by its fields'
+  decoded size (RFC 9113's header list size), which is what it costs.
 - DATA after END_STREAM on a stream still answered resets that stream
-  (STREAM_CLOSED), and on a closed one is ignored. Upstream ended the
-  connection (PROTOCOL_ERROR). Go Xray's gRPC client sends it when an
-  application leaves in the middle of a write: it closes the send side while
-  another goroutine is sending.
-- nginx, x/net and grpc-go end the stream or ignore the frame, too. Empty
-  frames count as in section 11.
+  (STREAM_CLOSED) and is not counted as an error, and on a closed one is
+  ignored. Upstream ended the connection (PROTOCOL_ERROR). Go Xray's gRPC
+  client sends it when an application leaves in the middle of a write: it
+  closes the send side while another goroutine is sending. The stream counts
+  against the concurrency limit until its RST_STREAM is written.
+- A server still ends the connection on HEADERS for a stream it has forgotten
+  (PROTOCOL_ERROR), as nginx does. The count of 1024 stays for what a peer
+  does wrong: malformed headers, windows overrun or overflown, content-length
+  broken, streams past the limit.
+- nginx, x/net and grpc-go end the stream or ignore the frame, too.
 - Tests: `late_data_for_forgotten_streams_ends_no_connection`,
-  `data_after_end_stream_ends_that_stream_alone` (h2-tests).
+  `late_headers_of_forgotten_streams_end_no_connection`,
+  `data_after_end_stream_ends_that_stream_alone`,
+  `rogue_server_reused_headers`, `skipped_stream_ids_are_implicitly_closed`
+  (h2-tests), `late_answers_end_no_connection` and
+  `tunnels_that_leave_end_no_neighbour` (workspace).
+
+## 33. A burst of cancelled requests waits, it does not end the connection
+
+- `proto/streams/recv.rs` (`accept_waiting`, `is_accept_behind`),
+  `proto/connection.rs` (`ReceivedFrame::AcceptBehind`).
+- A server reads no further once more than `max_pending_accept_reset_streams`
+  (20) streams wait for `poll_accept`; it takes one and reads on. Upstream
+  counted those of them the peer had reset and ended the connection at the
+  21st (GOAWAY `too_many_resets`), and leaked that count when a stream was
+  reset twice or had failed before.
+- Why: it reads all that has arrived before it accepts, so 21 tunnels opened
+  and left within one stall of the server ended all the others. grpc-go and
+  x/net serve such a burst.
+- The queue stays as short as it was, so a rapid reset costs its sender what
+  it costs here. Only `poll_accept` frees the queue: `poll_closed` alone stays
+  pending behind it.
+- Tests: `reset_streams_dont_grow_memory_continuously` (h2-tests),
+  `tunnels_that_leave_end_no_neighbour` and `h2_abuse_is_refused`
+  (workspace).
 
 ## Build manifest
 

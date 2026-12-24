@@ -25,12 +25,6 @@ pub(super) struct Counts {
     /// Current number of pending locally reset streams
     num_local_reset_streams: usize,
 
-    /// Max number of "pending accept" streams that were remotely reset
-    max_remote_reset_streams: usize,
-
-    /// Current number of "pending accept" streams that were remotely reset
-    num_remote_reset_streams: usize,
-
     /// Maximum number of locally reset streams due to protocol error across
     /// the lifetime of the connection.
     ///
@@ -41,9 +35,9 @@ pub(super) struct Counts {
     /// lifetime of the connection.
     num_local_error_reset_streams: usize,
 
-    /// XRAY PATCH (section 11): bytes on the wire of the empty, non-final DATA
-    /// frames this connection received.
-    recv_empty_data: u64,
+    /// XRAY PATCH (section 11): bytes of the frames this connection received
+    /// that carry nothing to anyone: empty, non-final DATA and late HEADERS.
+    recv_useless: u64,
 
     /// XRAY PATCH (section 11): DATA payload this connection received.
     recv_payload: u64,
@@ -60,30 +54,34 @@ impl Counts {
             num_recv_streams: 0,
             max_local_reset_streams: config.local_reset_max,
             num_local_reset_streams: 0,
-            max_remote_reset_streams: config.remote_reset_max,
-            num_remote_reset_streams: 0,
             max_local_error_reset_streams: config.local_max_error_reset_streams,
             num_local_error_reset_streams: 0,
-            recv_empty_data: 0,
+            recv_useless: 0,
             recv_payload: 0,
         }
     }
 
     /// XRAY PATCH (section 11): counts a DATA frame that does not end its
-    /// stream. An error once the empty ones are a flood, by nginx's measure.
+    /// stream.
     pub fn record_data_frame(&mut self, payload_len: usize, flow_len: usize) -> Result<(), Error> {
         self.recv_payload += payload_len as u64;
-        if payload_len != 0 {
+        match payload_len {
+            0 => self.record_useless(flow_len),
+            _ => Ok(()),
+        }
+    }
+
+    /// XRAY PATCH (section 11): counts a frame that carries nothing. An error
+    /// once they are a flood, by nginx's measure.
+    pub fn record_useless(&mut self, len: usize) -> Result<(), Error> {
+        self.recv_useless += (crate::frame::HEADER_LEN + len) as u64;
+        if self.recv_useless / 8 <= self.recv_payload + USELESS_ALLOWANCE {
             return Ok(());
         }
-        self.recv_empty_data += (crate::frame::HEADER_LEN + flow_len) as u64;
-        if self.recv_empty_data / 8 <= self.recv_payload + EMPTY_DATA_ALLOWANCE {
-            return Ok(());
-        }
-        tracing::debug!("too many empty DATA frames");
+        tracing::debug!("too many useless frames");
         Err(Error::library_go_away_data(
             Reason::ENHANCE_YOUR_CALM,
-            "too_many_data_frames",
+            "too_many_useless_frames",
         ))
     }
 
@@ -186,33 +184,6 @@ impl Counts {
         assert!(self.can_inc_num_reset_streams());
 
         self.num_local_reset_streams += 1;
-    }
-
-    pub(crate) fn max_remote_reset_streams(&self) -> usize {
-        self.max_remote_reset_streams
-    }
-
-    /// Returns true if the number of pending REMOTE reset streams can be
-    /// incremented.
-    pub(crate) fn can_inc_num_remote_reset_streams(&self) -> bool {
-        self.max_remote_reset_streams > self.num_remote_reset_streams
-    }
-
-    /// Increments the number of pending REMOTE reset streams.
-    ///
-    /// # Panics
-    ///
-    /// Panics on failure as this should have been validated before hand.
-    pub(crate) fn inc_num_remote_reset_streams(&mut self) {
-        assert!(self.can_inc_num_remote_reset_streams());
-
-        self.num_remote_reset_streams += 1;
-    }
-
-    pub(crate) fn dec_num_remote_reset_streams(&mut self) {
-        assert!(self.num_remote_reset_streams > 0);
-
-        self.num_remote_reset_streams -= 1;
     }
 
     pub fn apply_remote_settings(&mut self, settings: &frame::Settings, is_initial: bool) {
@@ -361,7 +332,7 @@ mod tests {
         for (payload, padding) in [(1, 0), (1 << 20, 0), (1, 256)] {
             let mut counts = counts();
             counts.record_data_frame(payload, payload).unwrap();
-            let allowed = 8 * (payload as u64 + EMPTY_DATA_ALLOWANCE + 1);
+            let allowed = 8 * (payload as u64 + USELESS_ALLOWANCE + 1);
             let frames = (allowed - 1) / (crate::frame::HEADER_LEN + padding) as u64;
             for _ in 0..frames {
                 counts.record_data_frame(0, padding).unwrap();

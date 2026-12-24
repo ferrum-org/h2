@@ -76,6 +76,9 @@ const FIREFOX_FETCH_WEIGHT: u8 = 21;
 pub(crate) enum RecvOutcome {
     /// The frame was handled, including any intentional ignoring of it.
     Processed,
+    /// XRAY PATCH (section 33): handled, and its user has streams to accept
+    /// before the connection reads on.
+    AcceptBehind,
     /// The connection must send REFUSED_STREAM for this stream ID.
     Refused(StreamId),
 }
@@ -208,11 +211,6 @@ where
             // TODO: ideally, OpaqueStreamRefs::new would do this, but we're holding
             // the lock, so it can't.
             me.refs += 1;
-
-            // Pending-accepted remotely-reset streams are counted.
-            if stream.state.is_remote_reset() {
-                me.counts.dec_num_remote_reset_streams();
-            }
 
             StreamRef {
                 opaque: OpaqueStreamRef::new(self.inner.clone(), stream),
@@ -618,11 +616,10 @@ impl Inner {
                     // This may be response headers for a stream we've already
                     // forgotten about...
                     if self.actions.may_have_forgotten_stream(peer, id) {
-                        tracing::debug!(
-                            "recv_headers for old stream={:?}, sending STREAM_CLOSED",
-                            id,
-                        );
-                        return Err(Error::library_reset(id, Reason::STREAM_CLOSED));
+                        tracing::debug!("recv_headers for old stream={:?}, ignoring", id);
+                        // XRAY PATCH (section 32)
+                        self.counts.record_useless(frame.list_size())?;
+                        return Ok(RecvOutcome::Processed);
                     }
                 }
 
@@ -716,7 +713,10 @@ impl Inner {
             actions.reset_on_recv_stream_err_deferred(send_buffer, stream, counts, res)
         })?;
 
-        Ok(RecvOutcome::Processed)
+        match self.actions.recv.is_accept_behind() {
+            true => Ok(RecvOutcome::AcceptBehind),
+            false => Ok(RecvOutcome::Processed),
+        }
     }
 
     fn recv_data<B>(
@@ -771,10 +771,18 @@ impl Inner {
         self.counts.transition(stream, |counts, stream| {
             let sz = frame.flow_controlled_len();
             let is_final = frame.is_end_stream() && stream.state.is_recv_streaming();
+            let is_late = stream.state.is_recv_end_stream() && !stream.state.is_closed();
             let payload_len = frame.payload().len();
             let mut res = actions.recv.recv_data(frame, stream);
             if res.is_ok() && !is_final {
                 res = counts.record_data_frame(payload_len, sz);
+            }
+            // XRAY PATCH (section 32)
+            if res.is_ok() && is_late {
+                tracing::debug!("DATA after END_STREAM; stream={:?}", stream.id);
+                let mut send_buffer = send_buffer.inner.lock().unwrap();
+                let reason = Reason::STREAM_CLOSED;
+                actions.reset(reason, Initiator::Library, &mut send_buffer, stream, counts);
             }
 
             // Any stream error after receiving a DATA frame means
@@ -835,7 +843,7 @@ impl Inner {
         let actions = &mut self.actions;
 
         self.counts.transition(stream, |counts, stream| {
-            actions.recv.recv_reset(frame, stream, counts)?;
+            actions.recv.recv_reset(frame, stream);
             actions.send.handle_error(send_buffer, stream, counts);
             assert!(stream.state.is_closed());
             Ok(())
@@ -1937,20 +1945,24 @@ impl Actions {
                 }
             }
 
-            self.send.send_reset(
-                reason,
-                initiator,
-                send_buffer,
-                stream,
-                counts,
-                &mut self.task,
-            );
-            self.recv.enqueue_reset_expiration(stream, counts);
-            // if a RecvStream is parked, ensure it's notified
-            stream.notify_recv();
-
+            self.reset(reason, initiator, send_buffer, stream, counts);
             Ok(())
         })
+    }
+
+    fn reset<B>(
+        &mut self,
+        reason: Reason,
+        initiator: Initiator,
+        buffer: &mut Buffer<Frame<B>>,
+        stream: &mut store::Ptr,
+        counts: &mut Counts,
+    ) {
+        self.send
+            .send_reset(reason, initiator, buffer, stream, counts, &mut self.task);
+        self.recv.enqueue_reset_expiration(stream, counts);
+        // if a RecvStream is parked, ensure it's notified
+        stream.notify_recv();
     }
 
     fn reset_on_recv_stream_err_deferred<B>(
@@ -1981,12 +1993,7 @@ impl Actions {
             if counts.can_inc_num_local_error_resets() {
                 counts.inc_num_local_error_resets();
 
-                // Reset the stream.
-                self.send
-                    .send_reset(reason, initiator, buffer, stream, counts, &mut self.task);
-                self.recv.enqueue_reset_expiration(stream, counts);
-                // if a RecvStream is parked, ensure it's notified
-                stream.notify_recv();
+                self.reset(reason, initiator, buffer, stream, counts);
                 Ok(())
             } else {
                 tracing::warn!(

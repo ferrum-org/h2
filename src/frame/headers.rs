@@ -282,6 +282,11 @@ impl Headers {
         self.header_block.is_over_size
     }
 
+    /// XRAY PATCH (section 32): what its fields take decoded.
+    pub(crate) fn list_size(&self) -> usize {
+        self.header_block.calculate_header_list_size()
+    }
+
     pub(crate) fn is_malformed(&self) -> bool {
         self.header_block.malformed
     }

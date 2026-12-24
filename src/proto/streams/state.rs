@@ -376,18 +376,6 @@ impl State {
         }
     }
 
-    pub fn is_remote_reset(&self) -> bool {
-        matches!(
-            self.inner,
-            Closed(Cause::Error(Error::Reset(_, _, Initiator::Remote)))
-                | Closed(Cause::ErrorAfterEndStream(Error::Reset(
-                    _,
-                    _,
-                    Initiator::Remote
-                )))
-        )
-    }
-
     /// Returns true if the stream is already reset.
     pub fn is_reset(&self) -> bool {
         match self.inner {

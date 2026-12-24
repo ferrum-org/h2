@@ -59,6 +59,11 @@ pub(super) struct Recv {
     /// New streams to be accepted
     pending_accept: store::Queue<stream::NextAccept>,
 
+    /// XRAY PATCH (section 33): how many streams that is, and past how many
+    /// the connection stops reading.
+    accept_waiting: usize,
+    accept_max: usize,
+
     /// Locally reset streams that should be reaped when they expire
     pending_reset_expired: store::Queue<stream::NextResetExpire>,
 
@@ -188,6 +193,8 @@ impl Recv {
             last_processed_id: StreamId::ZERO,
             max_stream_id: StreamId::MAX,
             pending_accept: store::Queue::new(),
+            accept_waiting: 0,
+            accept_max: config.remote_reset_max,
             pending_reset_expired: store::Queue::new(),
             is_over: false,
             reset_duration: config.local_reset_duration,
@@ -420,6 +427,7 @@ impl Recv {
                 // Correctness: never push a stream to `pending_accept` without having the
                 // corresponding headers frame pushed to `stream.pending_recv`.
                 self.pending_accept.push(stream);
+                self.accept_waiting += 1;
             }
         } else {
             // This is an informational response (1xx status code)
@@ -991,13 +999,8 @@ impl Recv {
 
         let sz = sz as WindowSize;
 
-        // XRAY PATCH (section 32): what comes behind a stream's end.
-        if stream.state.is_recv_end_stream() && !stream.state.is_closed() {
-            tracing::debug!("DATA after END_STREAM; stream={:?}", stream.id);
-            self.consume_connection_window(sz)?;
-            return Err(Error::library_reset(stream.id, Reason::STREAM_CLOSED));
-        }
-        let is_ignoring_frame = stream.state.is_closed();
+        // XRAY PATCH (section 32): what comes behind a stream's end, too.
+        let is_ignoring_frame = stream.state.is_closed() || stream.state.is_recv_end_stream();
 
         if !is_ignoring_frame && !stream.state.is_recv_streaming() {
             // TODO: There are cases where this can be a stream error of
@@ -1261,35 +1264,7 @@ impl Recv {
     }
 
     /// Handle remote sending an explicit RST_STREAM.
-    pub fn recv_reset(
-        &mut self,
-        frame: frame::Reset,
-        stream: &mut Stream,
-        counts: &mut Counts,
-    ) -> Result<(), Error> {
-        // Reseting a stream that the user hasn't accepted is possible,
-        // but should be done with care. These streams will continue
-        // to take up memory in the accept queue, but will no longer be
-        // counted as "concurrent" streams.
-        //
-        // So, we have a separate limit for these.
-        //
-        // See https://github.com/hyperium/hyper/issues/2877
-        if stream.is_pending_accept {
-            if counts.can_inc_num_remote_reset_streams() {
-                counts.inc_num_remote_reset_streams();
-            } else {
-                tracing::warn!(
-                    "recv_reset; remotely-reset pending-accept streams reached limit ({:?})",
-                    counts.max_remote_reset_streams(),
-                );
-                return Err(Error::library_go_away_data(
-                    Reason::ENHANCE_YOUR_CALM,
-                    "too_many_resets",
-                ));
-            }
-        }
-
+    pub fn recv_reset(&mut self, frame: frame::Reset, stream: &mut Stream) {
         // Notify the stream
         stream.state.recv_reset(frame, stream.is_pending_send);
         stream.settle();
@@ -1297,8 +1272,6 @@ impl Recv {
         stream.notify_send();
         stream.notify_recv();
         stream.notify_push();
-
-        Ok(())
     }
 
     /// Handle a connection-level error
@@ -1607,7 +1580,15 @@ impl Recv {
     }
 
     pub fn next_incoming(&mut self, store: &mut Store) -> Option<store::Key> {
-        self.pending_accept.pop(store).map(|ptr| ptr.key())
+        let key = self.pending_accept.pop(store)?.key();
+        self.accept_waiting -= 1;
+        Some(key)
+    }
+
+    /// XRAY PATCH (section 33): more streams wait to be accepted than a
+    /// connection reads ahead of its user.
+    pub fn is_accept_behind(&self) -> bool {
+        self.accept_waiting > self.accept_max
     }
 
     pub fn poll_data(

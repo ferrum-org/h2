@@ -41,7 +41,7 @@ pub const SMALL_DATA: usize = 256;
 pub const JOINED_DATA: usize = 16 << 10;
 /// XRAY PATCH (section 11): what nginx lets a connection send past eight times
 /// its payload, in payload bytes.
-pub const EMPTY_DATA_ALLOWANCE: u64 = 1 << 20;
+pub const USELESS_ALLOWANCE: u64 = 1 << 20;
 // RFC 9113 suggests allowing at minimum 100 streams, it seems reasonable to
 // by default allow a portion of that to be remembered as reset for some time.
 pub const DEFAULT_RESET_STREAM_MAX: usize = 50;

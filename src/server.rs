@@ -1055,10 +1055,9 @@ impl Builder {
     /// the max concurrent streams. So, they will sit in the accept queue,
     /// using memory.
     ///
-    /// When the number of remotely-reset streams sitting in the pending-accept
-    /// queue reaches this maximum value, a connection error with the code of
-    /// `ENHANCE_YOUR_CALM` will be sent to the peer, and returned by the
-    /// `Future`.
+    /// XRAY PATCH (section 33): once more streams than this, reset or not, sit
+    /// in the pending-accept queue, the connection reads no further until
+    /// `poll_accept` takes one.
     ///
     /// The default value is currently 20, but could change.
     ///

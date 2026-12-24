@@ -1812,7 +1812,7 @@ async fn rogue_server_reused_headers() {
         .await;
         srv.send_frame(frames::headers(1).response(200).eos()).await;
         srv.send_frame(frames::headers(1)).await;
-        srv.recv_frame(frames::reset(1).stream_closed()).await;
+        srv.ping_pong([7; 8]).await;
     };
 
     let h2 = async move {
