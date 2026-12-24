@@ -1,6 +1,6 @@
 use super::growth::Pool;
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::Arc;
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -11,7 +11,8 @@ const CONNECTIONS: usize = 16;
 const OWN: usize = 1 << 20;
 const READ_WITHIN: Duration = Duration::from_secs(1);
 const FREELY: WindowSize = 1 << 20;
-const READ_IN_ROUND_TRIPS: u32 = 2;
+const WAITED_PART: u32 = 4;
+const STREAM_PART: usize = 4;
 
 /// XRAY PATCH (section 31): memory for the DATA streams hold past their first
 /// 64 KiB, shared by the connections given it.
@@ -93,13 +94,35 @@ impl ReceiveAccount {
     }
 }
 
+/// XRAY PATCH (section 31): how long a connection had nothing to read, counted
+/// once one of its streams may hold 1 MiB.
+#[derive(Debug, Default)]
+pub(crate) struct NetworkWait {
+    counted: AtomicBool,
+    nanos: AtomicU64,
+}
+
+impl NetworkWait {
+    pub(crate) fn is_counted(&self) -> bool {
+        self.counted.load(Relaxed)
+    }
+
+    pub(crate) fn add(&self, waited: Duration) {
+        self.nanos.fetch_add(waited.as_nanos() as u64, Relaxed);
+    }
+
+    fn total(&self) -> Duration {
+        Duration::from_nanos(self.nanos.load(Relaxed))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Account {
     budget: Arc<ReceiveBudget>,
     used: Arc<AtomicUsize>,
     own: Arc<AtomicUsize>,
     max: WindowSize,
-    round_trip: Option<Duration>,
+    network_wait: Arc<NetworkWait>,
 }
 
 impl Account {
@@ -109,7 +132,7 @@ impl Account {
             used: Default::default(),
             own: Default::default(),
             max: 0,
-            round_trip: None,
+            network_wait: Default::default(),
         }
     }
 
@@ -125,13 +148,13 @@ impl Account {
         OWN - self.own.load(SeqCst)
     }
 
-    fn credit_took(&mut self, took: Duration) {
-        self.round_trip = Some(self.round_trip.map_or(took, |least| least.min(took)));
+    pub(super) fn network_wait(&self) -> &Arc<NetworkWait> {
+        &self.network_wait
     }
 
     fn growth_of(&self, growth: usize) -> usize {
         let room = self.budget.free() + 2 * growth;
-        let shared = room.saturating_sub(self.used.load(SeqCst)) / 6;
+        let shared = room.saturating_sub(self.used.load(SeqCst)) / STREAM_PART;
         shared.max(growth + self.own_left())
     }
 
@@ -174,14 +197,15 @@ pub(super) struct Loan {
     earned: WindowSize,
     read: WindowSize,
     since: Option<Instant>,
-    credit: Option<Credit>,
+    waited: Duration,
+    dry: Option<Dry>,
 }
 
-/// The oldest WINDOW_UPDATE whose bytes did not come yet.
+/// The reader has read all there was.
 #[derive(Debug)]
-struct Credit {
-    window_before: WindowSize,
-    sent_at: Instant,
+struct Dry {
+    since: Instant,
+    network_wait: Duration,
 }
 
 impl Loan {
@@ -193,27 +217,20 @@ impl Loan {
         self.growth
     }
 
-    pub(super) fn credited(&mut self, window_before: WindowSize) {
-        self.credit.get_or_insert_with(|| Credit {
-            window_before,
-            sent_at: Instant::now(),
-        });
-    }
-
-    pub(super) fn resized(&mut self) {
-        self.credit = None;
-    }
-
-    pub(super) fn arrived(&mut self, account: &mut Account, bytes: WindowSize) {
-        let Some(credit) = &mut self.credit else {
-            return;
-        };
-        if bytes <= credit.window_before {
-            credit.window_before -= bytes;
-            return;
+    pub(super) fn ran_dry(&mut self, account: &Account) {
+        if self.dry.is_none() && account.network_wait.is_counted() {
+            self.dry = Some(Dry {
+                since: Instant::now(),
+                network_wait: account.network_wait.total(),
+            });
         }
-        account.credit_took(credit.sent_at.elapsed());
-        self.credit = None;
+    }
+
+    pub(super) fn arrived(&mut self, account: &Account) {
+        if let Some(dry) = self.dry.take() {
+            let network = account.network_wait.total() - dry.network_wait;
+            self.waited += network.min(dry.since.elapsed());
+        }
     }
 
     pub(super) fn receive(&mut self, account: &Account, held: WindowSize) -> WindowSize {
@@ -255,25 +272,27 @@ impl Loan {
     }
 
     fn weigh(&mut self, start: WindowSize, account: &Account, read: WindowSize) {
-        let (max, round_trip) = (account.max, account.round_trip);
         let now = Instant::now();
         let since = *self.since.get_or_insert(now);
         let window = start + self.growth;
         self.read = self.read.saturating_add(read);
-        if now.duration_since(since) >= READ_WITHIN {
-            self.earned = self.earned.min(self.growth / 2);
-            self.since = Some(now);
-            self.read = 0;
-        } else if self.read >= window {
-            let took = now.duration_since(since);
-            let short = |round_trip| took < round_trip * READ_IN_ROUND_TRIPS;
-            if window < FREELY || round_trip.is_some_and(short) {
-                let window = window.saturating_mul(2).min(max);
-                self.earned = self.earned.max(window.saturating_sub(start));
-            }
-            self.since = Some(now);
-            self.read = 0;
+        let took = now.duration_since(since);
+        let slow = took >= READ_WITHIN;
+        if !slow && self.read < window {
+            return;
         }
+        if slow {
+            self.earned = self.earned.min(self.growth / 2);
+        } else if window < FREELY || self.waited * WAITED_PART >= took {
+            let window = window.saturating_mul(2).min(account.max);
+            self.earned = self.earned.max(window.saturating_sub(start));
+            if window >= FREELY {
+                account.network_wait.counted.store(true, Relaxed);
+            }
+        }
+        self.since = Some(now);
+        self.read = 0;
+        self.waited = Duration::ZERO;
     }
 
     fn resize(&mut self, account: &Account, read: WindowSize) -> WindowSize {

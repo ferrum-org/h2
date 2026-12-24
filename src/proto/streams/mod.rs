@@ -12,6 +12,7 @@ mod stream;
 #[allow(clippy::module_inception)]
 mod streams;
 
+pub(crate) use self::budget::NetworkWait;
 pub use self::budget::{ReceiveAccount, ReceiveBudget};
 pub(crate) use self::prioritize::Prioritized;
 pub(crate) use self::recv::Open;
