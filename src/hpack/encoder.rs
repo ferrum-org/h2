@@ -18,8 +18,9 @@ const DEFAULT_MAX_ALLOWED_SIZE: usize = 4 * 1024;
 
 #[derive(Debug)]
 pub struct Encoder {
-    /// The dynamic table, newest first (HPACK index 62 onwards).
-    table: VecDeque<Header>,
+    /// The dynamic table, newest first (HPACK index 62 onwards), each entry
+    /// under its name's [`hash`].
+    table: VecDeque<(u32, Header)>,
     /// Its size in HPACK's accounting.
     size: usize,
     max_size: usize,
@@ -123,12 +124,13 @@ impl Encoder {
 
     fn encode_field(&mut self, header: Header, dst: &mut BytesMut) {
         let sensitive = header.is_sensitive();
+        let hash = hash(header.name().as_slice());
         let (index, exact) = {
             let name = header.name();
             let (name, value) = (name.as_slice(), header.value_slice());
-            match search_static(name, value, sensitive) {
+            match search_static(hash, name, value, sensitive) {
                 (index, true) => (index, true),
-                (index, false) => match self.search_dynamic(name, value, sensitive) {
+                (index, false) => match self.search_dynamic(hash, name, value, sensitive) {
                     (Some(found), exact) if exact || index == 0 => (found, exact),
                     _ => (index, false),
                 },
@@ -156,16 +158,22 @@ impl Encoder {
         if indexing {
             self.evict(header.len());
             self.size += header.len();
-            self.table.push_front(header);
+            self.table.push_front((hash, header));
         }
     }
 
     /// The newest dynamic entry with this name and value, else with this
     /// name: (HPACK index, value matched).
-    fn search_dynamic(&self, name: &[u8], value: &[u8], sensitive: bool) -> (Option<usize>, bool) {
+    fn search_dynamic(
+        &self,
+        hash: u32,
+        name: &[u8],
+        value: &[u8],
+        sensitive: bool,
+    ) -> (Option<usize>, bool) {
         let mut by_name = None;
-        for (i, entry) in self.table.iter().enumerate() {
-            if entry.name().as_slice() != name {
+        for (i, (entry_hash, entry)) in self.table.iter().enumerate() {
+            if *entry_hash != hash || entry.name().as_slice() != name {
                 continue;
             }
             if !sensitive && entry.value_slice() == value {
@@ -180,7 +188,7 @@ impl Encoder {
     fn evict(&mut self, room: usize) {
         while self.size + room > self.max_size {
             match self.table.pop_back() {
-                Some(oldest) => self.size -= oldest.len(),
+                Some((_, oldest)) => self.size -= oldest.len(),
                 None => break,
             }
         }
@@ -258,12 +266,34 @@ const STATIC_TABLE: [(&[u8], &[u8]); 61] = [
     (b"www-authenticate", b""),
 ];
 
+/// FNV-1a of a field's name.
+const fn hash(name: &[u8]) -> u32 {
+    let mut hash = 0x811c_9dc5;
+    let mut i = 0;
+    while i < name.len() {
+        hash = (hash ^ name[i] as u32).wrapping_mul(0x0100_0193);
+        i += 1;
+    }
+    hash
+}
+
+const STATIC_HASHES: [u32; STATIC_TABLE.len()] = {
+    let mut hashes = [0; STATIC_TABLE.len()];
+    let mut i = 0;
+    while i < hashes.len() {
+        hashes[i] = hash(STATIC_TABLE[i].0);
+        i += 1;
+    }
+    hashes
+};
+
 /// Go's static search: the entry with this name and value, else the
 /// highest index with this name, else 0: (HPACK index, value matched).
-fn search_static(name: &[u8], value: &[u8], sensitive: bool) -> (usize, bool) {
+fn search_static(hash: u32, name: &[u8], value: &[u8], sensitive: bool) -> (usize, bool) {
     let mut by_name = 0;
-    for (i, (n, v)) in STATIC_TABLE.iter().enumerate().rev() {
-        if *n != name {
+    for (i, h) in STATIC_HASHES.iter().enumerate().rev() {
+        let (n, v) = &STATIC_TABLE[i];
+        if *h != hash || *n != name {
             continue;
         }
         if !sensitive && *v == value {
