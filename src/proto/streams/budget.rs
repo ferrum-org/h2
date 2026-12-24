@@ -191,6 +191,9 @@ impl Loan {
 
     fn settle(&mut self, held: WindowSize) {
         let counted = self.growth.max(held).min(self.counted);
+        if counted == self.counted {
+            return;
+        }
         if let Some(account) = &self.account {
             account.give(self.counted - counted);
         }
