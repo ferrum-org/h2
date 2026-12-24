@@ -805,10 +805,18 @@ connections and its HTTP/2 ones take from one budget.
 
 ## Build manifest
 
-`Cargo.toml` adds tokio's `time` feature (section 7) and tokio's `test-util`
-to the dev-dependencies (the unit tests' paused clock).
+`Cargo.toml` adds tokio's `time` (section 7) and `sync` (section 36) features,
+and tokio's `test-util` to the dev-dependencies (the unit tests' paused clock).
 
 The upstream `clear_recv_buffer_caps_capacity_before_overflow` unit test now
 unlinks/removes its synthetic stream after its assertions, so it also passes
 with `unstable` (which enables the store's leak assertion). No runtime
 cleanup assertion is weakened.
+
+## 36. The receive budget for connections that are not HTTP/2's
+
+`proto/streams/budget.rs`: `ReceiveAccount` gives a `quinn` connection the same
+`ReceiveBudget` and the same shares as section 31's `Account`: ferrum's HTTP/3
+connections and its HTTP/2 ones take from one budget. `ReceiveAccount::room`
+waits until bytes it refused can be had: a connection that is out of credit
+because of them gets no data, so nothing else would make it ask again.

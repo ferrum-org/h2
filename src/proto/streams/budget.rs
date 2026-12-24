@@ -2,6 +2,7 @@ use super::growth::Pool;
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 pub(super) const COPIED_PAST: WindowSize = 64 << 10;
@@ -12,49 +13,80 @@ const READ_WITHIN: Duration = Duration::from_secs(1);
 /// XRAY PATCH (section 31): memory for the DATA streams hold past their first
 /// 64 KiB, shared by the connections given it.
 #[derive(Debug)]
-pub struct ReceiveBudget(Pool);
+pub struct ReceiveBudget {
+    pool: Pool,
+    freed: Notify,
+}
 
 impl ReceiveBudget {
     /// A budget of `size` bytes.
     pub fn new(size: usize) -> Arc<Self> {
-        Arc::new(ReceiveBudget(Pool::new(size)))
+        Arc::new(ReceiveBudget {
+            pool: Pool::new(size),
+            freed: Notify::new(),
+        })
     }
 
     /// The bytes no stream holds or may be sent.
     pub fn free(&self) -> usize {
-        self.0.free()
+        self.pool.free()
     }
 }
 
 /// XRAY PATCH (section 34): the use of a [`ReceiveBudget`] by a connection that
 /// is not HTTP/2's, under the same rules.
 #[derive(Debug)]
-pub struct ReceiveAccount(Account);
+pub struct ReceiveAccount {
+    account: Account,
+    refused: Notify,
+}
 
 impl ReceiveAccount {
     /// A new connection's.
     pub fn new(budget: &Arc<ReceiveBudget>) -> Self {
-        ReceiveAccount(Account::new(budget.clone()))
+        ReceiveAccount {
+            account: Account::new(budget.clone()),
+            refused: Notify::new(),
+        }
     }
 
     /// How far a window that has grown by `growth` may be grown in all.
     pub fn growth(&self, growth: usize) -> usize {
-        self.0.growth_of(growth)
+        self.account.growth_of(growth)
     }
 
     /// Takes up to `most` bytes for the growth of a window.
     pub fn take_growth(&self, most: usize) -> usize {
-        self.0.take_for_growth(most)
+        self.account.take_for_growth(most)
     }
 
     /// Takes up to `most` bytes for unread data.
     pub fn take_unread(&self, most: usize) -> usize {
-        self.0.take_shared(self.0.unread_room().min(most))
+        let taken = self
+            .account
+            .take_shared(self.account.unread_room().min(most));
+        if taken < most {
+            self.refused.notify_one();
+        }
+        taken
+    }
+
+    /// Waits until unread data was refused bytes and the budget has some again.
+    pub async fn room(&self) {
+        self.refused.notified().await;
+        loop {
+            let mut freed = std::pin::pin!(self.account.budget.freed.notified());
+            freed.as_mut().enable();
+            if self.account.unread_room() > 0 {
+                return;
+            }
+            freed.await;
+        }
     }
 
     /// Gives `bytes` taken before back.
     pub fn give(&self, bytes: usize) {
-        self.0.give(bytes)
+        self.account.give(bytes)
     }
 }
 
@@ -111,7 +143,7 @@ impl Account {
     }
 
     fn take_shared(&self, most: usize) -> usize {
-        let taken = self.budget.0.take(most);
+        let taken = self.budget.pool.take(most);
         self.used.fetch_add(taken, SeqCst);
         taken
     }
@@ -120,7 +152,8 @@ impl Account {
         let own = bytes.min(self.own.load(SeqCst));
         self.own.fetch_sub(own, SeqCst);
         self.used.fetch_sub(bytes, SeqCst);
-        self.budget.0.give(bytes - own);
+        self.budget.pool.give(bytes - own);
+        self.budget.freed.notify_waiters();
     }
 }
 
