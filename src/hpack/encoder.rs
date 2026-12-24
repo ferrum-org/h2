@@ -277,33 +277,60 @@ const fn hash(name: &[u8]) -> u32 {
     hash
 }
 
-const STATIC_HASHES: [u32; STATIC_TABLE.len()] = {
-    let mut hashes = [0; STATIC_TABLE.len()];
+const STATIC_SLOTS: usize = 128;
+
+/// The highest index of each static name, at its [`hash`] or, when that
+/// slot is taken, in the next free one; 0 is a free slot.
+static STATIC_INDEX: [u8; STATIC_SLOTS] = {
+    let mut slots = [0; STATIC_SLOTS];
+    let mut i = STATIC_TABLE.len();
+    let mut below: &[u8] = b"";
+    while i > 0 {
+        let name = STATIC_TABLE[i - 1].0;
+        if !same(name, below) {
+            let mut slot = hash(name) as usize % STATIC_SLOTS;
+            while slots[slot] != 0 {
+                slot = (slot + 1) % STATIC_SLOTS;
+            }
+            slots[slot] = i as u8;
+        }
+        below = name;
+        i -= 1;
+    }
+    slots
+};
+
+const fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
     let mut i = 0;
-    while i < hashes.len() {
-        hashes[i] = hash(STATIC_TABLE[i].0);
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
         i += 1;
     }
-    hashes
-};
+    true
+}
 
 /// Go's static search: the entry with this name and value, else the
 /// highest index with this name, else 0: (HPACK index, value matched).
 fn search_static(hash: u32, name: &[u8], value: &[u8], sensitive: bool) -> (usize, bool) {
-    let mut by_name = 0;
-    for (i, h) in STATIC_HASHES.iter().enumerate().rev() {
-        let (n, v) = &STATIC_TABLE[i];
-        if *h != hash || *n != name {
-            continue;
+    let mut slot = hash as usize % STATIC_SLOTS;
+    let highest = loop {
+        match STATIC_INDEX[slot] as usize {
+            0 => return (0, false),
+            index if STATIC_TABLE[index - 1].0 == name => break index,
+            _ => slot = (slot + 1) % STATIC_SLOTS,
         }
-        if !sensitive && *v == value {
-            return (i + 1, true);
-        }
-        if by_name == 0 {
-            by_name = i + 1;
-        }
+    };
+    let named = STATIC_TABLE[..highest].iter().rev();
+    let mut values = named.take_while(|(n, _)| *n == name).map(|(_, v)| *v);
+    match values.position(|v| !sensitive && v == value) {
+        Some(below) => (highest - below, true),
+        None => (highest, false),
     }
-    (by_name, false)
 }
 
 fn encode_size_update(val: usize, dst: &mut BytesMut) {
