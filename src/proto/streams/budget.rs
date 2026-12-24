@@ -103,6 +103,8 @@ pub(super) struct Loan {
     earned: WindowSize,
     read: WindowSize,
     since: Option<Instant>,
+    rate: u128,
+    grown: bool,
 }
 
 impl Loan {
@@ -161,10 +163,21 @@ impl Loan {
             self.earned = self.earned.min(self.growth / 2);
             self.since = Some(now);
             self.read = 0;
+            self.rate = 0;
+            self.grown = false;
         } else if self.read >= window {
-            let window = window.saturating_mul(2).min(max);
-            self.earned = self.earned.max(window.saturating_sub(start));
-            self.since = None;
+            let took = now.duration_since(since).as_nanos().max(1);
+            let rate = u128::from(window) * 1_000_000_000 / took;
+            let faster = rate * 2 > self.rate * 3;
+            if faster {
+                if self.grown {
+                    self.rate = rate;
+                }
+                let window = window.saturating_mul(2).min(max);
+                self.earned = self.earned.max(window.saturating_sub(start));
+            }
+            self.grown = faster;
+            self.since = Some(now);
             self.read = 0;
         }
     }

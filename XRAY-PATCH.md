@@ -692,7 +692,14 @@ does the same, so it must tell its probes apart and drop a lost one.
   more.
 - Growth is taken from the budget before its credit goes out, and only when
   the stream is read: a window read within 1 s doubles, up to the limit given
-  to `grow_receive_windows`. Growth goes as WINDOW_UPDATEs of that stream,
+  to `grow_receive_windows`, as long as the last doubling made the stream at
+  least half as fast again. A window that limits the peer doubles its speed
+  with it, one past the path's round trip only adds a queue: on a fast link
+  every stream went to 16 MiB, four of them outgrew the CPU cache and each
+  byte was read from memory once more (+40% cycles). The speed to beat is
+  taken from the first window after a doubling, which lasts a round trip at
+  least; a later one may be a burst that waited for its reader, and costs one
+  doubling at most. Growth goes as WINDOW_UPDATEs of that stream,
   so no other stream gets it and no SETTINGS change.
 - One stream may grow by a quarter of what is left once the connection's own
   use is taken from the budget's free bytes. So connections that hold much
