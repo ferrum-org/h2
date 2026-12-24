@@ -14,7 +14,6 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::AsyncRead;
-use tokio::time::Instant;
 
 /// An H2 connection
 #[derive(Debug)]
@@ -96,7 +95,6 @@ pub(crate) struct Config {
     pub remote_reset_stream_max: usize,
     pub local_error_reset_streams_max: Option<usize>,
     pub settings: frame::Settings,
-    pub settings_sent_at: Instant,
     pub window_updates: crate::Refresh,
     pub connection_window_on_receive: bool,
     pub receive_budget: Option<std::sync::Arc<crate::ReceiveBudget>>,
@@ -181,7 +179,7 @@ where
                 cancelled_wait: None,
                 nginx,
                 ping_pong: PingPong::new(),
-                settings: Settings::new(config.settings, config.settings_sent_at),
+                settings: Settings::new(config.settings),
                 streams,
                 span,
                 _phantom: PhantomData,

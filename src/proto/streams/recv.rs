@@ -900,13 +900,9 @@ impl Recv {
     pub(crate) fn apply_local_settings(
         &mut self,
         settings: &frame::Settings,
-        round_trip: std::time::Duration,
         store: &mut Store,
     ) -> Result<(), proto::Error> {
         self.unacknowledged = None;
-        if let Some(account) = &mut self.account {
-            account.acknowledged_after(round_trip);
-        }
         if let Some(val) = settings.is_extended_connect_protocol_enabled() {
             self.is_extended_connect_protocol_enabled = val;
         }
@@ -946,6 +942,7 @@ impl Recv {
                     tracing::trace!("decrementing all windows; dec={}", dec);
 
                     store.try_for_each(|mut stream| {
+                        stream.loan.resized();
                         stream
                             .recv_flow
                             .dec_recv_window(dec)
@@ -965,6 +962,7 @@ impl Recv {
                     let inc = target - old_sz;
                     tracing::trace!("incrementing all windows; inc={}", inc);
                     store.try_for_each(|mut stream| {
+                        stream.loan.resized();
                         // XXX: Shouldn't the peer have already noticed our
                         // overflow and sent us a GOAWAY?
                         stream
@@ -1096,9 +1094,10 @@ impl Recv {
         // Track the data as in-flight
         stream.in_flight_recv_data += sz;
         self.unread += sz as u64;
-        let owed = match &self.account {
+        let owed = match &mut self.account {
             Some(account) => {
                 let held = stream.in_flight_recv_data - stream.conn_owed;
+                stream.loan.arrived(account, sz);
                 stream.loan.receive(account, held)
             }
             None if self.connection_window_on_receive => 0,
@@ -1580,6 +1579,11 @@ impl Recv {
                     // Buffer it
                     dst.buffer(frame.into())
                         .expect("invalid WINDOW_UPDATE frame");
+
+                    if self.account.is_some() && self.init_window_sz == self.full_init_window_sz {
+                        let before = stream.recv_flow.window_size();
+                        stream.loan.credited(before);
+                    }
 
                     // Update flow control
                     stream

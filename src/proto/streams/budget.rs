@@ -61,7 +61,7 @@ impl Account {
         OWN - self.own.load(SeqCst)
     }
 
-    pub(super) fn acknowledged_after(&mut self, took: Duration) {
+    fn credit_took(&mut self, took: Duration) {
         self.round_trip = Some(self.round_trip.map_or(took, |least| least.min(took)));
     }
 
@@ -111,6 +111,14 @@ pub(super) struct Loan {
     earned: WindowSize,
     read: WindowSize,
     since: Option<Instant>,
+    credit: Option<Credit>,
+}
+
+/// The oldest WINDOW_UPDATE whose bytes did not come yet.
+#[derive(Debug)]
+struct Credit {
+    window_before: WindowSize,
+    sent_at: Instant,
 }
 
 impl Loan {
@@ -120,6 +128,29 @@ impl Loan {
 
     pub(super) fn growth(&self) -> WindowSize {
         self.growth
+    }
+
+    pub(super) fn credited(&mut self, window_before: WindowSize) {
+        self.credit.get_or_insert_with(|| Credit {
+            window_before,
+            sent_at: Instant::now(),
+        });
+    }
+
+    pub(super) fn resized(&mut self) {
+        self.credit = None;
+    }
+
+    pub(super) fn arrived(&mut self, account: &mut Account, bytes: WindowSize) {
+        let Some(credit) = &mut self.credit else {
+            return;
+        };
+        if bytes <= credit.window_before {
+            credit.window_before -= bytes;
+            return;
+        }
+        account.credit_took(credit.sent_at.elapsed());
+        self.credit = None;
     }
 
     pub(super) fn receive(&mut self, account: &Account, held: WindowSize) -> WindowSize {
@@ -173,7 +204,7 @@ impl Loan {
         } else if self.read >= window {
             let took = now.duration_since(since);
             let short = |round_trip| took < round_trip * READ_IN_ROUND_TRIPS;
-            if window < FREELY || round_trip.map_or(true, short) {
+            if window < FREELY || round_trip.is_some_and(short) {
                 let window = window.saturating_mul(2).min(max);
                 self.earned = self.earned.max(window.saturating_sub(start));
             }
