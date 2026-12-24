@@ -25,9 +25,9 @@ pub(super) struct Counts {
     /// Current number of pending locally reset streams
     num_local_reset_streams: usize,
 
-    /// XRAY PATCH (section 33): streams the peer opened and reset whose user
-    /// still holds them.
-    num_held_cancelled: usize,
+    /// XRAY PATCH (section 33): streams the peer reset under their users
+    /// since the connection last gave way to other tasks.
+    num_cancelled_in_turn: usize,
 
     /// Maximum number of locally reset streams due to protocol error across
     /// the lifetime of the connection.
@@ -59,7 +59,7 @@ impl Counts {
             num_recv_streams: 0,
             max_local_reset_streams: config.local_reset_max,
             num_local_reset_streams: 0,
-            num_held_cancelled: 0,
+            num_cancelled_in_turn: 0,
             max_local_error_reset_streams: config.local_max_error_reset_streams,
             num_local_error_reset_streams: 0,
             recv_useless: 0,
@@ -194,24 +194,21 @@ impl Counts {
     }
 
     /// XRAY PATCH (section 33).
-    pub fn hold_cancelled(&mut self, stream: &mut store::Ptr) {
+    pub fn count_cancelled(&mut self, stream: &Stream) {
         let held = stream.is_pending_accept || stream.ref_count > 0;
-        if held && !stream.is_held_cancelled && !self.peer.is_local_init(stream.id) {
-            stream.is_held_cancelled = true;
-            self.num_held_cancelled += 1;
+        if held && !self.peer.is_local_init(stream.id) {
+            self.num_cancelled_in_turn += 1;
         }
     }
 
-    /// XRAY PATCH (section 33).
-    pub fn release_cancelled(&mut self, stream: &mut store::Ptr) {
-        if std::mem::take(&mut stream.is_held_cancelled) {
-            self.num_held_cancelled -= 1;
+    /// XRAY PATCH (section 33): whether the peer has cancelled its share for
+    /// one turn; the next one starts at zero.
+    pub fn ends_turn(&mut self) -> bool {
+        let over = self.num_cancelled_in_turn >= CANCELLED_PER_TURN;
+        if over {
+            self.num_cancelled_in_turn = 0;
         }
-    }
-
-    /// XRAY PATCH (section 33).
-    pub fn is_cancelled_behind(&self) -> bool {
-        self.num_held_cancelled >= HELD_CANCELLED_MAX
+        over
     }
 
     pub fn apply_remote_settings(&mut self, settings: &frame::Settings, is_initial: bool) {

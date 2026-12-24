@@ -766,23 +766,26 @@ does the same, so it must tell its probes apart and drop a lost one.
 
 - `proto/connection.rs` (`poll2`), `proto/streams/streams.rs` (`poll_behind`),
   `proto/streams/recv.rs` (`accept_waiting`), `proto/streams/counts.rs`
-  (`hold_cancelled`).
+  (`count_cancelled`, `ends_turn`).
 - A server reads no further while more than `max_pending_accept_reset_streams`
-  (20) streams wait for `poll_accept`, or while 1024 streams the peer has
-  reset are still held by their users (`HELD_CANCELLED_MAX`); it reads on as
-  one is accepted or let go. Upstream counted the reset ones among those that
-  wait and ended the connection at the 21st (GOAWAY `too_many_resets`).
+  (20) streams wait for `poll_accept`, and reads on as one is accepted.
+  Upstream counted the reset ones among those that wait and ended the
+  connection at the 21st (GOAWAY `too_many_resets`).
+- After every 256 streams the peer reset while their users held them
+  (`CANCELLED_PER_TURN`) it lets the other tasks run once, then reads on.
 - Why: it reads all that has arrived before it accepts, so 21 tunnels opened
   and left within one stall of the server ended all the others. grpc-go and
   x/net serve such a burst.
-- What a rapid reset can hold stays bounded: a reset stream counts against no
-  concurrency limit, and its user may need a while to notice, or to deliver
-  what came before the reset. Upstream has no bound on those once accepted.
+- What a rapid reset holds stays small: a reset stream counts against no
+  concurrency limit, and its user lets go only once its task runs. It is a
+  turn and not a limit on held streams, as a user may rightly hold one for
+  long (a dial, an upload to a stalled target): waiting for it would stop the
+  neighbours, refusing new streams would fail their tunnels.
 - Only `poll_accept` frees the queue: `poll_closed` alone stays pending behind
   it.
 - Tests: `reset_streams_dont_grow_memory_continuously` (h2-tests),
-  `tunnels_that_leave_end_no_neighbour` and `h2_abuse_is_refused`
-  (workspace).
+  `reset_tunnels_end_alone`, `tunnels_that_leave_end_no_neighbour` and
+  `h2_abuse_is_refused` (workspace).
 
 ## Build manifest
 

@@ -216,15 +216,20 @@ where
         })
     }
 
-    /// XRAY PATCH (section 33): whether the user is behind with what the peer
-    /// has asked for. The task is woken once it is not.
+    /// XRAY PATCH (section 33): whether the users of the streams go first:
+    /// the one that accepts, or those whose streams the peer has reset. The
+    /// task is woken for its next turn.
     pub fn poll_behind(&mut self, cx: &Context) -> bool {
         let mut me = self.inner.lock().unwrap();
-        let behind = me.actions.recv.is_accept_behind() || me.counts.is_cancelled_behind();
-        if behind {
+        if me.actions.recv.is_accept_behind() {
             me.actions.task = Some(cx.waker().clone());
+            return true;
         }
-        behind
+        let over = me.counts.ends_turn();
+        if over {
+            cx.waker().wake_by_ref();
+        }
+        over
     }
 
     /// Count a refused stream toward the local error reset limit.
@@ -849,7 +854,7 @@ impl Inner {
 
         self.counts.transition(stream, |counts, stream| {
             actions.recv.recv_reset(frame, stream);
-            counts.hold_cancelled(stream);
+            counts.count_cancelled(stream);
             actions.send.handle_error(send_buffer, stream, counts);
             assert!(stream.state.is_closed());
             Ok(())
@@ -1862,9 +1867,6 @@ fn drop_stream_ref(inner: &Mutex<Inner>, key: store::Key) {
     // closed (does not have to go through logic below
     // of canceling the stream), we should notify the task
     // (connection) so that it can close properly
-    if stream.ref_count == 0 {
-        me.counts.release_cancelled(&mut stream);
-    }
     if stream.ref_count == 0 && stream.is_closed() {
         if let Some(task) = actions.task.take() {
             task.wake();
