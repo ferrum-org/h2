@@ -234,12 +234,13 @@ does the same, so it must tell its probes apart and drop a lost one.
   reader is late, and every stream of the connection dies. Frames for a
   stream already reset or dropped were charged too and, never queued, never
   given back, so a long-lived connection ran out of it bit by bit.
-- A small frame that finds an unread DATA event before it in its stream's
-  queue is copied into it, up to 16 KiB an event, so what a stream holds
-  stays in proportion to its window whatever the frames' size: at worst
-  (1-byte and 256-byte frames in turn) an event and a copy per 257 bytes. The
-  reader gets the same bytes in fewer pieces. A frame that finds the queue
-  empty, a stream that is read, is handed on as before, without a copy.
+- A small frame that finds an unread small one, or what small ones were joined
+  to, last in its stream's queue is copied into it, up to 16 KiB an event, so
+  what a stream holds stays in proportion to its window whatever the frames'
+  size: at worst (1-byte and 256-byte frames in turn) two events per 257
+  bytes. The reader gets the same bytes in fewer pieces. A frame that finds
+  the queue empty, a stream that is read, and the small tail of a bulk write
+  are handed on as before, without a copy.
 - Empty DATA frames without END_STREAM carry nothing and are never queued.
   Upstream allows 100 in a connection's life. Here they are a flood by nginx's
   rule (`ngx_http_v2_read_handler`): their bytes on the wire, header and
