@@ -219,7 +219,7 @@ impl Loan {
         }
         if slow {
             self.earned = self.earned.min(self.growth / 2);
-        } else if window < FREELY || self.waited * WAITED_PART >= took {
+        } else if window < FREELY || self.waited * WAITED_PART > took {
             let window = window.saturating_mul(2).min(account.max);
             self.earned = self.earned.max(window.saturating_sub(start));
             if window >= FREELY {

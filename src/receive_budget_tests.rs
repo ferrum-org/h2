@@ -231,6 +231,20 @@ async fn a_reader_behind_the_network_gets_no_more_than_1_mib() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_reader_that_never_waited_gets_no_more_than_1_mib() {
+    let (client, server) = tokio::io::duplex(MIB);
+    let budget = ReceiveBudget::new(256 * MIB);
+    let mut streams = listen(server, &budget);
+    let sender = dial(client, None).await;
+    let _responses = uploads(&sender, 1, 128 * MIB).await;
+    let (request, _respond) = next(&mut streams).await;
+    let mut body = request.into_body();
+    read(&mut body, 64 * MIB).await;
+    let grown = 256 * MIB - budget.free();
+    assert!(grown <= MIB, "{grown}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_reader_that_keeps_up_fills_a_path_that_grew_longer() {
     let (round_trip, changes) = watch::channel(ROUND_TRIP / 5);
     let (client, server) = changing_link(changes);
