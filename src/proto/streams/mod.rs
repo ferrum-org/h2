@@ -12,7 +12,7 @@ mod stream;
 #[allow(clippy::module_inception)]
 mod streams;
 
-pub use self::budget::ReceiveBudget;
+pub use self::budget::{ReceiveAccount, ReceiveBudget};
 pub(crate) use self::prioritize::Prioritized;
 pub(crate) use self::recv::Open;
 pub(crate) use self::send::PollReset;

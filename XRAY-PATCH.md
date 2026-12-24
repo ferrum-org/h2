@@ -792,6 +792,12 @@ does the same, so it must tell its probes apart and drop a lost one.
   `reset_tunnels_end_alone`, `tunnels_that_leave_end_no_neighbour` and
   `h2_abuse_is_refused` (workspace).
 
+## 34. The receive budget for connections that are not HTTP/2's
+
+`proto/streams/budget.rs`: `ReceiveAccount` gives a `quinn` connection the same
+`ReceiveBudget` and the same shares as section 31's `Account`: ferrum's HTTP/3
+connections and its HTTP/2 ones take from one budget.
+
 ## Build manifest
 
 `Cargo.toml` adds tokio's `time` feature (section 7) and tokio's `test-util`

@@ -26,6 +26,38 @@ impl ReceiveBudget {
     }
 }
 
+/// XRAY PATCH (section 34): the use of a [`ReceiveBudget`] by a connection that
+/// is not HTTP/2's, under the same rules.
+#[derive(Debug)]
+pub struct ReceiveAccount(Account);
+
+impl ReceiveAccount {
+    /// A new connection's.
+    pub fn new(budget: &Arc<ReceiveBudget>) -> Self {
+        ReceiveAccount(Account::new(budget.clone()))
+    }
+
+    /// How far a window that has grown by `growth` may be grown in all.
+    pub fn growth(&self, growth: usize) -> usize {
+        self.0.growth_of(growth)
+    }
+
+    /// Takes up to `most` bytes for the growth of a window.
+    pub fn take_growth(&self, most: usize) -> usize {
+        self.0.take_for_growth(most)
+    }
+
+    /// Takes up to `most` bytes for unread data.
+    pub fn take_unread(&self, most: usize) -> usize {
+        self.0.take_shared(self.0.unread_room().min(most))
+    }
+
+    /// Gives `bytes` taken before back.
+    pub fn give(&self, bytes: usize) {
+        self.0.give(bytes)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Account {
     budget: Arc<ReceiveBudget>,
@@ -56,8 +88,7 @@ impl Account {
         OWN - self.own.load(SeqCst)
     }
 
-    fn growth_of(&self, growth: WindowSize) -> usize {
-        let growth = growth as usize;
+    fn growth_of(&self, growth: usize) -> usize {
         let room = self.budget.free() + 2 * growth;
         let shared = room.saturating_sub(self.used.load(SeqCst)) / 6;
         shared.max(growth + self.own_left())
@@ -72,21 +103,20 @@ impl Account {
         part.max(OWN).min(most as usize) as u64
     }
 
-    fn take_for_growth(&self, most: usize) -> WindowSize {
+    fn take_for_growth(&self, most: usize) -> usize {
         let own = most.min(self.own_left());
         self.own.fetch_add(own, SeqCst);
         self.used.fetch_add(own, SeqCst);
-        own as WindowSize + self.take_shared(most - own)
+        own + self.take_shared(most - own)
     }
 
-    fn take_shared(&self, most: usize) -> WindowSize {
+    fn take_shared(&self, most: usize) -> usize {
         let taken = self.budget.0.take(most);
         self.used.fetch_add(taken, SeqCst);
-        taken as WindowSize
+        taken
     }
 
-    fn give(&self, bytes: WindowSize) {
-        let bytes = bytes as usize;
+    fn give(&self, bytes: usize) {
         let own = bytes.min(self.own.load(SeqCst));
         self.own.fetch_sub(own, SeqCst);
         self.used.fetch_sub(bytes, SeqCst);
@@ -118,7 +148,7 @@ impl Loan {
         if need == 0 {
             return 0;
         }
-        let taken = account.take_shared(account.unread_room().min(need as usize));
+        let taken = account.take_shared(account.unread_room().min(need as usize)) as WindowSize;
         self.count(account, self.counted + taken);
         need - taken
     }
@@ -169,7 +199,8 @@ impl Loan {
     }
 
     fn resize(&mut self, account: &Account, read: WindowSize) -> WindowSize {
-        let allowed = account.growth_of(self.growth).min(self.earned as usize) as WindowSize;
+        let allowed =
+            (account.growth_of(self.growth as usize)).min(self.earned as usize) as WindowSize;
         if allowed <= self.growth {
             let back = read.min(self.growth - allowed);
             self.growth -= back;
@@ -177,7 +208,7 @@ impl Loan {
         }
         let covered = self.counted.saturating_sub(self.growth);
         let more = allowed - self.growth;
-        let taken = account.take_for_growth(more.saturating_sub(covered) as usize);
+        let taken = account.take_for_growth(more.saturating_sub(covered) as usize) as WindowSize;
         self.count(account, self.counted + taken);
         let more = more.min(covered + taken);
         self.growth += more;
@@ -192,7 +223,7 @@ impl Loan {
     fn settle(&mut self, held: WindowSize) {
         let counted = self.growth.max(held).min(self.counted);
         if let Some(account) = &self.account {
-            account.give(self.counted - counted);
+            account.give((self.counted - counted) as usize);
         }
         self.counted = counted;
     }
