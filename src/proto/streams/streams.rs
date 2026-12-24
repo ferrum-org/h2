@@ -216,20 +216,31 @@ where
         })
     }
 
-    /// XRAY PATCH (section 33): whether the users of the streams go first:
-    /// the one that accepts, or those whose streams the peer has reset. The
-    /// task is woken for its next turn.
-    pub fn poll_behind(&mut self, cx: &Context) -> bool {
+    /// XRAY PATCH (section 33): whether streams wait to be accepted. The task
+    /// is woken as one is.
+    pub fn is_accept_behind(&mut self, cx: &Context) -> bool {
         let mut me = self.inner.lock().unwrap();
-        if me.actions.recv.is_accept_behind() {
+        let behind = me.actions.recv.is_accept_behind();
+        if behind {
             me.actions.task = Some(cx.waker().clone());
-            return true;
         }
-        let over = me.counts.ends_turn();
-        if over {
-            cx.waker().wake_by_ref();
+        behind
+    }
+
+    /// XRAY PATCH (section 33): whether users are behind letting go of the
+    /// streams the peer has reset. The task is woken as one does.
+    pub fn is_cancelled_behind(&mut self, cx: &Context) -> bool {
+        let mut me = self.inner.lock().unwrap();
+        let behind = me.counts.is_cancelled_behind();
+        if behind {
+            me.actions.task = Some(cx.waker().clone());
         }
-        over
+        behind
+    }
+
+    /// XRAY PATCH (section 33).
+    pub fn forgive_cancelled(&mut self) {
+        self.inner.lock().unwrap().counts.forgive_cancelled();
     }
 
     /// Count a refused stream toward the local error reset limit.
@@ -854,7 +865,7 @@ impl Inner {
 
         self.counts.transition(stream, |counts, stream| {
             actions.recv.recv_reset(frame, stream);
-            counts.count_cancelled(stream);
+            counts.hold_cancelled(stream);
             actions.send.handle_error(send_buffer, stream, counts);
             assert!(stream.state.is_closed());
             Ok(())
@@ -1867,6 +1878,9 @@ fn drop_stream_ref(inner: &Mutex<Inner>, key: store::Key) {
     // closed (does not have to go through logic below
     // of canceling the stream), we should notify the task
     // (connection) so that it can close properly
+    if stream.ref_count == 0 {
+        me.counts.release_cancelled(&mut stream);
+    }
     if stream.ref_count == 0 && stream.is_closed() {
         if let Some(task) = actions.task.take() {
             task.wake();

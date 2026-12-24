@@ -7,6 +7,7 @@ use crate::proto::*;
 
 use bytes::Bytes;
 use futures_core::Stream;
+use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -47,6 +48,9 @@ where
 
     /// A refused stream to reset before receiving another frame.
     pending_refusal: Option<StreamId>,
+
+    /// XRAY PATCH (section 33).
+    cancelled_wait: Option<Pin<Box<tokio::time::Sleep>>>,
 
     /// XRAY PATCH (section 25).
     nginx: Option<NginxLimits>,
@@ -168,6 +172,7 @@ where
                 error: None,
                 go_away: GoAway::new(),
                 pending_refusal: None,
+                cancelled_wait: None,
                 nginx,
                 ping_pong: PingPong::new(),
                 settings: Settings::new(config.settings),
@@ -440,8 +445,8 @@ where
             ready!(self.poll_ready(cx))?;
 
             // XRAY PATCH (section 33)
-            if P::r#dyn().is_server() && self.inner.streams.poll_behind(cx) {
-                return Poll::Pending;
+            if P::r#dyn().is_server() {
+                ready!(self.inner.poll_users(cx));
             }
 
             match self
@@ -746,6 +751,31 @@ where
             }
         }
         Ok(ReceivedFrame::Continue)
+    }
+}
+
+impl<P, B> ConnectionInner<P, B>
+where
+    P: Peer,
+    B: Buf,
+{
+    /// XRAY PATCH (section 33): whoever accepts, or holds a stream the peer
+    /// has reset, goes first; the latter for a while only.
+    fn poll_users(&mut self, cx: &mut Context) -> Poll<()> {
+        if self.streams.is_accept_behind(cx) {
+            return Poll::Pending;
+        }
+        if self.streams.is_cancelled_behind(cx) {
+            let wait = || Box::pin(tokio::time::sleep(super::HELD_CANCELLED_WAIT));
+            ready!(self
+                .cancelled_wait
+                .get_or_insert_with(wait)
+                .as_mut()
+                .poll(cx));
+            self.streams.forgive_cancelled();
+        }
+        self.cancelled_wait = None;
+        Poll::Ready(())
     }
 }
 

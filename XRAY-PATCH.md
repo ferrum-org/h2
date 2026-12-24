@@ -764,23 +764,23 @@ does the same, so it must tell its probes apart and drop a lost one.
 
 ## 33. A burst of cancelled requests waits, it does not end the connection
 
-- `proto/connection.rs` (`poll2`), `proto/streams/streams.rs` (`poll_behind`),
+- `proto/connection.rs` (`poll_users`), `proto/streams/streams.rs` (`is_accept_behind`),
   `proto/streams/recv.rs` (`accept_waiting`), `proto/streams/counts.rs`
-  (`count_cancelled`, `ends_turn`).
+  (`hold_cancelled`, `forgive_cancelled`).
 - A server reads no further while more than `max_pending_accept_reset_streams`
   (20) streams wait for `poll_accept`, and reads on as one is accepted.
   Upstream counted the reset ones among those that wait and ended the
   connection at the 21st (GOAWAY `too_many_resets`).
-- After every 256 streams the peer reset while their users held them
-  (`CANCELLED_PER_TURN`) it lets the other tasks run once, then reads on.
+- Nor while the users of 1024 streams the peer has reset still hold them
+  (`HELD_CANCELLED_MAX`), until one lets go or 100 ms pass
+  (`HELD_CANCELLED_WAIT`); then those held count no more.
 - Why: it reads all that has arrived before it accepts, so 21 tunnels opened
   and left within one stall of the server ended all the others. grpc-go and
   x/net serve such a burst.
 - What a rapid reset holds stays small: a reset stream counts against no
-  concurrency limit, and its user lets go only once its task runs. It is a
-  turn and not a limit on held streams, as a user may rightly hold one for
-  long (a dial, an upload to a stalled target): waiting for it would stop the
-  neighbours, refusing new streams would fail their tunnels.
+  concurrency limit, and its user lets go only once its task runs. The wait
+  ends by itself because a user may rightly hold one for long (a dial, an
+  upload to a stalled target) and must not stop the neighbours.
 - Only `poll_accept` frees the queue: `poll_closed` alone stays pending behind
   it.
 - Tests: `reset_streams_dont_grow_memory_continuously` (h2-tests),

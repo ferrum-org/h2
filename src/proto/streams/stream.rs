@@ -91,6 +91,10 @@ pub(super) struct Stream {
     /// Set to true when the stream is pending accept
     pub is_pending_accept: bool,
 
+    /// XRAY PATCH (section 33): the round of [`Counts::hold_cancelled`] in
+    /// which the peer reset this stream under its user.
+    pub cancelled_in: Option<u32>,
+
     /// Receive data flow control
     pub recv_flow: FlowControl,
 
@@ -210,6 +214,7 @@ impl Stream {
             // ===== Fields related to receiving =====
             next_pending_accept: None,
             is_pending_accept: false,
+            cancelled_in: None,
             recv_flow,
             in_flight_recv_data: 0,
             loan: Loan::default(),
