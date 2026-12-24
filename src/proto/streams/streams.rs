@@ -804,6 +804,7 @@ impl Inner {
                 let mut send_buffer = send_buffer.inner.lock().unwrap();
                 let reason = Reason::STREAM_CLOSED;
                 actions.reset(reason, Initiator::Library, &mut send_buffer, stream, counts);
+                counts.hold_cancelled(stream);
             }
 
             // Any stream error after receiving a DATA frame means
