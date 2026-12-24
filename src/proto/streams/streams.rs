@@ -336,11 +336,17 @@ where
         )
     }
 
-    pub fn apply_local_settings(&mut self, frame: &frame::Settings) -> Result<(), Error> {
+    pub fn apply_local_settings(
+        &mut self,
+        frame: &frame::Settings,
+        round_trip: std::time::Duration,
+    ) -> Result<(), Error> {
         let mut me = self.inner.lock().unwrap();
         let me = &mut *me;
 
-        me.actions.recv.apply_local_settings(frame, &mut me.store)
+        me.actions
+            .recv
+            .apply_local_settings(frame, round_trip, &mut me.store)
     }
 
     pub fn send_request(

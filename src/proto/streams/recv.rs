@@ -900,9 +900,13 @@ impl Recv {
     pub(crate) fn apply_local_settings(
         &mut self,
         settings: &frame::Settings,
+        round_trip: std::time::Duration,
         store: &mut Store,
     ) -> Result<(), proto::Error> {
         self.unacknowledged = None;
+        if let Some(account) = &mut self.account {
+            account.acknowledged_after(round_trip);
+        }
         if let Some(val) = settings.is_extended_connect_protocol_enabled() {
             self.is_extended_connect_protocol_enabled = val;
         }

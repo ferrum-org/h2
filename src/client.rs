@@ -1396,6 +1396,7 @@ where
                 remote_reset_stream_max: proto::DEFAULT_REMOTE_RESET_STREAM_MAX,
                 local_error_reset_streams_max: builder.local_max_error_reset_streams,
                 settings: builder.settings,
+                settings_sent_at: tokio::time::Instant::now(),
                 window_updates: builder.window_updates,
                 connection_window_on_receive: builder.connection_window_on_receive,
                 receive_budget: builder.receive_budget,
