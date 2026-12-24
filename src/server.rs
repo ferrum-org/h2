@@ -1698,7 +1698,6 @@ where
                             window_updates: self.builder.window_updates,
                             connection_window_on_receive: false,
                             receive_budget: self.builder.receive_budget.take(),
-                            shares_read_buffer: self.builder.receive_buffer_idle_timeout.is_some(),
                             stream_boost: 0,
                             answer_malformed: self.builder.answer_malformed,
                             nginx: self.builder.nginx,

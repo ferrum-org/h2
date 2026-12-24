@@ -1399,7 +1399,6 @@ where
                 window_updates: builder.window_updates,
                 connection_window_on_receive: builder.connection_window_on_receive,
                 receive_budget: builder.receive_budget,
-                shares_read_buffer: builder.receive_buffer_idle_timeout.is_some(),
                 stream_boost: builder.browser.map_or(0, |b| b.stream_boost),
                 answer_malformed: false,
                 nginx: None,

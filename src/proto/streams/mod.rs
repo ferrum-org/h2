@@ -93,9 +93,6 @@ pub struct Config {
 
     pub receive_budget: Option<std::sync::Arc<ReceiveBudget>>,
 
-    /// XRAY PATCH (section 35): DATA frames share a read arena.
-    pub shares_read_buffer: bool,
-
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     pub stream_boost: crate::proto::WindowSize,
     /// XRAY PATCH (section 24): [`crate::server::Builder::answer_malformed`].

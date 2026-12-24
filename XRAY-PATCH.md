@@ -717,11 +717,10 @@ does the same, so it must tell its probes apart and drop a lost one.
   as in a browser. No stream is reset for it, and frames are always read.
 - A stream is charged its growth or its unread bytes, whichever is more, so the credit it was given and the data that came for it are not
   counted twice.
-- DATA behind 64 KiB of unread is copied into a buffer of its size when it
-  shares its read buffer: such a frame keeps 3 to 4 bytes of heap for each of
-  its own. A frame of 8 KiB and more has a buffer to itself (section 35) and
-  stays there, unless the connection reads into an arena (section 7,
-  `receive_buffer_idle_timeout`).
+- DATA behind 64 KiB of unread is copied into a buffer of its size unless it
+  fills the one it was read into (section 35): any other keeps bytes nobody
+  counted, 1 more for each of its own with 57 KB of WINDOW_UPDATEs behind
+  8 KiB, 3 to 4 more for small frames. Test: `receive_memory`.
 - `server::Connection::hold_new_streams_past(unread)` (off by default) bounds
   a client that opens a stream per piece of an upload nobody reads: each piece
   fits the initial window, so stream windows alone stop nothing, and holding
@@ -842,6 +841,9 @@ cleanup assertion is weakened.
   is 8201. Each frame came 9 bytes short, so the codec took a larger buffer
   and moved the whole frame there: one copy of every byte, and the frame
   still had a buffer to itself.
+- `fills_its_buffer`: a frame that starts its buffer and is 15/16 of it or
+  more says so (`frame::Data`), and is not copied by section 31. An arena's
+  frames never are.
 - Not with an arena, and not for a connection whose last frame was anything
   else: how many WINDOW_UPDATEs one read takes decides how a sender's streams
   share the connection (`growth_tests`).

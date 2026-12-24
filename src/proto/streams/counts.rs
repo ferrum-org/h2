@@ -350,7 +350,6 @@ mod tests {
             window_updates: crate::Refresh::Half,
             connection_window_on_receive: false,
             receive_budget: None,
-            shares_read_buffer: false,
             stream_boost: 0,
             answer_malformed: false,
             browser: None,

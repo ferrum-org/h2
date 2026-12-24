@@ -5,7 +5,6 @@ use std::sync::Arc;
 use tokio::time::Instant;
 
 pub(super) const COPIED_PAST: WindowSize = 64 << 10;
-pub(super) const WHOLE_FRAME: usize = 8 << 10;
 const CONNECTIONS: usize = 16;
 const OWN: usize = 1 << 20;
 const READ_WITHIN: Duration = Duration::from_secs(1);

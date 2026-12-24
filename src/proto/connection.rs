@@ -103,8 +103,6 @@ pub(crate) struct Config {
     pub connection_window_on_receive: bool,
     pub receive_budget: Option<std::sync::Arc<crate::ReceiveBudget>>,
 
-    /// XRAY PATCH (section 35): DATA frames share a read arena.
-    pub shares_read_buffer: bool,
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     pub stream_boost: WindowSize,
     /// XRAY PATCH (section 24): [`crate::server::Builder::answer_malformed`].
@@ -160,7 +158,6 @@ where
                 window_updates: config.window_updates,
                 connection_window_on_receive: config.connection_window_on_receive,
                 receive_budget: config.receive_budget.clone(),
-                shares_read_buffer: config.shares_read_buffer,
                 stream_boost: config.stream_boost,
                 answer_malformed: config.answer_malformed || config.nginx.is_some(),
                 browser: config.browser,

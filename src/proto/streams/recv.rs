@@ -96,8 +96,6 @@ pub(super) struct Recv {
 
     pub(super) account: Option<Account>,
 
-    shares_read_buffer: bool,
-
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     stream_boost: WindowSize,
 
@@ -208,7 +206,6 @@ impl Recv {
             unread: 0,
             window_growth: None,
             account: config.receive_budget.clone().map(Account::new),
-            shares_read_buffer: config.shares_read_buffer,
             stream_boost: config.stream_boost,
             answer_malformed: config.answer_malformed,
         }
@@ -1131,6 +1128,7 @@ impl Recv {
             return Ok(());
         }
 
+        let fills_its_buffer = frame.fills_its_buffer();
         let mut payload = frame.into_payload();
         let joined = payload.len() < SMALL_DATA
             && match stream.pending_recv.back_mut(&mut self.buffer) {
@@ -1138,10 +1136,8 @@ impl Recv {
                 _ => false,
             };
         if !joined {
-            let shares_buffer =
-                self.shares_read_buffer || payload.len() < super::budget::WHOLE_FRAME;
             if self.account.is_some()
-                && shares_buffer
+                && !fills_its_buffer
                 && stream.in_flight_recv_data > super::budget::COPIED_PAST
             {
                 payload = Bytes::copy_from_slice(&payload);
@@ -1698,7 +1694,6 @@ mod tests {
             window_updates: crate::Refresh::Half,
             connection_window_on_receive: false,
             receive_budget: None,
-            shares_read_buffer: false,
             stream_boost: 0,
             answer_malformed: false,
             browser: None,

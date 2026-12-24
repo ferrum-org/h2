@@ -46,6 +46,8 @@ pub struct FramedRead<T> {
     // XRAY PATCH (section 35): the size of the last frame, if it was DATA past
     // READ_BUFFER.
     large_data: Option<usize>,
+    // Where the next frame starts, unless the read buffer is another by then.
+    next_frame_at: usize,
 
     // The second of two coalesced WINDOW_UPDATE runs, returned next.
     window_update: Option<frame::WindowUpdate>,
@@ -95,6 +97,7 @@ impl<T> FramedRead<T> {
             arena_needed: 0,
             oversized_read: false,
             large_data: None,
+            next_frame_at: 0,
             window_update: None,
         }
     }
@@ -141,10 +144,18 @@ impl<T> FramedRead<T> {
     /// the last one whole.
     fn prepare_read_buffer(&mut self) {
         if let Some(size) = self.large_data {
-            if self.inner.read_buffer().is_empty() {
-                self.inner.read_buffer_mut().reserve(size);
+            let buffer = self.inner.read_buffer_mut();
+            if buffer.is_empty() && buffer.capacity() < size {
+                *buffer = BytesMut::with_capacity(size);
             }
         }
+    }
+
+    /// XRAY PATCH (section 35): a frame that starts its buffer and leaves a
+    /// sixteenth of it at most.
+    fn fills_its_buffer(&self, frame: &BytesMut) -> bool {
+        let buffer = frame.len() + self.inner.read_buffer().capacity();
+        frame.as_ptr() as usize != self.next_frame_at && frame.len() >= buffer - buffer / 16
     }
 
     fn prepare_read_arena(&mut self) {
@@ -618,12 +629,19 @@ where
                 }
             }
 
+            let fills_its_buffer = self.fills_its_buffer(&bytes);
+            self.next_frame_at = self.inner.read_buffer().as_ptr() as usize;
+
             tracing::trace!(read.bytes = bytes.len());
-            if let Some(frame) = self.decoder.decode(bytes)? {
+            if let Some(mut frame) = self.decoder.decode(bytes)? {
                 tracing::debug!(?frame, "received");
                 if let Frame::WindowUpdate(mut first) = frame {
                     self.coalesce_window_updates(&mut first);
+                    self.next_frame_at = self.inner.read_buffer().as_ptr() as usize;
                     return Poll::Ready(Some(Ok(first.into())));
+                }
+                if let Frame::Data(data) = &mut frame {
+                    data.set_fills_its_buffer(fills_its_buffer);
                 }
                 return Poll::Ready(Some(Ok(frame)));
             }
