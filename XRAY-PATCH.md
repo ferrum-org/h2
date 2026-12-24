@@ -222,7 +222,7 @@ does the same, so it must tell its probes apart and drop a lost one.
 
 - `proto/streams/recv.rs` (`DataEvent`, `recv_data`), `proto/streams/buffer.rs`
   (`back_mut`), `proto/streams/counts.rs` (`record_data_frame`), `proto/mod.rs`
-  (`SMALL_DATA`, `JOINED_DATA`, `EMPTY_DATA_ALLOWANCE`).
+  (`SMALL_DATA`, `JOINED_DATA`).
 - Upstream counts what small (< 256 B) unread DATA frames take beside their
   payload, half the connection window per connection, and ends the connection
   with GOAWAY ENHANCE_YOUR_CALM `too_many_data_frames` past it. That budget,
@@ -772,9 +772,11 @@ does the same, so it must tell its probes apart and drop a lost one.
   (20) streams wait for `poll_accept`, and reads on as one is accepted.
   Upstream counted the reset ones among those that wait and ended the
   connection at the 21st (GOAWAY `too_many_resets`).
-- Nor while the users of 1024 streams the peer has reset still hold them
+- Nor while the users of 1024 cancelled streams still hold them
   (`HELD_CANCELLED_MAX`), until one lets go or 100 ms pass
-  (`HELD_CANCELLED_WAIT`); then those held count no more.
+  (`HELD_CANCELLED_WAIT`); then those held count no more. Cancelled are those
+  the peer has reset and those reset here for DATA after END_STREAM (section
+  32), which cost the peer as little.
 - Why: it reads all that has arrived before it accepts, so 21 tunnels opened
   and left within one stall of the server ended all the others. grpc-go and
   x/net serve such a burst.
@@ -784,7 +786,10 @@ does the same, so it must tell its probes apart and drop a lost one.
   upload to a stalled target) and must not stop the neighbours.
 - Only `poll_accept` frees the queue: `poll_closed` alone stays pending behind
   it.
-- Tests: `reset_streams_dont_grow_memory_continuously` (h2-tests),
+- The client's `max_pending_accept_reset_streams` does nothing, as a client
+  accepts no streams; hyper calls it.
+- Tests: `cancelled_streams_still_held_make_the_connection_wait` (this crate),
+  `reset_streams_dont_grow_memory_continuously` (h2-tests),
   `reset_tunnels_end_alone`, `tunnels_that_leave_end_no_neighbour` and
   `h2_abuse_is_refused` (workspace).
 

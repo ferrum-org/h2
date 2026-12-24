@@ -2,6 +2,7 @@ use crate::{client, server, Reason};
 
 use bytes::Bytes;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
 #[derive(Clone, Copy, Debug)]
 enum Answer {
@@ -158,4 +159,39 @@ async fn an_answer_longer_than_the_window_to_an_unread_post_ends_with_its_connec
     drop((request, respond));
     while matches!(connection.accept().await, Some(Ok(_))) {}
     client.await.unwrap();
+}
+
+fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let mut frame = (payload.len() as u32).to_be_bytes()[1..].to_vec();
+    frame.extend([kind, flags]);
+    frame.extend(stream.to_be_bytes());
+    frame.extend(payload);
+    frame
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_streams_still_held_make_the_connection_wait() {
+    const STREAMS: usize = 4000;
+    let cancels = [("reset", 3, 8u32.to_be_bytes()), ("late DATA", 0, *b"late")];
+    for (how, kind, payload) in cancels {
+        let (mut near, far) = tokio::io::duplex(1 << 20);
+        let mut sent = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        sent.extend(frame(4, 0, 0, &[]));
+        for stream in (1..).step_by(2).take(STREAMS) {
+            sent.extend(frame(1, 5, stream, &[0x83, 0x84, 0x86, 0x41, 1, b'a']));
+            sent.extend(frame(kind, 0, stream, &payload));
+        }
+        near.write_all(&sent).await.unwrap();
+        let mut connection = server::handshake(far).await.unwrap();
+        let mut held = Vec::new();
+        for (wait, expected) in [(50, 1024..1100), (1000, STREAMS..STREAMS + 1)] {
+            let accept = async {
+                while let Some(stream) = connection.accept().await {
+                    held.push(stream.unwrap());
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(wait), accept).await;
+            assert!(expected.contains(&held.len()), "{how}: {}", held.len());
+        }
+    }
 }
