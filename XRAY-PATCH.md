@@ -349,6 +349,11 @@ does the same, so it must tell its probes apart and drop a lost one.
     if smaller), like `SetMaxDynamicTableSize`; upstream sent one only when
     the capped size changed;
   - sensitive values are never-indexed literals in both.
+- A name is looked up by its hash (FNV-1a): the static table has an index of
+  slots made at compile time, an entry of the dynamic one keeps its name's
+  hash, and the strings are compared only when the hashes match. A field took
+  61 name comparisons in the static table and one an entry in the dynamic one.
+  The bytes written do not change.
 - Why: the header block bytes are on the wire; every h2 peer ferrum stands
   in for encodes them like this. Before, a CONNECT (h2mux, the HTTP
   outbound), any `:status` other than the seven static ones, every XHTTP
