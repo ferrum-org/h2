@@ -740,7 +740,10 @@ does the same, so it must tell its probes apart and drop a lost one.
   that left before the answer spent them in some 50 000 gRPC tunnels, and
   within a second when small messages were still coming.
 - A late HEADERS frame is a useless one in section 11's count, by its fields'
-  decoded size (RFC 9113's header list size), which is what it costs.
+  decoded size (RFC 9113's header list size), which is what it costs. Each
+  stream a client opens allows 2 KiB more of them (`OPENED_STREAM`): on a long
+  path nearly every tunnel left before its answer gets one, and a connection
+  of such tunnels alone carries no payload to weigh them against.
 - DATA after END_STREAM on a stream still answered resets that stream
   (STREAM_CLOSED) and is not counted as an error, and on a closed one is
   ignored. Upstream ended the connection (PROTOCOL_ERROR). Go Xray's gRPC

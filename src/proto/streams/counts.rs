@@ -39,8 +39,9 @@ pub(super) struct Counts {
     /// that carry nothing to anyone: empty, non-final DATA and late HEADERS.
     recv_useless: u64,
 
-    /// XRAY PATCH (section 11): DATA payload this connection received.
-    recv_payload: u64,
+    /// XRAY PATCH (section 11): DATA payload this connection received, and
+    /// `OPENED_STREAM` for each stream this side opened.
+    useful: u64,
 }
 
 impl Counts {
@@ -57,14 +58,14 @@ impl Counts {
             max_local_error_reset_streams: config.local_max_error_reset_streams,
             num_local_error_reset_streams: 0,
             recv_useless: 0,
-            recv_payload: 0,
+            useful: 0,
         }
     }
 
     /// XRAY PATCH (section 11): counts a DATA frame that does not end its
     /// stream.
     pub fn record_data_frame(&mut self, payload_len: usize, flow_len: usize) -> Result<(), Error> {
-        self.recv_payload += payload_len as u64;
+        self.useful += payload_len as u64;
         match payload_len {
             0 => self.record_useless(flow_len),
             _ => Ok(()),
@@ -75,7 +76,7 @@ impl Counts {
     /// once they are a flood, by nginx's measure.
     pub fn record_useless(&mut self, len: usize) -> Result<(), Error> {
         self.recv_useless += (crate::frame::HEADER_LEN + len) as u64;
-        if self.recv_useless / 8 <= self.recv_payload + USELESS_ALLOWANCE {
+        if self.recv_useless / 8 <= self.useful + USELESS_ALLOWANCE {
             return Ok(());
         }
         tracing::debug!("too many useless frames");
@@ -164,6 +165,7 @@ impl Counts {
     pub fn inc_num_send_streams(&mut self, stream: &mut store::Ptr) {
         assert!(self.can_inc_num_send_streams());
         assert!(!stream.is_counted);
+        self.useful += OPENED_STREAM;
 
         // Increment the number of remote initiated streams
         self.num_send_streams += 1;
