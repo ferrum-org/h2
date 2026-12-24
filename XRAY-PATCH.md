@@ -793,6 +793,19 @@ does the same, so it must tell its probes apart and drop a lost one.
   `reset_tunnels_end_alone`, `tunnels_that_leave_end_no_neighbour` and
   `h2_abuse_is_refused` (workspace).
 
+## 34. A full send buffer opens a quarter at a time
+
+- `proto/streams/stream.rs` (`capacity`).
+- Upstream gives a stream whatever room its send buffer (400 KiB) has, down to
+  a byte. A writer of 32 KiB messages fills it with twelve and a cut one, and
+  from then on each cut frees as little as it took: a fast upload over many
+  streams went out in DATA frames of 225 bytes, several times the frames and
+  the CPU, at a tenth of the speed.
+- Room under a quarter of the buffer counts as none. It cannot stall: the
+  buffered data is within the stream's window, so it leaves and frees more.
+  Room limited by the peer's window is given to the byte, as before.
+- Test: `a_full_send_buffer_opens_a_quarter_at_a_time`.
+
 ## Build manifest
 
 `Cargo.toml` adds tokio's `time` feature (section 7) and tokio's `test-util`
