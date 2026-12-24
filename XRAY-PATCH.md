@@ -504,7 +504,8 @@ does the same, so it must tell its probes apart and drop a lost one.
     allowance (12 MiB) by a WINDOW_UPDATE that follows its HEADERS in
     the same write. It sends no MAX_HEADER_LIST_SIZE.
 - Here: the rule is weighed as a read releases credit, and credit found
-  due stays due until a WINDOW_UPDATE takes it. A target window raised on
+  due stays due until a WINDOW_UPDATE takes it. The clock is read only under
+  Chromium's rule, the one that has a time in it. A target window raised on
   purpose (the connection's at the start) is due under every rule.
   Firefox weighs its rule as DATA comes, counting what its consumer
   took, the frame that came included when the consumer keeps up; a read

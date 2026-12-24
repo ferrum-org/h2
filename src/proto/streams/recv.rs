@@ -614,7 +614,7 @@ impl Recv {
         self.flow.check_due(
             self.window_updates,
             self.in_flight_data,
-            tokio::time::Instant::now(),
+            tokio::time::Instant::now,
         );
         self.check_short();
 
@@ -682,7 +682,7 @@ impl Recv {
         let in_flight = stream.in_flight_recv_data;
         stream
             .recv_flow
-            .check_due(self.window_updates, in_flight, tokio::time::Instant::now());
+            .check_due(self.window_updates, in_flight, tokio::time::Instant::now);
 
         // A closed receive half cannot use stream credit. In particular, the
         // application may drain buffered DATA after the driver handled EOF;
@@ -1513,7 +1513,8 @@ impl Recv {
             self.flow
                 .inc_window(incr)
                 .expect("unexpected flow control state");
-            self.flow.credited(tokio::time::Instant::now());
+            self.flow
+                .credited(self.window_updates, tokio::time::Instant::now);
         }
 
         Ok(BufferStatus::Complete)
@@ -1573,7 +1574,9 @@ impl Recv {
                         .recv_flow
                         .inc_window(incr)
                         .expect("unexpected flow control state");
-                    stream.recv_flow.credited(tokio::time::Instant::now());
+                    stream
+                        .recv_flow
+                        .credited(self.window_updates, tokio::time::Instant::now);
                 }
             })
         }

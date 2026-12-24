@@ -93,7 +93,7 @@ impl FlowControl {
         &mut self,
         refresh: Refresh,
         in_flight: WindowSize,
-        now: tokio::time::Instant,
+        now: impl FnOnce() -> tokio::time::Instant,
     ) {
         let unclaimed = self.available.0 as i64 - self.window_size.0 as i64;
         if unclaimed <= 0 {
@@ -104,7 +104,7 @@ impl FlowControl {
                 let full = self.available.0 as i64 + in_flight as i64;
                 unclaimed > full / 2
                     || self.last_credit.is_some_and(|at| {
-                        now.saturating_duration_since(at) >= CHROME_SMALL_UPDATE_WAIT
+                        now().saturating_duration_since(at) >= CHROME_SMALL_UPDATE_WAIT
                     })
             }
             Refresh::Firefox => {
@@ -139,9 +139,11 @@ impl FlowControl {
     }
 
     /// XRAY PATCH (section 23): a WINDOW_UPDATE went out `now`.
-    pub fn credited(&mut self, now: tokio::time::Instant) {
+    pub fn credited(&mut self, refresh: Refresh, now: impl FnOnce() -> tokio::time::Instant) {
         self.due = false;
-        self.last_credit = Some(now);
+        if refresh == Refresh::Chrome {
+            self.last_credit = Some(now());
+        }
     }
 
     /// XRAY PATCH (section 31): whether `sz` fits the window and what a lowered
@@ -398,7 +400,7 @@ mod browser_tests {
     }
 
     fn due(mut flow: FlowControl, refresh: Refresh, in_flight: u32, now: Instant) -> Option<u32> {
-        flow.check_due(refresh, in_flight, now);
+        flow.check_due(refresh, in_flight, || now);
         flow.unclaimed_capacity(refresh, in_flight)
     }
 
@@ -483,11 +485,11 @@ mod browser_tests {
     fn due_credit_stays_until_it_goes() {
         let now = Instant::now();
         let mut flow = flow(6 << 20, (3 << 20) + 1, (3 << 20) + 1, now);
-        flow.check_due(Refresh::Chrome, 0, now);
+        flow.check_due(Refresh::Chrome, 0, || now);
         // A later check that finds less does not take it back.
-        flow.check_due(Refresh::Chrome, 1 << 30, now);
+        flow.check_due(Refresh::Chrome, 1 << 30, || now);
         assert!(flow.unclaimed_capacity(Refresh::Chrome, 0).is_some());
-        flow.credited(now);
+        flow.credited(Refresh::Chrome, || now);
         assert_eq!(flow.unclaimed_capacity(Refresh::Chrome, 0), None);
         let mut target = FlowControl::new();
         target.assign_capacity(100).unwrap();
