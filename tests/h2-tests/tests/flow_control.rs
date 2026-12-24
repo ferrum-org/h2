@@ -1814,8 +1814,9 @@ async fn client_decrease_initial_window_size() {
 
         // get stream 5 data after opening up
         conn.drive(async {
-            data(&mut body5, "body5 data2").await;
-            data(&mut body5, "body5 data3").await;
+            // XRAY PATCH (section 11): two small data frames read as one
+            let rest = body5.data().await.unwrap().unwrap();
+            assert_eq!(rest.len(), 200);
             assert!(!body3.is_end_stream());
         })
         .await;
@@ -3077,4 +3078,110 @@ async fn poll_capacity_window_update_settings_race() {
     };
 
     join(srv, h2).await;
+}
+
+/// XRAY PATCH (section 11).
+#[tokio::test]
+async fn small_data_nobody_reads_yet_stops_no_stream() {
+    h2_support::trace_init!();
+    const FRAMES: usize = 2_000;
+    let (io, mut client) = mock::new();
+
+    let client = async move {
+        let settings = client.assert_server_handshake().await;
+        assert_default_settings!(settings);
+        for stream in [1, 3] {
+            client
+                .send_frame(frames::headers(stream).request("POST", "https://example.com/"))
+                .await;
+        }
+        for at in 0..FRAMES {
+            client.send_frame(frames::data(1, &[at as u8][..])).await;
+            if at % 100 == 0 {
+                client.send_frame(frames::data(1, vec![7; 300])).await;
+            }
+        }
+        client.send_frame(frames::data(1, "").eos()).await;
+        client.send_frame(frames::data(3, "neighbour").eos()).await;
+        client
+            .recv_frame(frames::headers(3).response(200).eos())
+            .await;
+        client
+            .recv_frame(frames::headers(1).response(200).eos())
+            .await;
+    };
+
+    let server = async move {
+        let mut server = server::handshake(io).await.unwrap();
+        let (unread, mut answer) = server.next().await.unwrap().unwrap();
+        let (neighbour, mut other) = server.next().await.unwrap().unwrap();
+        let work = async move {
+            let mut neighbour = neighbour.into_body();
+            assert_eq!(neighbour.data().await.unwrap().unwrap(), "neighbour");
+            let response = || Response::builder().status(200).body(()).unwrap();
+            other.send_response(response(), true).unwrap();
+            let mut unread = unread.into_body();
+            let (mut read, mut chunks) = (Vec::new(), 0);
+            while let Some(data) = unread.data().await {
+                read.extend_from_slice(&data.unwrap());
+                chunks += 1;
+            }
+            let mut sent = Vec::new();
+            for at in 0..FRAMES {
+                sent.push(at as u8);
+                if at % 100 == 0 {
+                    sent.extend([7; 300]);
+                }
+            }
+            assert!(read == sent);
+            assert!(chunks <= 2 * FRAMES / 100 + 2, "{} chunks", chunks);
+            answer.send_response(response(), true).unwrap();
+        };
+        let drive = async move { while server.next().await.is_some() {} };
+        join(work, drive).await;
+    };
+
+    join(client, server).await;
+}
+
+/// XRAY PATCH (section 11).
+#[tokio::test]
+async fn small_data_for_a_dropped_stream_stops_no_other() {
+    h2_support::trace_init!();
+    let (io, mut client) = mock::new();
+
+    let client = async move {
+        let settings = client.assert_server_handshake().await;
+        assert_default_settings!(settings);
+        client
+            .send_frame(frames::headers(1).request("POST", "https://example.com/"))
+            .await;
+        client.recv_frame(frames::reset(1).cancel()).await;
+        for _ in 0..1_000 {
+            client.send_frame(frames::data(1, "late")).await;
+        }
+        client
+            .send_frame(
+                frames::headers(3)
+                    .request("GET", "https://example.com/")
+                    .eos(),
+            )
+            .await;
+        client
+            .recv_frame(frames::headers(3).response(200).eos())
+            .await;
+    };
+
+    let server = async move {
+        let mut server = server::handshake(io).await.unwrap();
+        let (dropped, mut answer) = server.next().await.unwrap().unwrap();
+        answer.send_reset(Reason::CANCEL);
+        drop((dropped, answer));
+        let (_neighbour, mut other) = server.next().await.unwrap().unwrap();
+        let response = Response::builder().status(200).body(()).unwrap();
+        other.send_response(response, true).unwrap();
+        while server.next().await.is_some() {}
+    };
+
+    join(client, server).await;
 }

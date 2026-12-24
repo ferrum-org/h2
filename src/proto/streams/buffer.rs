@@ -82,6 +82,10 @@ impl Deque {
         Some(&buf.slab[self.indices?.head].value)
     }
 
+    pub fn back_mut<'a, T>(&self, buf: &'a mut Buffer<T>) -> Option<&'a mut T> {
+        Some(&mut buf.slab[self.indices?.tail].value)
+    }
+
     pub fn pop_front<T>(&mut self, buf: &mut Buffer<T>) -> Option<T> {
         match self.indices {
             Some(mut idxs) => {

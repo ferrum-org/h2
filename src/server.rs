@@ -271,11 +271,6 @@ pub struct Builder {
     /// When this gets exceeded, we issue GOAWAYs.
     local_max_error_reset_streams: Option<usize>,
 
-    /// connection-level budget for DATA framing overhead.
-    ///
-    /// When this gets exhausted, we issue a GOAWAY with `ENHANCE_YOUR_CALM`.
-    data_frame_budget: proto::DataFrameBudget,
-
     /// XRAY PATCH: when receive credit goes back.
     window_updates: crate::Refresh,
 
@@ -760,7 +755,6 @@ impl Builder {
             initial_target_connection_window_size: None,
             max_send_buffer_size: proto::DEFAULT_MAX_SEND_BUFFER_SIZE,
             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
-            data_frame_budget: proto::DataFrameBudget::Auto,
             window_updates: crate::window_updates_default(),
             answer_malformed: crate::answer_malformed_default(),
             nginx: None,
@@ -1220,29 +1214,6 @@ impl Builder {
     /// clients are not held. Off by default.
     pub fn go_send_growth(&mut self, growth: u32) -> &mut Self {
         self.go_send_growth = Some(growth);
-        self
-    }
-
-    /// Sets a connection-level budget for limiting memory overhead from
-    /// received small DATA frames.
-    ///
-    /// HTTP/2 flow control accounts for DATA payload bytes, but not the
-    /// additional memory required to buffer each DATA frame. An excessive
-    /// number of small frames may therefore consume disproportionate memory.
-    ///
-    /// Small DATA frames consume this budget. The budget is restored when
-    /// buffered frames are consumed by the application, while sufficiently
-    /// large frames may also restore budget. Empty DATA frames are limited
-    /// separately and do not consume this budget.
-    ///
-    /// When this budget is exhausted, the connection is closed with
-    /// `ENHANCE_YOUR_CALM`.
-    ///
-    /// By default, the budget is half the target connection window, with a
-    /// minimum of 25,600 bytes. Changing the target window at runtime also
-    /// updates the permitted framing overhead.
-    pub fn data_frame_budget(&mut self, budget: usize) -> &mut Self {
-        self.data_frame_budget = proto::DataFrameBudget::Configured(budget);
         self
     }
 
@@ -1725,7 +1696,6 @@ where
                                 .builder
                                 .local_max_error_reset_streams,
                             settings: self.builder.settings.clone(),
-                            data_frame_budget: self.builder.data_frame_budget,
                             window_updates: self.builder.window_updates,
                             connection_window_on_receive: false,
                             receive_budget: self.builder.receive_budget.take(),

@@ -82,9 +82,6 @@ pub struct Config {
     /// When this gets exceeded, we issue GOAWAYs.
     pub local_max_error_reset_streams: Option<usize>,
 
-    /// Connection-level budget policy for DATA framing overhead.
-    pub(crate) data_frame_budget: DataFrameBudget,
-
     /// XRAY PATCH: when receive credit goes back.
     pub window_updates: crate::Refresh,
 

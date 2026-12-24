@@ -6,7 +6,7 @@ mod ping_pong;
 mod settings;
 mod streams;
 
-pub(crate) use self::connection::{Config, Connection, DataFrameBudget};
+pub(crate) use self::connection::{Config, Connection};
 pub use self::error::{Error, Initiator};
 pub(crate) use self::peer::{Dyn as DynPeer, Peer};
 pub(crate) use self::ping_pong::UserPings;
@@ -34,17 +34,14 @@ pub type WindowSize = u32;
 pub const MAX_WINDOW_SIZE: WindowSize = (1 << 31) - 1; // i32::MAX as u32
 pub const DEFAULT_REMOTE_RESET_STREAM_MAX: usize = 20;
 pub const DEFAULT_LOCAL_RESET_COUNT_MAX: usize = 1024;
-// Approximately the memory occupied by one buffered DATA event. Payloads
-// smaller than this consume more internal bookkeeping than useful data.
-pub const DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD: usize = 256;
-pub const DEFAULT_DATA_FRAME_BUDGET: usize = DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD * 100;
-pub const MAX_RECV_EMPTY_DATA_FRAMES: usize = 100;
-/// Small-frame overhead each open stream adds to the DATA frame budget: four
-/// buffered frames.
-pub const DATA_FRAME_BUDGET_PER_STREAM: usize = DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD * 4;
-/// Open streams counted for [`DATA_FRAME_BUDGET_PER_STREAM`]: a connection
-/// without MAX_CONCURRENT_STREAMS must not grow the budget without bound.
-pub const DATA_FRAME_BUDGET_STREAMS_MAX: usize = 1024;
+/// XRAY PATCH (section 11): a DATA frame shorter than this, about what its
+/// place in the receive queue takes, is joined to the unread one before it.
+pub const SMALL_DATA: usize = 256;
+/// XRAY PATCH (section 11): small DATA frames are joined up to this much.
+pub const JOINED_DATA: usize = 16 << 10;
+/// XRAY PATCH (section 11): what nginx lets a connection send past eight times
+/// its payload, in payload bytes.
+pub const EMPTY_DATA_ALLOWANCE: u64 = 1 << 20;
 // RFC 9113 suggests allowing at minimum 100 streams, it seems reasonable to
 // by default allow a portion of that to be remembered as reset for some time.
 pub const DEFAULT_RESET_STREAM_MAX: usize = 50;

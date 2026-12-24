@@ -18,9 +18,15 @@ use std::{fmt, io};
 
 /// XRAY PATCH (section 24): the weight on the wire, one less than its value.
 fn chrome_weight(headers: &HeaderMap) -> u8 {
-    let field = headers.get("priority").and_then(|value| value.to_str().ok());
+    let field = headers
+        .get("priority")
+        .and_then(|value| value.to_str().ok());
     let urgency = field
-        .and_then(|field| field.split(',').find_map(|part| part.trim().strip_prefix("u=")))
+        .and_then(|field| {
+            field
+                .split(',')
+                .find_map(|part| part.trim().strip_prefix("u="))
+        })
         .and_then(|urgency| urgency.parse().ok())
         .filter(|urgency| *urgency <= 7)
         .unwrap_or(DEFAULT_URGENCY);
@@ -160,7 +166,6 @@ where
         me.actions
             .recv
             .set_target_connection_window(size, &mut me.actions.task)?;
-        me.counts.set_target_connection_window_size(size);
         Ok(())
     }
 
@@ -564,7 +569,6 @@ impl Inner {
         };
         let _res = (self.actions.recv).set_target_connection_window(size, &mut self.actions.task);
         debug_assert!(_res.is_ok());
-        self.counts.set_target_connection_window_size(size);
     }
 
     fn new(peer: peer::Dyn, config: Config) -> Arc<Mutex<Self>> {
@@ -772,13 +776,12 @@ impl Inner {
             let is_end_stream = frame.is_end_stream();
             let payload_len = frame.payload().len();
             let mut res = actions.recv.recv_data(frame, stream);
-            // A stream can receive at most one final DATA frame, so it cannot
-            // be used to create unbounded framing overhead on that stream.
-            if res.is_ok() && !is_end_stream {
-                res = counts.record_data_frame(payload_len).map_err(|_| {
-                    tracing::debug!("too many small DATA frames");
-                    Error::library_go_away_data(Reason::ENHANCE_YOUR_CALM, "too_many_data_frames")
-                });
+            if res.is_ok() && !is_end_stream && !counts.takes_data_frame(payload_len, sz) {
+                tracing::debug!("too many empty DATA frames");
+                res = Err(Error::library_go_away_data(
+                    Reason::ENHANCE_YOUR_CALM,
+                    "too_many_data_frames",
+                ));
             }
 
             // Any stream error after receiving a DATA frame means
@@ -1701,12 +1704,7 @@ impl OpaqueStreamRef {
             .recv
             .poll_data(cx, &mut stream, &mut me.actions.task)
             .map(|result| match result {
-                Some(Ok(data)) => {
-                    if data.is_budgeted {
-                        me.counts.release_data_frame(data.payload.len());
-                    }
-                    Some(Ok(data.payload))
-                }
+                Some(Ok(data)) => Some(Ok(data.into_bytes())),
                 Some(Err(err)) => Some(Err(err)),
                 None => None,
             })
@@ -1776,7 +1774,7 @@ impl OpaqueStreamRef {
         stream.is_recv = false;
         me.actions
             .recv
-            .clear_recv_buffer(&mut stream, &mut me.actions.task, &mut me.counts);
+            .clear_recv_buffer(&mut stream, &mut me.actions.task);
     }
 
     pub fn stream_id(&self) -> StreamId {
@@ -1871,7 +1869,7 @@ fn drop_stream_ref(inner: &Mutex<Inner>, key: store::Key) {
             // it anymore.
             actions
                 .recv
-                .release_closed_capacity(stream, &mut actions.task, counts);
+                .release_closed_capacity(stream, &mut actions.task);
 
             // We won't be able to reach our push promises anymore
             let mut ppp = stream.pending_push_promises.take();

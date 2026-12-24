@@ -4,6 +4,7 @@ use crate::codec::UserError;
 use crate::frame::{PushPromiseHeaderError, Reason, DEFAULT_INITIAL_WINDOW_SIZE};
 use crate::proto;
 
+use bytes::BytesMut;
 use http::{HeaderMap, Request, Response};
 
 use std::cmp::Ordering;
@@ -109,9 +110,44 @@ pub(super) enum Event {
 }
 
 #[derive(Debug)]
-pub(super) struct DataEvent {
-    pub(super) payload: Bytes,
-    pub(super) is_budgeted: bool,
+pub(super) enum DataEvent {
+    Frame(Bytes),
+    /// XRAY PATCH (section 11): small frames, copied.
+    Joined(BytesMut),
+}
+
+impl DataEvent {
+    fn len(&self) -> usize {
+        match self {
+            DataEvent::Frame(payload) => payload.len(),
+            DataEvent::Joined(payload) => payload.len(),
+        }
+    }
+
+    pub(super) fn into_bytes(self) -> Bytes {
+        match self {
+            DataEvent::Frame(payload) => payload,
+            DataEvent::Joined(payload) => payload.freeze(),
+        }
+    }
+
+    /// Whether the small `payload` is now part of this event.
+    fn join(&mut self, payload: &[u8]) -> bool {
+        match self {
+            DataEvent::Joined(joined) if joined.len() < JOINED_DATA => {
+                joined.extend_from_slice(payload);
+                true
+            }
+            DataEvent::Frame(first) if first.len() < SMALL_DATA => {
+                let mut joined = BytesMut::with_capacity(SMALL_DATA * 2);
+                joined.extend_from_slice(first);
+                joined.extend_from_slice(payload);
+                *self = DataEvent::Joined(joined);
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -772,12 +808,7 @@ impl Recv {
     }
 
     /// Release any unclaimed capacity for a closed stream.
-    pub fn release_closed_capacity(
-        &mut self,
-        stream: &mut store::Ptr,
-        task: &mut Option<Waker>,
-        counts: &mut Counts,
-    ) {
+    pub fn release_closed_capacity(&mut self, stream: &mut store::Ptr, task: &mut Option<Waker>) {
         debug_assert_eq!(stream.ref_count, 0);
 
         if stream.in_flight_recv_data != 0 {
@@ -795,7 +826,7 @@ impl Recv {
             stream.in_flight_recv_data = 0;
         }
 
-        self.clear_recv_buffer(stream, task, counts);
+        self.clear_recv_buffer(stream, task);
     }
 
     /// Set the "target" connection window size.
@@ -1086,18 +1117,22 @@ impl Recv {
             return Ok(());
         }
 
-        let is_budgeted = !frame.is_end_stream();
         let mut payload = frame.into_payload();
-        if self.account.is_some() && stream.in_flight_recv_data > super::budget::COPIED_PAST {
-            payload = Bytes::copy_from_slice(&payload);
+        let is_small = payload.len() < SMALL_DATA;
+        let joined = is_small
+            && match stream.pending_recv.back_mut(&mut self.buffer) {
+                Some(Event::Data(last)) => last.join(&payload),
+                _ => false,
+            };
+        if !joined {
+            let is_behind = is_small && !stream.pending_recv.is_empty();
+            let is_far = stream.in_flight_recv_data > super::budget::COPIED_PAST;
+            if is_behind || (self.account.is_some() && is_far) {
+                payload = Bytes::copy_from_slice(&payload);
+            }
+            let event = Event::Data(DataEvent::Frame(payload));
+            stream.pending_recv.push_back(&mut self.buffer, event);
         }
-        let event = Event::Data(DataEvent {
-            payload,
-            is_budgeted,
-        });
-
-        // Push the frame onto the recv buffer
-        stream.pending_recv.push_back(&mut self.buffer, event);
         stream.notify_recv();
 
         Ok(())
@@ -1293,20 +1328,12 @@ impl Recv {
         stream.notify_push();
     }
 
-    pub(super) fn clear_recv_buffer(
-        &mut self,
-        stream: &mut Stream,
-        task: &mut Option<Waker>,
-        counts: &mut Counts,
-    ) {
+    pub(super) fn clear_recv_buffer(&mut self, stream: &mut Stream, task: &mut Option<Waker>) {
         let mut to_release: WindowSize = 0;
         while let Some(event) = stream.pending_recv.pop_front(&mut self.buffer) {
             if let Event::Data(data) = &event {
-                if data.is_budgeted {
-                    counts.release_data_frame(data.payload.len());
-                }
                 to_release = to_release
-                    .saturating_add(data.payload.len() as WindowSize)
+                    .saturating_add(data.len() as WindowSize)
                     .min(stream.in_flight_recv_data);
             }
         }
@@ -1671,7 +1698,6 @@ mod tests {
             remote_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             remote_max_initiated: None,
             local_max_error_reset_streams: None,
-            data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
             window_updates: crate::Refresh::Half,
             connection_window_on_receive: false,
             receive_budget: None,
@@ -1693,10 +1719,7 @@ mod tests {
         for _ in 0..FRAME_COUNT {
             stream.pending_recv.push_back(
                 &mut recv.buffer,
-                Event::Data(DataEvent {
-                    payload: data.clone(),
-                    is_budgeted: true,
-                }),
+                Event::Data(DataEvent::Frame(data.clone())),
             );
         }
         stream.in_flight_recv_data = DEFAULT_INITIAL_WINDOW_SIZE;
@@ -1704,8 +1727,7 @@ mod tests {
         recv.unread = DEFAULT_INITIAL_WINDOW_SIZE as u64;
         recv.in_flight_data = DEFAULT_INITIAL_WINDOW_SIZE;
 
-        let mut counts = Counts::new(peer::Dyn::Server, &config);
-        recv.clear_recv_buffer(&mut stream, &mut None, &mut counts);
+        recv.clear_recv_buffer(&mut stream, &mut None);
 
         assert!(stream.pending_recv.is_empty());
         assert_eq!(stream.in_flight_recv_data, 0);

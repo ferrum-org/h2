@@ -1,43 +1,6 @@
 use super::*;
 
 #[derive(Debug)]
-struct Budget {
-    spent: usize,
-    max: usize,
-}
-
-#[derive(Debug)]
-pub(super) struct BudgetExhausted;
-
-impl Budget {
-    fn new(max: usize) -> Self {
-        Budget { spent: 0, max }
-    }
-
-    fn consume(&mut self, amount: usize, extra: usize) -> Result<(), BudgetExhausted> {
-        let spent = self.spent.checked_add(amount).ok_or(BudgetExhausted)?;
-        if spent > self.max.saturating_add(extra) {
-            return Err(BudgetExhausted);
-        }
-        self.spent = spent;
-        Ok(())
-    }
-
-    fn replenish(&mut self, amount: usize) {
-        self.spent = self.spent.saturating_sub(amount);
-    }
-
-    fn set_max(&mut self, max: usize) {
-        self.max = max;
-    }
-
-    #[cfg(test)]
-    fn available(&self) -> usize {
-        self.max.saturating_sub(self.spent)
-    }
-}
-
-#[derive(Debug)]
 pub(super) struct Counts {
     /// Acting as a client or server. This allows us to track which values to
     /// inc / dec.
@@ -77,15 +40,12 @@ pub(super) struct Counts {
     /// lifetime of the connection.
     num_local_error_reset_streams: usize,
 
-    /// connection-level budget for DATA framing overhead.
-    data_frame_budget: Budget,
+    /// XRAY PATCH (section 11): bytes on the wire of the empty, non-final DATA
+    /// frames this connection received.
+    recv_empty_data: u64,
 
-    /// Whether the DATA frame budget follows the target connection window.
-    data_frame_budget_is_auto: bool,
-
-    /// Number of empty, non-final DATA frames received over the lifetime of
-    /// the connection.
-    num_recv_empty_data_frames: usize,
+    /// XRAY PATCH (section 11): DATA payload this connection received.
+    recv_payload: u64,
 }
 
 impl Counts {
@@ -103,53 +63,20 @@ impl Counts {
             num_remote_reset_streams: 0,
             max_local_error_reset_streams: config.local_max_error_reset_streams,
             num_local_error_reset_streams: 0,
-            data_frame_budget: Budget::new(config.data_frame_budget.resolve(None)),
-            data_frame_budget_is_auto: config.data_frame_budget.is_auto(),
-            num_recv_empty_data_frames: 0,
+            recv_empty_data: 0,
+            recv_payload: 0,
         }
     }
 
-    pub fn set_target_connection_window_size(&mut self, size: WindowSize) {
-        if self.data_frame_budget_is_auto {
-            self.data_frame_budget
-                .set_max(DataFrameBudget::Auto.resolve(Some(size)));
+    /// XRAY PATCH (section 11): counts a DATA frame that does not end its
+    /// stream. False once the empty ones are a flood, by nginx's measure.
+    pub fn takes_data_frame(&mut self, payload_len: usize, flow_len: usize) -> bool {
+        self.recv_payload += payload_len as u64;
+        if payload_len != 0 {
+            return true;
         }
-    }
-
-    /// Records the framing overhead of a DATA frame.
-    pub fn record_data_frame(&mut self, payload_len: usize) -> Result<(), BudgetExhausted> {
-        if payload_len == 0 {
-            self.num_recv_empty_data_frames = self
-                .num_recv_empty_data_frames
-                .checked_add(1)
-                .ok_or(BudgetExhausted)?;
-            if self.num_recv_empty_data_frames > MAX_RECV_EMPTY_DATA_FRAMES {
-                return Err(BudgetExhausted);
-            }
-            Ok(())
-        } else if payload_len < DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD {
-            // Each open stream may hold a few small frames on top: a client
-            // opening many streams at once sends small first messages on
-            // each, which wait in h2 until the application accepts them.
-            let streams = self.num_send_streams + self.num_recv_streams;
-            self.data_frame_budget.consume(
-                DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD - payload_len,
-                streams.min(DATA_FRAME_BUDGET_STREAMS_MAX) * DATA_FRAME_BUDGET_PER_STREAM,
-            )
-        } else {
-            self.data_frame_budget
-                .replenish(payload_len - DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD);
-            Ok(())
-        }
-    }
-
-    /// Releases the framing overhead of a DATA frame that is no longer
-    /// buffered internally.
-    pub fn release_data_frame(&mut self, payload_len: usize) {
-        if payload_len != 0 && payload_len < DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD {
-            self.data_frame_budget
-                .replenish(DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD - payload_len);
-        }
+        self.recv_empty_data += (crate::frame::HEADER_LEN + flow_len) as u64;
+        self.recv_empty_data / 8 <= self.recv_payload + EMPTY_DATA_ALLOWANCE
     }
 
     /// Returns true when the next opened stream will reach capacity of outbound streams
@@ -405,7 +332,6 @@ mod tests {
             remote_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             remote_max_initiated: None,
             local_max_error_reset_streams: None,
-            data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
             window_updates: crate::Refresh::Half,
             connection_window_on_receive: false,
             receive_budget: None,
@@ -423,177 +349,16 @@ mod tests {
     }
 
     #[test]
-    fn budget_is_bounded() {
-        let mut budget = Budget::new(10);
-
-        budget.consume(4, 0).unwrap();
-        budget.replenish(20);
-        assert_eq!(budget.available(), 10);
-    }
-
-    #[test]
-    fn budget_reports_exhaustion_without_underflowing() {
-        let mut budget = Budget::new(10);
-
-        budget.consume(10, 0).unwrap();
-        assert!(budget.consume(1, 0).is_err());
-        assert_eq!(budget.available(), 0);
-    }
-
-    #[test]
-    fn open_streams_may_each_buffer_small_first_messages() {
-        // 1-byte frames `counts` takes with `streams` open.
-        fn flood(counts: &mut Counts, streams: usize) -> usize {
-            counts.num_recv_streams = streams;
-            let mut flood = 0;
-            while counts.record_data_frame(1).is_ok() {
-                flood += 1;
+    fn empty_data_frames_are_a_flood_where_nginx_says_so() {
+        for (payload, padding) in [(1, 0), (1 << 20, 0), (1, 256)] {
+            let mut counts = counts();
+            assert!(counts.takes_data_frame(payload, payload));
+            let allowed = 8 * (payload as u64 + EMPTY_DATA_ALLOWANCE + 1);
+            let frames = (allowed - 1) / (crate::frame::HEADER_LEN + padding) as u64;
+            for _ in 0..frames {
+                assert!(counts.takes_data_frame(0, padding));
             }
-            // Dropping `Counts` asserts no stream is left open.
-            counts.num_recv_streams = 0;
-            flood
+            assert!(!counts.takes_data_frame(0, padding));
         }
-        // A Go client opening 200 gRPC streams at once sends a 33- and an
-        // 8-byte message on each before the server reads any of them.
-        let mut counts = counts();
-        counts.num_recv_streams = 200;
-        for _ in 0..200 {
-            counts.record_data_frame(33).unwrap();
-            counts.record_data_frame(8).unwrap();
-        }
-        // A flood on few streams still ends at the connection's budget.
-        assert_eq!(flood(&mut counts, 1), 0);
-        assert_eq!(
-            flood(&mut self::counts(), 1),
-            (DEFAULT_DATA_FRAME_BUDGET + DATA_FRAME_BUDGET_PER_STREAM) / 255
-        );
-        // 10k open streams add no more than the cap's worth.
-        assert_eq!(
-            flood(&mut self::counts(), 10_000),
-            (DEFAULT_DATA_FRAME_BUDGET
-                + DATA_FRAME_BUDGET_STREAMS_MAX * DATA_FRAME_BUDGET_PER_STREAM)
-                / 255
-        );
-    }
-
-    #[test]
-    fn resizing_budget_preserves_outstanding_charges() {
-        let mut budget = Budget::new(100);
-        budget.consume(60, 0).unwrap();
-
-        budget.set_max(200);
-        assert_eq!(budget.available(), 140);
-
-        budget.set_max(40);
-        assert_eq!(budget.available(), 0);
-        assert!(budget.consume(1, 0).is_err());
-
-        budget.replenish(30);
-        assert_eq!(budget.available(), 10);
-    }
-
-    #[test]
-    fn resizing_auto_budget_preserves_per_stream_allowance_and_charges() {
-        let mut counts = Counts::new(
-            peer::Dyn::Server,
-            &Config {
-                data_frame_budget: DataFrameBudget::Auto,
-                ..counts_config()
-            },
-        );
-        counts.num_recv_streams = 200;
-        for _ in 0..200 {
-            counts.record_data_frame(33).unwrap();
-            counts.record_data_frame(8).unwrap();
-        }
-        let spent = counts.data_frame_budget.spent;
-        assert!(spent > counts.data_frame_budget.max);
-
-        counts.set_target_connection_window_size(1024 * 1024);
-        assert_eq!(counts.data_frame_budget.spent, spent);
-        assert_eq!(counts.data_frame_budget.max, 512 * 1024);
-
-        counts.set_target_connection_window_size(DEFAULT_INITIAL_WINDOW_SIZE);
-        counts.record_data_frame(1).unwrap();
-        // Removing streams removes the allowance, but never their charges.
-        counts.num_recv_streams = 0;
-        assert!(counts.record_data_frame(1).is_err());
-        counts.release_data_frame(1);
-        assert_eq!(counts.data_frame_budget.spent, spent);
-    }
-
-    #[test]
-    fn auto_budget_tracks_target_window_and_configured_budget_does_not() {
-        let mut auto = Counts::new(
-            peer::Dyn::Server,
-            &Config {
-                data_frame_budget: DataFrameBudget::Auto,
-                ..counts_config()
-            },
-        );
-        auto.set_target_connection_window_size(1024 * 1024);
-        assert_eq!(auto.data_frame_budget.max, 512 * 1024);
-        for _ in 0..1_000 {
-            auto.record_data_frame(171).unwrap();
-        }
-
-        let mut configured = Counts::new(
-            peer::Dyn::Server,
-            &Config {
-                data_frame_budget: DataFrameBudget::Configured(123),
-                ..counts_config()
-            },
-        );
-        configured.set_target_connection_window_size(1024 * 1024);
-        assert_eq!(configured.data_frame_budget.max, 123);
-    }
-
-    #[test]
-    fn good_sized_data_frames_do_not_exhaust_budget() {
-        let mut counts = counts();
-
-        for _ in 0..1_000_000 {
-            counts
-                .record_data_frame(DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD)
-                .unwrap();
-        }
-    }
-
-    #[test]
-    fn consumed_small_data_frames_do_not_exhaust_budget() {
-        let mut counts = counts();
-
-        for _ in 0..1_000_000 {
-            counts.record_data_frame(1).unwrap();
-            counts.release_data_frame(1);
-        }
-    }
-
-    #[test]
-    fn empty_data_frames_do_not_consume_data_frame_budget() {
-        let mut counts = counts();
-        counts.data_frame_budget = Budget::new(0);
-
-        for _ in 0..MAX_RECV_EMPTY_DATA_FRAMES {
-            counts.record_data_frame(0).unwrap();
-        }
-
-        // Empty frames have their own limit, while a non-empty small frame
-        // still consumes the independently configured DATA frame budget.
-        assert!(counts.record_data_frame(0).is_err());
-        assert!(counts.record_data_frame(1).is_err());
-    }
-
-    #[test]
-    fn large_data_frames_do_not_replenish_empty_data_frame_limit() {
-        let mut counts = counts();
-
-        for _ in 0..MAX_RECV_EMPTY_DATA_FRAMES {
-            counts.record_data_frame(0).unwrap();
-            counts
-                .record_data_frame(DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD * 2)
-                .unwrap();
-        }
-        assert!(counts.record_data_frame(0).is_err());
     }
 }

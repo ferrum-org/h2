@@ -220,26 +220,40 @@ does the same, so it must tell its probes apart and drop a lost one.
   `buffered_window_updates_all_count_and_a_zero_one_still_fails` (workspace),
   `codec::framed_read::window_update_tests` (this crate).
 
-## 11. DATA frame budget grows with open streams
+## 11. Small DATA is joined, not counted
 
-- `proto/streams/counts.rs` (`Budget`, `record_data_frame`), `proto/mod.rs`
-  (`DATA_FRAME_BUDGET_PER_STREAM`): upstream's budget for buffered small
-  (< 256 B) DATA frames is per connection (half the connection window, at
-  least 100 frames), and running out sends GOAWAY ENHANCE_YOUR_CALM
-  `too_many_data_frames`. Each open stream now adds four frames to it.
-- Why: a Go client opening ~100 gRPC streams at once sends a 33- and an
-  8-byte message on each, which wait in h2 until the server accepts the
-  streams; that tripped the budget and killed every stream on the
-  connection (4 of 9 runs of 200 bursting streams). Go has no such limit.
-  At most 1024 open streams count (`DATA_FRAME_BUDGET_STREAMS_MAX`), so a
-  connection without MAX_CONCURRENT_STREAMS (the gRPC server) cannot grow
-  the budget without bound. A flood on few streams is bounded as before. Tests:
-  `a_burst_of_small_first_messages_on_new_streams_is_not_a_flood` (workspace),
-  `proto::streams::counts::tests::open_streams_may_each_buffer_small_first_messages`
-  (this crate). The upstream automatic budget also follows runtime
-  connection-window changes. `resizing_auto_budget_preserves_per_stream_allowance_and_charges`
-  checks that resizing keeps both our stream allowance and upstream's
-  outstanding-charge accounting.
+- `proto/streams/recv.rs` (`DataEvent`, `recv_data`), `proto/streams/buffer.rs`
+  (`back_mut`), `proto/streams/counts.rs` (`takes_data_frame`), `proto/mod.rs`
+  (`SMALL_DATA`, `JOINED_DATA`, `EMPTY_DATA_ALLOWANCE`).
+- Upstream counts what small (< 256 B) unread DATA frames take beside their
+  payload, half the connection window per connection, and ends the connection
+  with GOAWAY ENHANCE_YOUR_CALM `too_many_data_frames` past it. That budget,
+  its builder method `data_frame_budget` and our four frames per stream are
+  gone.
+- Why: with a 64 KiB window it is 128 one-byte messages on one stream whose
+  reader is late, and every stream of the connection dies. Frames for a
+  stream already reset or dropped were charged too and, never queued, never
+  given back, so a long-lived connection ran out of it bit by bit.
+- A small frame that finds an unread DATA event before it in its stream's
+  queue is copied into it, up to 16 KiB an event, so what a stream holds
+  stays in proportion to its window whatever the frames' size: at worst
+  (1-byte and 256-byte frames in turn) an event and a copy per 257 bytes. The
+  reader gets the same bytes in fewer pieces. A frame that finds the queue
+  empty, a stream that is read, is handed on as before, without a copy.
+- Empty DATA frames without END_STREAM carry nothing and are never queued.
+  Upstream allows 100 in a connection's life. Here they are a flood by nginx's
+  rule (`ngx_http_v2_read_handler`): their bytes on the wire, header and
+  padding, past eight times 1 MiB plus the payload received. nginx counts all
+  frames so; x/net and grpc-go have no limit on DATA frames, small or empty.
+- Tests: `small_data_nobody_reads_yet_stops_no_stream`,
+  `small_data_for_a_dropped_stream_stops_no_other` (h2-tests),
+  `empty_data_frames_are_a_flood_where_nginx_says_so` (this crate),
+  `client_decrease_initial_window_size` and `send_headers_recv_data_single_frame`
+  (h2-tests) read two small frames as one; upstream's three
+  `too_many_*_data_frames_sends_goaway` are gone,
+  `a_burst_of_small_first_messages_on_new_streams_is_not_a_flood`,
+  `small_messages_nobody_reads_yet_end_no_connection` and `h2_abuse_is_refused`
+  (workspace).
 
 ## 12. Request pseudo-header order
 
