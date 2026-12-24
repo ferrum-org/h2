@@ -762,17 +762,18 @@ where
     /// XRAY PATCH (section 33): whoever accepts, or holds a stream the peer
     /// has reset, goes first; the latter for a while only.
     fn poll_users(&mut self, cx: &mut Context) -> Poll<()> {
-        if self.streams.is_accept_behind(cx) {
-            return Poll::Pending;
-        }
-        if self.streams.is_cancelled_behind(cx) {
-            let wait = || Box::pin(tokio::time::sleep(super::HELD_CANCELLED_WAIT));
-            ready!(self
-                .cancelled_wait
-                .get_or_insert_with(wait)
-                .as_mut()
-                .poll(cx));
-            self.streams.forgive_cancelled();
+        match self.streams.behind(cx) {
+            Some(streams::Behind::Accept) => return Poll::Pending,
+            Some(streams::Behind::Cancelled) => {
+                let wait = || Box::pin(tokio::time::sleep(super::HELD_CANCELLED_WAIT));
+                ready!(self
+                    .cancelled_wait
+                    .get_or_insert_with(wait)
+                    .as_mut()
+                    .poll(cx));
+                self.streams.forgive_cancelled();
+            }
+            None => {}
         }
         self.cancelled_wait = None;
         Poll::Ready(())

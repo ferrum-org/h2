@@ -702,8 +702,16 @@ does the same, so it must tell its probes apart and drop a lost one.
   as in a browser. No stream is reset for it, and frames are always read.
 - A stream is charged its growth or its unread bytes, whichever is more, so the credit it was given and the data that came for it are not
   counted twice.
-- DATA behind 64 KiB of unread is copied into a buffer of its size: a frame
-  left in the read buffer keeps 3 to 4 bytes of heap for each of its own.
+- Unread DATA stays in the read buffer it came in while its stream pays for
+  that (`Loan::pays_for`): each such frame counts as the read buffer it may
+  keep alone (64 KiB, or its own size again when it is longer), beside the
+  unread bytes, against what the stream is charged and 256 KiB more. Past that all of them are copied into buffers of their size
+  (`Recv::copy_unpaid`), at once, so a byte is copied once at most and the
+  walk goes only over frames that came since the last one. The same is weighed
+  when the receive half ends and the growth goes back. So a stream's heap is
+  never over its charge by more than 256 KiB, and an upload that is read as it
+  comes is not copied at all. Copying all behind 64 KiB of unread cost a
+  busy upload one more copy of every byte, some 6% of a server's cycles.
 - `server::Connection::hold_new_streams_past(unread)` (off by default) bounds
   a client that opens a stream per piece of an upload nobody reads: each piece
   fits the initial window, so stream windows alone stop nothing, and holding
@@ -764,7 +772,7 @@ does the same, so it must tell its probes apart and drop a lost one.
 
 ## 33. A burst of cancelled requests waits, it does not end the connection
 
-- `proto/connection.rs` (`poll_users`), `proto/streams/streams.rs` (`is_accept_behind`),
+- `proto/connection.rs` (`poll_users`), `proto/streams/streams.rs` (`behind`),
   `proto/streams/recv.rs` (`accept_waiting`), `proto/streams/counts.rs`
   (`hold_cancelled`, `forgive_cancelled`).
 - A server reads no further while more than `max_pending_accept_reset_streams`

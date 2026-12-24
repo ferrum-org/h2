@@ -110,6 +110,11 @@ pub(super) struct Stream {
     /// this stream's window; negative when raising it again gave too much.
     pub taken_back: i64,
 
+    /// XRAY PATCH (section 31): how many read buffers of 64 KiB the unread
+    /// frames left in them may keep, all of those from `in_place_from` on.
+    pub in_place: usize,
+    pub in_place_from: usize,
+
     /// XRAY PATCH (§18): window above the initial one, borrowed from the pool.
     pub recv_growth: WindowSize,
 
@@ -220,6 +225,8 @@ impl Stream {
             loan: Loan::default(),
             conn_owed: 0,
             taken_back: 0,
+            in_place: 0,
+            in_place_from: 0,
             recv_growth: 0,
             next_window_update: None,
             is_pending_window_update: false,
@@ -437,6 +444,10 @@ impl Stream {
         if !self.is_recv || !self.state.is_recv_streaming() {
             self.loan.close(self.in_flight_recv_data - self.conn_owed);
         }
+    }
+
+    pub(super) fn pays_for_in_place(&self) -> bool {
+        self.loan.pays_for(self.in_flight_recv_data, self.in_place)
     }
 
     /// Set the stream's state to `Closed` with the given reason and initiator.

@@ -1,4 +1,5 @@
 use super::budget::Account;
+use super::budget::READ_BUFFER;
 use super::*;
 use crate::codec::UserError;
 use crate::frame::{PushPromiseHeaderError, Reason, DEFAULT_INITIAL_WINDOW_SIZE};
@@ -117,6 +118,8 @@ pub(super) enum Event {
 #[derive(Debug)]
 pub(super) enum DataEvent {
     Frame(Bytes),
+    /// XRAY PATCH (section 31): left in the read buffer.
+    InPlace(Bytes),
     /// XRAY PATCH (section 11): small frames, copied.
     Joined(BytesMut),
 }
@@ -124,14 +127,28 @@ pub(super) enum DataEvent {
 impl DataEvent {
     fn len(&self) -> usize {
         match self {
-            DataEvent::Frame(payload) => payload.len(),
+            DataEvent::Frame(payload) | DataEvent::InPlace(payload) => payload.len(),
             DataEvent::Joined(payload) => payload.len(),
+        }
+    }
+
+    /// How many times 64 KiB the read buffers it may keep alone hold.
+    fn buffers(&self) -> usize {
+        match self {
+            DataEvent::InPlace(payload) => payload.len().div_ceil(READ_BUFFER),
+            _ => 0,
+        }
+    }
+
+    fn copy(&mut self) {
+        if let DataEvent::InPlace(payload) = self {
+            *self = DataEvent::Frame(Bytes::copy_from_slice(payload));
         }
     }
 
     pub(super) fn into_bytes(self) -> Bytes {
         match self {
-            DataEvent::Frame(payload) => payload,
+            DataEvent::Frame(payload) | DataEvent::InPlace(payload) => payload,
             DataEvent::Joined(payload) => payload.freeze(),
         }
     }
@@ -144,7 +161,7 @@ impl DataEvent {
                 joined.extend_from_slice(payload);
                 true
             }
-            DataEvent::Frame(first) if first.len() < SMALL_DATA => {
+            DataEvent::Frame(first) | DataEvent::InPlace(first) if first.len() < SMALL_DATA => {
                 let mut joined = BytesMut::with_capacity(SMALL_DATA * 2);
                 joined.extend_from_slice(first);
                 joined.extend_from_slice(payload);
@@ -579,6 +596,7 @@ impl Recv {
         // Transition the state
         stream.state.recv_close()?;
         stream.settle();
+        self.copy_unpaid(stream);
 
         if stream.ensure_content_length_zero().is_err() {
             proto_err!(stream: "recv_trailers: content-length is not zero; stream={:?};",  stream.id);
@@ -1127,22 +1145,46 @@ impl Recv {
             return Ok(());
         }
 
-        let mut payload = frame.into_payload();
-        let joined = payload.len() < SMALL_DATA
-            && match stream.pending_recv.back_mut(&mut self.buffer) {
-                Some(Event::Data(last)) => last.join(&payload),
-                _ => false,
-            };
-        if !joined {
-            if self.account.is_some() && stream.in_flight_recv_data > super::budget::COPIED_PAST {
-                payload = Bytes::copy_from_slice(&payload);
-            }
-            let event = Event::Data(DataEvent::Frame(payload));
-            stream.pending_recv.push_back(&mut self.buffer, event);
-        }
+        self.queue_data(frame.into_payload(), stream);
+        self.copy_unpaid(stream);
         stream.notify_recv();
 
         Ok(())
+    }
+
+    fn queue_data(&mut self, payload: Bytes, stream: &mut Stream) {
+        if payload.len() < SMALL_DATA {
+            if let Some(Event::Data(last)) = stream.pending_recv.back_mut(&mut self.buffer) {
+                let buffers = last.buffers();
+                if last.join(&payload) {
+                    stream.in_place -= buffers - last.buffers();
+                    return;
+                }
+            }
+        }
+        let data = match self.account {
+            Some(_) => DataEvent::InPlace(payload),
+            None => DataEvent::Frame(payload),
+        };
+        let buffers = data.buffers();
+        let key = (stream.pending_recv).push_back(&mut self.buffer, Event::Data(data));
+        if stream.in_place == 0 {
+            stream.in_place_from = key;
+        }
+        stream.in_place += buffers;
+    }
+
+    /// XRAY PATCH (section 31).
+    pub fn copy_unpaid(&mut self, stream: &mut Stream) {
+        if stream.pays_for_in_place() {
+            return;
+        }
+        buffer::Deque::for_each_from(&mut self.buffer, stream.in_place_from, |event| {
+            if let Event::Data(data) = event {
+                data.copy();
+            }
+        });
+        stream.in_place = 0;
     }
 
     pub fn ignore_data(&mut self, sz: WindowSize) -> Result<(), Error> {
@@ -1268,6 +1310,7 @@ impl Recv {
         // Notify the stream
         stream.state.recv_reset(frame, stream.is_pending_send);
         stream.settle();
+        self.copy_unpaid(stream);
 
         stream.notify_send();
         stream.notify_recv();
@@ -1279,6 +1322,7 @@ impl Recv {
         // Receive an error
         stream.state.handle_error(err);
         stream.settle();
+        self.copy_unpaid(stream);
 
         // If a receiver is waiting, notify it
         stream.notify_send();
@@ -1300,6 +1344,7 @@ impl Recv {
     pub fn recv_eof(&mut self, stream: &mut Stream) {
         stream.state.recv_eof();
         stream.settle();
+        self.copy_unpaid(stream);
         stream.notify_send();
         stream.notify_recv();
         stream.notify_push();
@@ -1314,6 +1359,7 @@ impl Recv {
                     .min(stream.in_flight_recv_data);
             }
         }
+        stream.in_place = 0;
         // XRAY PATCH (§18): the receiver is gone; later DATA is discarded.
         if let Some((pool, _)) = self.window_growth {
             pool.fetch_add(std::mem::take(&mut stream.recv_growth) as usize, Relaxed);
@@ -1601,8 +1647,15 @@ impl Recv {
             Self::give_back(stream)?;
             self.queue_window_update(stream, task);
         }
+        let popped = stream.pending_recv.head();
         match stream.pending_recv.pop_front(&mut self.buffer) {
-            Some(Event::Data(data)) => Poll::Ready(Some(Ok(data))),
+            Some(Event::Data(data)) => {
+                stream.in_place -= data.buffers();
+                if popped == Some(stream.in_place_from) {
+                    stream.in_place_from = stream.pending_recv.head().unwrap_or_default();
+                }
+                Poll::Ready(Some(Ok(data)))
+            }
             Some(event) => {
                 // Frame is trailer
                 stream.pending_recv.push_front(&mut self.buffer, event);

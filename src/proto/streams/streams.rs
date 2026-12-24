@@ -66,6 +66,11 @@ pub(crate) struct DynStreams<'a, B> {
     peer: peer::Dyn,
 }
 
+pub(crate) enum Behind {
+    Accept,
+    Cancelled,
+}
+
 /// Outcome of receiving a frame that can open a stream.
 /// XRAY PATCH (section 24): what a page's `fetch()` is sent with (captured).
 const DEFAULT_URGENCY: u16 = 3;
@@ -216,26 +221,19 @@ where
         })
     }
 
-    /// XRAY PATCH (section 33): whether streams wait to be accepted. The task
-    /// is woken as one is.
-    pub fn is_accept_behind(&mut self, cx: &Context) -> bool {
+    /// XRAY PATCH (section 33): whom the connection waits for. The task is
+    /// woken as a stream is accepted or let go of.
+    pub fn behind(&mut self, cx: &Context) -> Option<Behind> {
         let mut me = self.inner.lock().unwrap();
-        let behind = me.actions.recv.is_accept_behind();
-        if behind {
-            me.actions.task = Some(cx.waker().clone());
-        }
-        behind
-    }
-
-    /// XRAY PATCH (section 33): whether users are behind letting go of the
-    /// streams the peer has reset. The task is woken as one does.
-    pub fn is_cancelled_behind(&mut self, cx: &Context) -> bool {
-        let mut me = self.inner.lock().unwrap();
-        let behind = me.counts.is_cancelled_behind();
-        if behind {
-            me.actions.task = Some(cx.waker().clone());
-        }
-        behind
+        let behind = if me.actions.recv.is_accept_behind() {
+            Behind::Accept
+        } else if me.counts.is_cancelled_behind() {
+            Behind::Cancelled
+        } else {
+            return None;
+        };
+        me.actions.task = Some(cx.waker().clone());
+        Some(behind)
     }
 
     /// XRAY PATCH (section 33).
@@ -1986,6 +1984,7 @@ impl Actions {
     ) {
         self.send
             .send_reset(reason, initiator, buffer, stream, counts, &mut self.task);
+        self.recv.copy_unpaid(stream);
         self.recv.enqueue_reset_expiration(stream, counts);
         // if a RecvStream is parked, ensure it's notified
         stream.notify_recv();

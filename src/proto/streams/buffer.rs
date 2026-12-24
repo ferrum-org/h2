@@ -44,7 +44,19 @@ impl Deque {
         self.indices.is_none()
     }
 
-    pub fn push_back<T>(&mut self, buf: &mut Buffer<T>, value: T) {
+    pub fn head(&self) -> Option<usize> {
+        Some(self.indices?.head)
+    }
+
+    pub fn for_each_from<T>(buf: &mut Buffer<T>, from: usize, mut f: impl FnMut(&mut T)) {
+        let mut at = Some(from);
+        while let Some(slot) = at.map(|key| &mut buf.slab[key]) {
+            f(&mut slot.value);
+            at = slot.next;
+        }
+    }
+
+    pub fn push_back<T>(&mut self, buf: &mut Buffer<T>, value: T) -> usize {
         let key = buf.slab.insert(Slot { value, next: None });
 
         match self.indices {
@@ -59,6 +71,7 @@ impl Deque {
                 });
             }
         }
+        key
     }
 
     pub fn push_front<T>(&mut self, buf: &mut Buffer<T>, value: T) {

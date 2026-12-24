@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 use tokio::time::Instant;
 
-pub(super) const COPIED_PAST: WindowSize = 64 << 10;
+pub(super) const READ_BUFFER: usize = 64 << 10;
+const UNPAID: usize = 4 * READ_BUFFER;
 const CONNECTIONS: usize = 16;
 const OWN: usize = 1 << 20;
 const READ_WITHIN: Duration = Duration::from_secs(1);
@@ -111,6 +112,11 @@ impl Loan {
 
     pub(super) fn growth(&self) -> WindowSize {
         self.growth
+    }
+
+    pub(super) fn pays_for(&self, unread: WindowSize, in_place: usize) -> bool {
+        let held = unread as usize + in_place * READ_BUFFER;
+        held <= self.counted.max(unread) as usize + UNPAID
     }
 
     pub(super) fn receive(&mut self, account: &Account, held: WindowSize) -> WindowSize {
