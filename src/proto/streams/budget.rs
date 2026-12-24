@@ -5,9 +5,12 @@ use std::sync::Arc;
 use tokio::time::Instant;
 
 pub(super) const COPIED_PAST: WindowSize = 64 << 10;
+pub(super) const WHOLE_FRAME: usize = 8 << 10;
 const CONNECTIONS: usize = 16;
 const OWN: usize = 1 << 20;
 const READ_WITHIN: Duration = Duration::from_secs(1);
+const FREELY: WindowSize = 1 << 20;
+const READ_IN_ROUND_TRIPS: u32 = 2;
 
 /// XRAY PATCH (section 31): memory for the DATA streams hold past their first
 /// 64 KiB, shared by the connections given it.
@@ -26,7 +29,7 @@ impl ReceiveBudget {
     }
 }
 
-/// XRAY PATCH (section 34): the use of a [`ReceiveBudget`] by a connection that
+/// XRAY PATCH (section 36): the use of a [`ReceiveBudget`] by a connection that
 /// is not HTTP/2's, under the same rules.
 #[derive(Debug)]
 pub struct ReceiveAccount(Account);
@@ -64,6 +67,7 @@ pub(super) struct Account {
     used: Arc<AtomicUsize>,
     own: Arc<AtomicUsize>,
     max: WindowSize,
+    round_trip: Option<Duration>,
 }
 
 impl Account {
@@ -73,6 +77,7 @@ impl Account {
             used: Default::default(),
             own: Default::default(),
             max: 0,
+            round_trip: None,
         }
     }
 
@@ -86,6 +91,10 @@ impl Account {
 
     fn own_left(&self) -> usize {
         OWN - self.own.load(SeqCst)
+    }
+
+    fn credit_took(&mut self, took: Duration) {
+        self.round_trip = Some(self.round_trip.map_or(took, |least| least.min(took)));
     }
 
     fn growth_of(&self, growth: usize) -> usize {
@@ -132,6 +141,14 @@ pub(super) struct Loan {
     earned: WindowSize,
     read: WindowSize,
     since: Option<Instant>,
+    credit: Option<Credit>,
+}
+
+/// The oldest WINDOW_UPDATE whose bytes did not come yet.
+#[derive(Debug)]
+struct Credit {
+    window_before: WindowSize,
+    sent_at: Instant,
 }
 
 impl Loan {
@@ -141,6 +158,29 @@ impl Loan {
 
     pub(super) fn growth(&self) -> WindowSize {
         self.growth
+    }
+
+    pub(super) fn credited(&mut self, window_before: WindowSize) {
+        self.credit.get_or_insert_with(|| Credit {
+            window_before,
+            sent_at: Instant::now(),
+        });
+    }
+
+    pub(super) fn resized(&mut self) {
+        self.credit = None;
+    }
+
+    pub(super) fn arrived(&mut self, account: &mut Account, bytes: WindowSize) {
+        let Some(credit) = &mut self.credit else {
+            return;
+        };
+        if bytes <= credit.window_before {
+            credit.window_before -= bytes;
+            return;
+        }
+        account.credit_took(credit.sent_at.elapsed());
+        self.credit = None;
     }
 
     pub(super) fn receive(&mut self, account: &Account, held: WindowSize) -> WindowSize {
@@ -160,7 +200,7 @@ impl Loan {
         read: WindowSize,
         held: WindowSize,
     ) -> WindowSize {
-        self.weigh(start, account.max, read);
+        self.weigh(start, account, read);
         let credit = self.resize(account, read);
         self.settle(held);
         credit
@@ -181,7 +221,8 @@ impl Loan {
         self.settle(held);
     }
 
-    fn weigh(&mut self, start: WindowSize, max: WindowSize, read: WindowSize) {
+    fn weigh(&mut self, start: WindowSize, account: &Account, read: WindowSize) {
+        let (max, round_trip) = (account.max, account.round_trip);
         let now = Instant::now();
         let since = *self.since.get_or_insert(now);
         let window = start + self.growth;
@@ -191,9 +232,13 @@ impl Loan {
             self.since = Some(now);
             self.read = 0;
         } else if self.read >= window {
-            let window = window.saturating_mul(2).min(max);
-            self.earned = self.earned.max(window.saturating_sub(start));
-            self.since = None;
+            let took = now.duration_since(since);
+            let short = |round_trip| took < round_trip * READ_IN_ROUND_TRIPS;
+            if window < FREELY || round_trip.is_some_and(short) {
+                let window = window.saturating_mul(2).min(max);
+                self.earned = self.earned.max(window.saturating_sub(start));
+            }
+            self.since = Some(now);
             self.read = 0;
         }
     }
@@ -222,6 +267,9 @@ impl Loan {
 
     fn settle(&mut self, held: WindowSize) {
         let counted = self.growth.max(held).min(self.counted);
+        if counted == self.counted {
+            return;
+        }
         if let Some(account) = &self.account {
             account.give((self.counted - counted) as usize);
         }

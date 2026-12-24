@@ -509,7 +509,8 @@ does the same, so it must tell its probes apart and drop a lost one.
     allowance (12 MiB) by a WINDOW_UPDATE that follows its HEADERS in
     the same write. It sends no MAX_HEADER_LIST_SIZE.
 - Here: the rule is weighed as a read releases credit, and credit found
-  due stays due until a WINDOW_UPDATE takes it. A target window raised on
+  due stays due until a WINDOW_UPDATE takes it. The clock is read only under
+  Chromium's rule, the one that has a time in it. A target window raised on
   purpose (the connection's at the start) is due under every rule.
   Firefox weighs its rule as DATA comes, counting what its consumer
   took, the frame that came included when the consumer keeps up; a read
@@ -692,7 +693,15 @@ does the same, so it must tell its probes apart and drop a lost one.
   more.
 - Growth is taken from the budget before its credit goes out, and only when
   the stream is read: a window read within 1 s doubles, up to the limit given
-  to `grow_receive_windows`. Growth goes as WINDOW_UPDATEs of that stream,
+  to `grow_receive_windows`; past 1 MiB it has to be read within 2 round
+  trips. A window larger than that adds no speed, only a queue: on a fast
+  link every stream went to 16 MiB, four of them outgrew the CPU cache and
+  each byte was read from memory once more (+40% cycles). The round trip is
+  the shortest time on the connection from a WINDOW_UPDATE to the first byte
+  past the window before it: never less than the real one, and close to it
+  while the queue is short. The acknowledgement of SETTINGS does not do: x/net
+  writes it behind its first megabytes. Nor does the socket's round trip,
+  which ends at a relay. Growth goes as WINDOW_UPDATEs of that stream,
   so no other stream gets it and no SETTINGS change.
 - One stream may grow by a quarter of what is left once the connection's own
   use is taken from the budget's free bytes. So connections that hold much
@@ -707,8 +716,11 @@ does the same, so it must tell its probes apart and drop a lost one.
   as in a browser. No stream is reset for it, and frames are always read.
 - A stream is charged its growth or its unread bytes, whichever is more, so the credit it was given and the data that came for it are not
   counted twice.
-- DATA behind 64 KiB of unread is copied into a buffer of its size: a frame
-  left in the read buffer keeps 3 to 4 bytes of heap for each of its own.
+- DATA behind 64 KiB of unread is copied into a buffer of its size when it
+  shares its read buffer: such a frame keeps 3 to 4 bytes of heap for each of
+  its own. A frame of 8 KiB and more has a buffer to itself (section 35) and
+  stays there, unless the connection reads into an arena (section 7,
+  `receive_buffer_idle_timeout`).
 - `server::Connection::hold_new_streams_past(unread)` (off by default) bounds
   a client that opens a stream per piece of an upload nobody reads: each piece
   fits the initial window, so stream windows alone stop nothing, and holding
@@ -769,7 +781,7 @@ does the same, so it must tell its probes apart and drop a lost one.
 
 ## 33. A burst of cancelled requests waits, it does not end the connection
 
-- `proto/connection.rs` (`poll_users`), `proto/streams/streams.rs` (`is_accept_behind`),
+- `proto/connection.rs` (`poll_users`), `proto/streams/streams.rs` (`behind`),
   `proto/streams/recv.rs` (`accept_waiting`), `proto/streams/counts.rs`
   (`hold_cancelled`, `forgive_cancelled`).
 - A server reads no further while more than `max_pending_accept_reset_streams`
@@ -797,11 +809,18 @@ does the same, so it must tell its probes apart and drop a lost one.
   `reset_tunnels_end_alone`, `tunnels_that_leave_end_no_neighbour` and
   `h2_abuse_is_refused` (workspace).
 
-## 34. The receive budget for connections that are not HTTP/2's
+## 34. A full send buffer opens a quarter at a time
 
-`proto/streams/budget.rs`: `ReceiveAccount` gives a `quinn` connection the same
-`ReceiveBudget` and the same shares as section 31's `Account`: ferrum's HTTP/3
-connections and its HTTP/2 ones take from one budget.
+- `proto/streams/stream.rs` (`capacity`).
+- Upstream gives a stream whatever room its send buffer (400 KiB) has, down to
+  a byte. A writer of 32 KiB messages fills it with twelve and a cut one, and
+  from then on each cut frees as little as it took: a fast upload over many
+  streams went out in DATA frames of 225 bytes, several times the frames and
+  the CPU, at a tenth of the speed.
+- Room under a quarter of the buffer counts as none. It cannot stall: the
+  buffered data is within the stream's window, so it leaves and frees more.
+  Room limited by the peer's window is given to the byte, as before.
+- Test: `a_full_send_buffer_opens_a_quarter_at_a_time`.
 
 ## Build manifest
 
@@ -812,3 +831,22 @@ The upstream `clear_recv_buffer_caps_capacity_before_overflow` unit test now
 unlinks/removes its synthetic stream after its assertions, so it also passes
 with `unstable` (which enables the store's leak assertion). No runtime
 cleanup assertion is weakened.
+
+## 35. A large DATA frame is read into a buffer of its size
+
+- `codec/framed_read.rs` (`prepare_read_buffer`): once a DATA frame past
+  8 KiB came, an empty read buffer is reserved for one more like it, up to
+  16 KiB and a frame head. It goes when nothing is left to read.
+- Why: tokio-util's buffer starts with 8192 bytes and a Go client's DATA frame
+  is 8201. Each frame came 9 bytes short, so the codec took a larger buffer
+  and moved the whole frame there: one copy of every byte, and the frame
+  still had a buffer to itself.
+- Not with an arena, and not for a connection whose last frame was anything
+  else: how many WINDOW_UPDATEs one read takes decides how a sender's streams
+  share the connection (`growth_tests`).
+
+## 36. The receive budget for connections that are not HTTP/2's
+
+`proto/streams/budget.rs`: `ReceiveAccount` gives a `quinn` connection the same
+`ReceiveBudget` and the same shares as section 31's `Account`: ferrum's HTTP/3
+connections and its HTTP/2 ones take from one budget.

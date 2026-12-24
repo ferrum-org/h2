@@ -2369,6 +2369,50 @@ async fn max_send_buffer_size_overflow() {
 }
 
 #[tokio::test]
+async fn a_full_send_buffer_opens_a_quarter_at_a_time() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(frames::headers(1).request("POST", "https://www.example.com/"))
+            .await;
+        srv.send_frame(frames::headers(1).response(200)).await;
+        srv.recv_frame(frames::data(1, &[0; 31][..])).await;
+        srv.recv_frame(frames::data(1, &[0; 40][..]).eos()).await;
+        srv.send_frame(frames::data(1, &[][..]).eos()).await;
+    };
+
+    let client = async move {
+        let (mut client, mut conn) = client::Builder::new()
+            .max_send_buffer_size(40)
+            .handshake::<_, Bytes>(io)
+            .await
+            .unwrap();
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("https://www.example.com/")
+            .body(())
+            .unwrap();
+        let (response, mut stream) = client.send_request(request, false).unwrap();
+        let _response = conn.drive(response).await.unwrap();
+
+        stream.reserve_capacity(71);
+        assert_eq!(stream.capacity(), 40);
+        stream.send_data([0; 31][..].into(), false).unwrap();
+        assert_eq!(stream.capacity(), 0, "9 bytes of 40 are free");
+
+        conn.drive(poll_fn(|cx| stream.poll_capacity(cx))).await;
+        assert_eq!(stream.capacity(), 40, "what was buffered has left");
+        stream.send_data([0; 40][..].into(), true).unwrap();
+        conn.await.unwrap();
+    };
+
+    join(srv, client).await;
+}
+
+#[tokio::test]
 async fn max_send_buffer_size_poll_capacity_wakes_task() {
     h2_support::trace_init!();
     let (io, mut srv) = mock::new();

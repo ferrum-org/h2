@@ -96,6 +96,8 @@ pub(super) struct Recv {
 
     pub(super) account: Option<Account>,
 
+    shares_read_buffer: bool,
+
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     stream_boost: WindowSize,
 
@@ -206,6 +208,7 @@ impl Recv {
             unread: 0,
             window_growth: None,
             account: config.receive_budget.clone().map(Account::new),
+            shares_read_buffer: config.shares_read_buffer,
             stream_boost: config.stream_boost,
             answer_malformed: config.answer_malformed,
         }
@@ -614,7 +617,7 @@ impl Recv {
         self.flow.check_due(
             self.window_updates,
             self.in_flight_data,
-            tokio::time::Instant::now(),
+            tokio::time::Instant::now,
         );
         self.check_short();
 
@@ -682,7 +685,7 @@ impl Recv {
         let in_flight = stream.in_flight_recv_data;
         stream
             .recv_flow
-            .check_due(self.window_updates, in_flight, tokio::time::Instant::now());
+            .check_due(self.window_updates, in_flight, tokio::time::Instant::now);
 
         // A closed receive half cannot use stream credit. In particular, the
         // application may drain buffered DATA after the driver handled EOF;
@@ -939,6 +942,7 @@ impl Recv {
                     tracing::trace!("decrementing all windows; dec={}", dec);
 
                     store.try_for_each(|mut stream| {
+                        stream.loan.resized();
                         stream
                             .recv_flow
                             .dec_recv_window(dec)
@@ -958,6 +962,7 @@ impl Recv {
                     let inc = target - old_sz;
                     tracing::trace!("incrementing all windows; inc={}", inc);
                     store.try_for_each(|mut stream| {
+                        stream.loan.resized();
                         // XXX: Shouldn't the peer have already noticed our
                         // overflow and sent us a GOAWAY?
                         stream
@@ -1089,9 +1094,10 @@ impl Recv {
         // Track the data as in-flight
         stream.in_flight_recv_data += sz;
         self.unread += sz as u64;
-        let owed = match &self.account {
+        let owed = match &mut self.account {
             Some(account) => {
                 let held = stream.in_flight_recv_data - stream.conn_owed;
+                stream.loan.arrived(account, sz);
                 stream.loan.receive(account, held)
             }
             None if self.connection_window_on_receive => 0,
@@ -1134,7 +1140,12 @@ impl Recv {
                 _ => false,
             };
         if !joined {
-            if self.account.is_some() && stream.in_flight_recv_data > super::budget::COPIED_PAST {
+            let shares_buffer =
+                self.shares_read_buffer || payload.len() < super::budget::WHOLE_FRAME;
+            if self.account.is_some()
+                && shares_buffer
+                && stream.in_flight_recv_data > super::budget::COPIED_PAST
+            {
                 payload = Bytes::copy_from_slice(&payload);
             }
             let event = Event::Data(DataEvent::Frame(payload));
@@ -1513,7 +1524,8 @@ impl Recv {
             self.flow
                 .inc_window(incr)
                 .expect("unexpected flow control state");
-            self.flow.credited(tokio::time::Instant::now());
+            self.flow
+                .credited(self.window_updates, tokio::time::Instant::now);
         }
 
         Ok(BufferStatus::Complete)
@@ -1568,12 +1580,19 @@ impl Recv {
                     dst.buffer(frame.into())
                         .expect("invalid WINDOW_UPDATE frame");
 
+                    if self.account.is_some() && self.init_window_sz == self.full_init_window_sz {
+                        let before = stream.recv_flow.window_size();
+                        stream.loan.credited(before);
+                    }
+
                     // Update flow control
                     stream
                         .recv_flow
                         .inc_window(incr)
                         .expect("unexpected flow control state");
-                    stream.recv_flow.credited(tokio::time::Instant::now());
+                    stream
+                        .recv_flow
+                        .credited(self.window_updates, tokio::time::Instant::now);
                 }
             })
         }
@@ -1681,6 +1700,7 @@ mod tests {
             window_updates: crate::Refresh::Half,
             connection_window_on_receive: false,
             receive_budget: None,
+            shares_read_buffer: false,
             stream_boost: 0,
             answer_malformed: false,
             browser: None,

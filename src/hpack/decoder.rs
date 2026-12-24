@@ -366,7 +366,8 @@ impl Decoder {
     /// nginx takes control bytes in a value, but NUL, CR and LF.
     fn printable(&self, value: Bytes) -> Bytes {
         let odd = |b: &u8| *b == 0x7f || *b < 0x20 && !matches!(b, 0 | b'\t' | b'\r' | b'\n');
-        if self.nginx.is_none() || !value.iter().any(odd) {
+        let control = |found, b: &u8| found | (*b < 0x20) | (*b == 0x7f);
+        if self.nginx.is_none() || !value.iter().fold(false, control) {
             return value;
         }
         (value.iter())

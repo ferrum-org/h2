@@ -213,6 +213,20 @@ async fn a_slow_site_keeps_the_window_it_started_with() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_window_past_the_round_trip_grows_no_more() {
+    let (client, server) = link(ROUND_TRIP / 25);
+    let budget = ReceiveBudget::new(256 * MIB);
+    let mut streams = listen(server, &budget);
+    let sender = dial(client, None).await;
+    let _responses = uploads(&sender, 1, 128 * MIB).await;
+    let (request, _respond) = next(&mut streams).await;
+    let mut body = request.into_body();
+    read(&mut body, 128 * MIB).await;
+    let grown = 256 * MIB - budget.free();
+    assert!(grown <= MIB, "{grown}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_reader_that_slowed_down_gives_its_growth_back() {
     let (client, server) = link(ROUND_TRIP);
     let budget = ReceiveBudget::new(256 * MIB);
@@ -233,7 +247,7 @@ async fn a_reader_that_slowed_down_gives_its_growth_back() {
 #[tokio::test(start_paused = true)]
 async fn a_stream_cut_off_holds_only_what_is_not_read() {
     for cut in ["client reset", "server reset", "lost connection"] {
-        let (client, server) = link(ROUND_TRIP);
+        let (client, server) = link(4 * ROUND_TRIP);
         let budget = ReceiveBudget::new(256 * MIB);
         let mut streams = listen(server, &budget);
         let (sender, connection) = client::handshake(client).await.unwrap();
@@ -276,7 +290,7 @@ async fn growth_goes_back_when_its_stream_can_use_it_no_more() {
         "dropped body",
     ] {
         let (client, mut near) = tokio::io::duplex(16 * KIB);
-        let (mut far, server) = link(ROUND_TRIP);
+        let (mut far, server) = link(4 * ROUND_TRIP);
         let (break_off, broken) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
             tokio::select! {

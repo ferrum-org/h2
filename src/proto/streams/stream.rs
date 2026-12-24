@@ -309,11 +309,18 @@ impl Stream {
     }
 
     /// Current available stream send capacity
+    ///
+    /// XRAY PATCH (section 34): none while less than a quarter of the send
+    /// buffer is free; what is buffered leaves and frees it.
     pub fn capacity(&self, max_buffer_size: usize) -> WindowSize {
         let available = self.send_flow.available().as_size() as usize;
         let buffered = self.buffered_send_data;
+        let free = max_buffer_size.saturating_sub(buffered);
+        if free < max_buffer_size / 4 {
+            return 0;
+        }
 
-        available.min(max_buffer_size).saturating_sub(buffered) as WindowSize
+        available.saturating_sub(buffered).min(free) as WindowSize
     }
 
     pub fn assign_capacity(&mut self, capacity: WindowSize, max_buffer_size: usize) {

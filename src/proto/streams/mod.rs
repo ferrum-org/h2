@@ -16,7 +16,9 @@ pub use self::budget::{ReceiveAccount, ReceiveBudget};
 pub(crate) use self::prioritize::Prioritized;
 pub(crate) use self::recv::Open;
 pub(crate) use self::send::PollReset;
-pub(crate) use self::streams::{DynStreams, OpaqueStreamRef, RecvOutcome, StreamRef, Streams};
+pub(crate) use self::streams::{
+    Behind, DynStreams, OpaqueStreamRef, RecvOutcome, StreamRef, Streams,
+};
 
 use self::buffer::Buffer;
 use self::counts::Counts;
@@ -89,6 +91,9 @@ pub struct Config {
     pub connection_window_on_receive: bool,
 
     pub receive_budget: Option<std::sync::Arc<ReceiveBudget>>,
+
+    /// XRAY PATCH (section 35): DATA frames share a read arena.
+    pub shares_read_buffer: bool,
 
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     pub stream_boost: crate::proto::WindowSize,
