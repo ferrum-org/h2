@@ -699,7 +699,6 @@ async fn a_server_that_holds_new_streams_stops_small_posts_until_it_lets_them_go
                 .handshake::<_, Bytes>(server)
                 .await
                 .unwrap();
-            connection.hold_new_streams_past(16 * MIB as u32);
             loop {
                 connection.hold_new_streams(*held.borrow_and_update());
                 tokio::select! {

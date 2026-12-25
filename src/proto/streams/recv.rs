@@ -796,8 +796,11 @@ impl Recv {
     /// unread, the full one again once it holds less than a quarter of that;
     /// a smaller one yet while the server asks for it.
     pub fn due_initial_window(&self) -> Option<WindowSize> {
-        let account = self.account.as_ref().filter(|_| self.stalled_past > 0)?;
-        let part = account.part(self.stalled_past);
+        let account = self.account.as_ref()?;
+        let part = match self.stalled_past {
+            0 => u64::MAX,
+            most => account.part(most),
+        };
         let (full, now) = (self.full_init_window_sz, self.init_window_sz);
         let stalled = (self.unread > part).then_some(LOWERED_WINDOW);
         let lowered = self.held_to.map(|window| window.min(LOWERED_WINDOW));
@@ -1192,7 +1195,7 @@ impl Recv {
 
         if let Some(left) = &mut self.unacknowledged {
             *left = left.saturating_sub(u64::from(sz));
-            if *left == 0 && self.stalled_past > 0 {
+            if *left == 0 && (self.stalled_past > 0 || self.announced.is_some()) {
                 return Err(Error::library_go_away(Reason::SETTINGS_TIMEOUT));
             }
         }
