@@ -2,7 +2,7 @@ use crate::{client, server, Reason};
 
 use bytes::Bytes;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Clone, Copy, Debug)]
 enum Answer {
@@ -280,4 +280,45 @@ async fn closed_streams_no_one_reads_of_end_the_connection() {
     }
     let (taken, ended) = requests_taken(1 << 20, 30_000, Duration::ZERO, false).await;
     assert_eq!((taken, ended), (30_000, false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_ends_after_a_reset_dropped_the_data_its_stream_had_queued() {
+    for read in (10_000..450_000).step_by(20_000) {
+        let (mut near, far) = tokio::io::duplex(64);
+        let hello = async {
+            let mut sent = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+            sent.extend(frame(4, 0, 0, &[0, 4, 0, 16, 0, 0]));
+            sent.extend(frame(8, 0, 0, &400_000u32.to_be_bytes()));
+            sent.extend((0..9).flat_map(|at| request(2 * at + 1)));
+            near.write_all(&sent).await.unwrap();
+        };
+        let accept = async {
+            let mut builder = server::Builder::new();
+            builder.max_concurrent_reset_streams(0);
+            let mut connection = builder.handshake::<_, Bytes>(far).await.unwrap();
+            let mut answers = Vec::new();
+            for _ in 0..9 {
+                let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+                let body = respond.send_response(http::Response::new(()), false);
+                answers.push((request, respond, body.unwrap()));
+            }
+            (connection, answers)
+        };
+        let (_, (mut connection, mut answers)) = tokio::join!(hello, accept);
+        let mut dropped = answers.remove(1);
+        for (_, _, body) in &mut answers {
+            body.send_data(vec![0; 60_000].into(), false).unwrap();
+        }
+        dropped.2.send_data(vec![0; 10].into(), false).unwrap();
+        drop(dropped);
+        let mut unread = vec![0; read];
+        tokio::select! {
+            read = near.read_exact(&mut unread) => assert_eq!(read.unwrap(), unread.len()),
+            _ = connection.accept() => unreachable!(),
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(1), connection.accept()).await;
+        drop(near);
+        drop(connection);
+    }
 }

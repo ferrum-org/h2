@@ -774,6 +774,7 @@ impl Prioritize {
                             self.clear_queue(buffer, &mut stream);
                             self.reclaim_all_capacity(&mut stream, counts);
                             self.pending_send.push(&mut stream);
+                            counts.transition_after(stream, is_pending_reset);
                             continue;
                         }
                     }

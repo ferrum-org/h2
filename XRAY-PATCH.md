@@ -643,6 +643,11 @@ does the same, so it must tell its probes apart and drop a lost one.
   dropped from the queue only, and stayed in the store until the connection
   went. It is released now, unless the caller holds it (its own transition
   does that then).
+- A stream whose queued DATA a scheduled reset throws away leaves the store's ids
+  there and then. Upstream leaves it closed among them until its RST_STREAM is
+  taken; when its connection ended in between, the item above released it
+  together with the stream being closed, and the walk over the ids, which
+  allows for one, panicked. Upstream has no such panic.
 - A forgotten stream whose last handle went later removed whatever its number
   meant by then: the entry made to answer late DATA with STREAM_CLOSED.
 - Tests: `late_reset_tests`, `store::tests`.
