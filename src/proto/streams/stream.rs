@@ -1,6 +1,7 @@
 use crate::Reason;
 
 use super::budget::Loan;
+use super::supply::Supply;
 use super::*;
 
 use std::fmt;
@@ -100,6 +101,8 @@ pub(super) struct Stream {
     pub in_flight_recv_data: WindowSize,
 
     pub loan: Loan,
+
+    pub supply: Supply,
 
     /// XRAY PATCH (§14): of `in_flight_recv_data`, what the connection's
     /// credit went back for only once it is read.
@@ -217,6 +220,7 @@ impl Stream {
             recv_flow,
             in_flight_recv_data: 0,
             loan: Loan::default(),
+            supply: Supply::default(),
             conn_owed: 0,
             taken_back: 0,
             recv_growth: 0,

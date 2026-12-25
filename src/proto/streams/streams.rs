@@ -595,7 +595,7 @@ impl<B> DynStreams<'_, B> {
 
 impl Inner {
     fn widen_connection(&mut self, growth: WindowSize) {
-        let Some(size) = self.actions.recv.widen_connection_window(growth) else {
+        let Some(size) = self.actions.recv.wider_connection_window(growth) else {
             return;
         };
         let _res = (self.actions.recv).set_target_connection_window(size, &mut self.actions.task);

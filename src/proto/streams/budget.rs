@@ -281,11 +281,9 @@ impl Loan {
     pub(super) fn release(
         &mut self,
         account: &Account,
-        start: WindowSize,
         read: WindowSize,
         held: WindowSize,
     ) -> WindowSize {
-        self.weigh(start, account, read);
         let credit = self.resize(account, read);
         self.settle(held);
         credit
@@ -306,7 +304,13 @@ impl Loan {
         self.settle(held);
     }
 
-    fn weigh(&mut self, start: WindowSize, account: &Account, read: WindowSize) {
+    pub(super) fn earn_twice(&mut self, start: WindowSize, account: &Account) -> WindowSize {
+        let window = (start + self.growth).saturating_mul(2).min(account.max);
+        self.earned = self.earned.max(window.saturating_sub(start));
+        window
+    }
+
+    pub(super) fn weigh(&mut self, start: WindowSize, account: &Account, read: WindowSize) {
         let window = start + self.growth;
         self.read = self.read.saturating_add(read);
         if self.since.is_some() && self.read < window && self.read - self.timed < TIMED_EVERY {
@@ -323,9 +327,7 @@ impl Loan {
         if slow {
             self.earned = self.earned.min(self.growth / 2);
         } else if window < FREELY || self.waited * WAITED_PART > took {
-            let window = window.saturating_mul(2).min(account.max);
-            self.earned = self.earned.max(window.saturating_sub(start));
-            if window >= FREELY {
+            if self.earn_twice(start, account) >= FREELY {
                 account.network_wait.counted.store(true, Relaxed);
             }
         }

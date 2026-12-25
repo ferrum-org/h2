@@ -897,7 +897,7 @@ cleanup assertion is weakened.
   every frame that ended with its buffer cost one more read.
 - Not with an arena, and not for a connection whose last frame was anything
   else: how many WINDOW_UPDATEs one read takes decides how a sender's streams
-  share the connection (`growth_tests`).
+  share the connection.
 
 ## 36. The receive budget for connections that are not HTTP/2's
 
@@ -907,24 +907,29 @@ connections and its HTTP/2 ones take from one budget. `ReceiveAccount::room`
 waits until bytes it refused can be had: a connection that is out of credit
 because of them gets no data, so nothing else would make it ask again.
 
-## 38. A browser's window grows, its credit goes as often as before
+## 38. A browser's window grows once its server is out of credit
 
 - `Connection::grow_receive_windows` on a client with a browser's credit rule
-  (section 23). `proto/streams/flow_control.rs` (`check_due`, `held_back`),
-  `proto/streams/recv.rs` (`start_window`, `count_waits`,
-  `widen_connection_window`), `budget.rs` (`count_waits_from`).
+  (section 23). `proto/streams/supply.rs`, `recv.rs` (`grow_if_starved`,
+  `widen_connection`), `flow_control.rs` (`check_due`, `held_back`).
 - Why: Chromium credits its 6 MiB window by halves, so one stream has as little
   as 3 MiB on its way: 126 Mbit/s at 200 ms, below x/net's 4 MiB credited every
   4 KiB (167).
-- The window grows by the rule of section 31. Chromium's half is taken of the
-  window it opened with, so a stream is still credited every 3 MiB and a
-  connection every 7.5 MiB, but for the two or three frames that carry the
-  growth: 16 MiB leave 13 on the way, not 8. SETTINGS and the first
-  WINDOW_UPDATEs do not change.
-- Waits for the network are counted from the start where a stream starts at
-  1 MiB or more: section 31 counted them only once a window had grown that far,
-  and one that starts there never grew. Firefox's raise after HEADERS is part
-  of the window a stream starts with.
-- The connection's window grows to a stream's and what the rule holds back of
-  the connection's credit, 23.5 MiB for Chromium.
-- Test: `a_browsers_download_fills_a_long_path_and_a_stopped_one_holds_no_more_for_it`.
+- A window doubles, to 16 MiB, when DATA stopped at the last byte an earlier
+  WINDOW_UPDATE allowed, the reader had read all of it, and what came next was
+  at least an eighth of the time since the stop before. A pause on the way of
+  the growth itself does not count. Where the link holds the download DATA goes
+  on past that byte, and every WINDOW_UPDATE is the browser's own.
+- The connection is judged by the same rule for its own credit, and grows once:
+  to 16 MiB and what the rule holds back of it, 23.5 MiB for Chromium.
+- Chromium's half is taken of the window it opened with, so a grown stream is
+  still credited every 3 MiB and a connection every 7.5 MiB. A WINDOW_UPDATE
+  that carries growth is larger by it. SETTINGS and the first WINDOW_UPDATEs do
+  not change.
+- A browser's window does not shrink for a slow reader, only for a budget spent.
+- Other clients grow by the rule of section 31. Waits for the network are
+  counted from the start where a stream starts at 1 MiB or more: section 31
+  counted them only once a window had grown that far, and one that starts there
+  never grew.
+- Tests: `a_browsers_credit_is_its_own_where_the_link_holds_the_download`,
+  `a_browsers_download_fills_a_long_path_and_a_stopped_one_holds_no_more_for_it`.

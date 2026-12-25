@@ -1,5 +1,5 @@
 use crate::growth_tests::{
-    changing_link, link, open, read, send_all, serve, unread, KIB, MIB, SETTLED,
+    changing_link, link, open, read, send_all, serve, slow_link, unread, KIB, MIB, SETTLED,
 };
 use crate::{
     client, server, with_browser_receive, BrowserCredit, BrowserReceive, ReceiveBudget, RecvStream,
@@ -337,26 +337,92 @@ async fn a_reader_that_keeps_up_fills_a_path_that_grew_longer() {
     assert!(took < Duration::from_secs(3), "{took:?}");
 }
 
+fn browser(credit: BrowserCredit, budget: &Arc<ReceiveBudget>) -> client::Builder {
+    let (window, connection, stream_boost) = match credit {
+        BrowserCredit::Chrome => (6 * MIB, 15 * MIB, 0),
+        BrowserCredit::Firefox => (128 * KIB, 12 * MIB, 12 * MIB - 128 * KIB),
+    };
+    let receive = BrowserReceive {
+        credit,
+        stream_boost: stream_boost as u32,
+        header_list: None,
+    };
+    let mut builder = with_browser_receive(receive, client::Builder::new);
+    builder
+        .initial_window_size(window as u32)
+        .initial_connection_window_size(connection as u32)
+        .receive_budget(budget);
+    builder
+}
+
+async fn window_updates(
+    credit: BrowserCredit,
+    (round_trip, mbit): (u64, usize),
+    grows: bool,
+) -> Vec<(u32, u32)> {
+    let (io, server) = slow_link(Duration::from_millis(round_trip), mbit);
+    let (near, far) = tokio::io::duplex(16 * KIB);
+    let (mut from_server, mut to_server) = tokio::io::split(io);
+    let (mut from_client, mut to_client) = tokio::io::split(far);
+    tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
+    let sent = tokio::spawn(async move {
+        let (mut sent, mut buf) = (Vec::new(), vec![0; 16 * KIB]);
+        while let Ok(n @ 1..) = from_client.read(&mut buf).await {
+            sent.extend_from_slice(&buf[..n]);
+            if to_server.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+        sent
+    });
+    serve(server, 64 * MIB);
+    let budget = ReceiveBudget::new(64 * MIB);
+    let (sender, mut connection) = browser(credit, &budget).handshake(near).await.unwrap();
+    if grows {
+        connection.grow_receive_windows(MAX as u32);
+    }
+    let connection = tokio::spawn(connection);
+    let mut body = open(&sender).await;
+    read(&mut body, 64 * MIB).await;
+    connection.abort();
+    let sent = sent.await.unwrap();
+    let number = |at: usize| u32::from_be_bytes(sent[at..at + 4].try_into().unwrap());
+    let (mut at, mut updates) = (24, Vec::new());
+    while at + 9 <= sent.len() {
+        if sent[at + 3] == 8 {
+            updates.push((number(at + 5), number(at + 9)));
+        }
+        at += 9 + (number(at) >> 8) as usize;
+    }
+    updates
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_browsers_credit_is_its_own_where_the_link_holds_the_download() {
+    for credit in [BrowserCredit::Chrome, BrowserCredit::Firefox] {
+        for link in [
+            (10, 60),
+            (40, 60),
+            (20, 100),
+            (20, 130),
+            (10, 200),
+            (40, 200),
+        ] {
+            let grown = window_updates(credit, link, true).await;
+            let own = window_updates(credit, link, false).await;
+            assert!(own.len() > 20, "{credit:?} {link:?}: {own:?}");
+            assert_eq!(grown, own, "{credit:?} {link:?}");
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_browsers_download_fills_a_long_path_and_a_stopped_one_holds_no_more_for_it() {
-    for (credit, window, connection_window) in [
-        (BrowserCredit::Chrome, 6 * MIB, 15 * MIB),
-        (BrowserCredit::Firefox, 128 * KIB, 12 * MIB),
-    ] {
+    for credit in [BrowserCredit::Chrome, BrowserCredit::Firefox] {
         let (io, server) = link(4 * ROUND_TRIP);
         serve(server, 1024 * MIB);
         let budget = ReceiveBudget::new(64 * MIB);
-        let browser = BrowserReceive {
-            credit,
-            stream_boost: (12 * MIB).saturating_sub(window) as u32 * u32::from(window < MIB),
-            header_list: None,
-        };
-        let mut builder = with_browser_receive(browser, client::Builder::new);
-        builder
-            .initial_window_size(window as u32)
-            .initial_connection_window_size(connection_window as u32)
-            .receive_budget(&budget);
-        let (sender, mut connection) = builder.handshake(io).await.unwrap();
+        let (sender, mut connection) = browser(credit, &budget).handshake(io).await.unwrap();
         connection.grow_receive_windows(MAX as u32);
         tokio::spawn(connection);
         let mut body = open(&sender).await;

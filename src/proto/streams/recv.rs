@@ -1,4 +1,5 @@
 use super::budget::Account;
+use super::supply::Supply;
 use super::*;
 use crate::codec::UserError;
 use crate::frame::{BufferUse, PushPromiseHeaderError, Reason, DEFAULT_INITIAL_WINDOW_SIZE};
@@ -122,7 +123,8 @@ pub(super) struct Recv {
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     stream_boost: WindowSize,
 
-    /// XRAY PATCH (section 38): what the connection's window has grown by.
+    supply: Supply,
+
     widened: WindowSize,
 
     /// XRAY PATCH (section 24): [`crate::server::Builder::answer_malformed`].
@@ -234,6 +236,7 @@ impl Recv {
             window_growth: None,
             account: config.receive_budget.clone().map(Account::new),
             stream_boost: config.stream_boost,
+            supply: Supply::default(),
             widened: 0,
             answer_malformed: config.answer_malformed,
         }
@@ -701,7 +704,10 @@ impl Recv {
         let capacity = match self.account.as_ref() {
             Some(account) if stream.state.is_recv_streaming() => {
                 let held = stream.in_flight_recv_data - stream.conn_owed;
-                (stream.loan).release(account, self.start_window(), capacity, held)
+                if !self.grows_when_starved() {
+                    (stream.loan).weigh(self.start_window(), account, capacity);
+                }
+                stream.loan.release(account, capacity, held)
             }
             _ => self.resize_window(capacity, stream),
         };
@@ -803,27 +809,59 @@ impl Recv {
     }
 
     fn count_waits(&self) {
-        if let Some(account) = &self.account {
+        if let Some(account) = self.account.as_ref().filter(|_| !self.is_browser()) {
             account.count_waits_from(self.start_window());
         }
     }
 
-    /// XRAY PATCH (section 38): a grown stream's window, and what a browser
-    /// holds back of the connection's credit.
-    pub fn widen_connection_window(&mut self, growth: WindowSize) -> Option<WindowSize> {
+    fn is_browser(&self) -> bool {
+        matches!(
+            self.window_updates,
+            crate::Refresh::Chrome | crate::Refresh::Firefox
+        )
+    }
+
+    fn grows_when_starved(&self) -> bool {
+        self.is_browser() && self.account.as_ref().is_some_and(|a| a.max() > 0)
+    }
+
+    fn grow_if_starved(&mut self, stream: &mut Stream) {
+        if !self.grows_when_starved() {
+            return;
+        }
+        let reader_waits = stream.in_flight_recv_data == 0;
+        let left = stream.recv_flow.window_size();
+        if stream.supply.arrived(left, reader_waits) {
+            let start = self.start_window();
+            let account = self.account.as_ref().expect("checked above");
+            stream.loan.earn_twice(start, account);
+        }
+        if self.supply.arrived(self.flow.window_size(), reader_waits) {
+            self.widen_connection();
+        }
+    }
+
+    fn full_connection_window(&self) -> WindowSize {
+        let available = self.flow.available().as_size();
+        available.saturating_add(self.in_flight_data)
+    }
+
+    pub fn wider_connection_window(&self, growth: WindowSize) -> Option<WindowSize> {
         let max = self.account.as_ref().map(Account::max)?;
-        let window = self
-            .flow
-            .available()
-            .as_size()
-            .saturating_add(self.in_flight_data);
+        let grows = growth > 0 && !self.is_browser();
+        (grows && self.full_connection_window() < max).then_some(max)
+    }
+
+    fn widen_connection(&mut self) {
+        let max = self.account.as_ref().map_or(0, Account::max);
+        let window = self.full_connection_window();
         let start = window - self.widened;
         let wide = max.saturating_add(FlowControl::held_back(self.window_updates, start));
-        if growth == 0 || window >= wide {
-            return None;
+        if window < wide {
+            self.widened = wide - start;
+            let _res = self.set_target_connection_window(wide, &mut None);
+            debug_assert!(_res.is_ok());
         }
-        self.widened = wide - start;
-        Some(wide)
     }
 
     pub fn earned_window(&self, stream: &Stream) -> WindowSize {
@@ -1170,6 +1208,8 @@ impl Recv {
             .recv_flow
             .dec_recv_window(sz)
             .map_err(proto::Error::library_go_away)?;
+
+        self.grow_if_starved(stream);
 
         // Track the data as in-flight
         stream.in_flight_recv_data += sz;
@@ -1610,6 +1650,10 @@ impl Recv {
             dst.buffer(frame.into())
                 .expect("invalid WINDOW_UPDATE frame");
 
+            if self.grows_when_starved() {
+                self.supply.granted(incr, self.flow.window_size());
+            }
+
             // Update flow control
             self.flow
                 .inc_window(incr)
@@ -1669,6 +1713,11 @@ impl Recv {
                     // Buffer it
                     dst.buffer(frame.into())
                         .expect("invalid WINDOW_UPDATE frame");
+
+                    if self.grows_when_starved() {
+                        let left = stream.recv_flow.window_size();
+                        stream.supply.granted(incr, left);
+                    }
 
                     // Update flow control
                     stream

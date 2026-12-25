@@ -10,6 +10,7 @@ mod store;
 mod stream;
 #[allow(clippy::module_inception)]
 mod streams;
+mod supply;
 
 pub(crate) use self::budget::NetworkWait;
 pub use self::budget::{ReceiveAccount, ReceiveBudget};
