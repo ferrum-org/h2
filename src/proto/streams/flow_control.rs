@@ -86,8 +86,8 @@ impl FlowControl {
     /// XRAY PATCH (section 23): whether a browser's `refresh` sends credit
     /// now, as a read releases it.
     /// Chromium: once more than half of the full window (available plus
-    /// `in_flight`) is unclaimed, or any of it 5 s after the last
-    /// WINDOW_UPDATE. Firefox: once 4 MiB are, or the window the peer has
+    /// `in_flight`, less `growth`) is unclaimed, or any of it 5 s after the
+    /// last WINDOW_UPDATE. Firefox: once 4 MiB are, or the window the peer has
     /// left is at most 96 KiB. Credit due stays so until it goes.
     pub fn check_due(
         &mut self,
