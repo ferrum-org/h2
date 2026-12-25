@@ -33,6 +33,8 @@ pub(super) struct Stream {
     /// concurrent streams.
     pub is_counted: bool,
 
+    pub is_unsent_closed: bool,
+
     /// Number of outstanding handles pointing to this stream
     pub ref_count: usize,
 
@@ -193,6 +195,7 @@ impl Stream {
             state: State::default(),
             ref_count: 0,
             is_counted: false,
+            is_unsent_closed: false,
 
             // ===== Fields related to sending =====
             next_pending_send: None,

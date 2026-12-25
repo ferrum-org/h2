@@ -48,6 +48,7 @@ pub const OPENED_STREAM: u64 = 256;
 /// XRAY PATCH (section 33): how many streams the peer reset their users may
 /// hold before the connection waits for them, and for how long it does.
 pub const HELD_CANCELLED_MAX: usize = 1024;
+pub const UNSENT_CLOSED_MAX: usize = 10_000;
 pub const HELD_CANCELLED_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 // RFC 9113 suggests allowing at minimum 100 streams, it seems reasonable to
 // by default allow a portion of that to be remembered as reset for some time.

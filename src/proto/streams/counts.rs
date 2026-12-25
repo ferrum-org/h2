@@ -28,6 +28,7 @@ pub(super) struct Counts {
     /// XRAY PATCH (section 33): streams the peer opened and reset in this
     /// round whose users still hold them.
     num_held_cancelled: usize,
+    num_unsent_closed: usize,
     cancelled_round: u32,
 
     /// Maximum number of locally reset streams due to protocol error across
@@ -61,6 +62,7 @@ impl Counts {
             max_local_reset_streams: config.local_reset_max,
             num_local_reset_streams: 0,
             num_held_cancelled: 0,
+            num_unsent_closed: 0,
             cancelled_round: 0,
             max_local_error_reset_streams: config.local_max_error_reset_streams,
             num_local_error_reset_streams: 0,
@@ -112,7 +114,7 @@ impl Counts {
     }
 
     pub fn has_streams(&self) -> bool {
-        self.num_send_streams != 0 || self.num_recv_streams != 0
+        self.num_send_streams != 0 || self.num_recv_streams != 0 || self.num_unsent_closed != 0
     }
 
     /// Returns true if we can issue another local reset due to protocol error.
@@ -143,6 +145,10 @@ impl Counts {
     /// Returns true if the receive stream concurrency can be incremented
     pub fn can_inc_num_recv_streams(&self) -> bool {
         self.max_recv_streams > self.num_recv_streams
+    }
+
+    pub fn is_unsent_behind(&self) -> bool {
+        self.num_unsent_closed >= UNSENT_CLOSED_MAX
     }
 
     /// Increments the number of concurrent receive streams.
@@ -274,10 +280,18 @@ impl Counts {
                 }
             }
 
-            if !stream.state.is_scheduled_reset() && stream.is_counted {
+            let is_request = self.peer.is_server() && !self.peer.is_local_init(stream.id);
+            if stream.is_counted && (is_request || !stream.state.is_scheduled_reset()) {
                 tracing::trace!("dec_num_streams; stream={:?}", stream.id);
-                // Decrement the number of active streams.
                 self.dec_num_streams(&mut stream);
+            }
+            if is_request && stream.is_unsent_closed != stream.is_pending_send {
+                stream.is_unsent_closed = stream.is_pending_send;
+                if stream.is_pending_send {
+                    self.num_unsent_closed += 1;
+                } else {
+                    self.num_unsent_closed -= 1;
+                }
             }
         }
 

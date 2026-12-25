@@ -647,6 +647,30 @@ does the same, so it must tell its probes apart and drop a lost one.
   meant by then: the entry made to answer late DATA with STREAM_CLOSED.
 - Tests: `late_reset_tests`, `store::tests`.
 
+## 37. A request this side resets gives up its place at once (server)
+
+- `proto/streams/counts.rs` (`transition_after`, `is_unsent_behind`),
+  `proto/streams/recv.rs` (`open`), `proto/streams/stream.rs`
+  (`is_unsent_closed`).
+- What: a request whose user let go of it counts against
+  `max_concurrent_streams` no more once nothing but its RST_STREAM is left to
+  send. Upstream counts it until that frame is written, though past 50 such
+  resets a second (`DEFAULT_RESET_STREAM_MAX`) the stream is no longer in the
+  store by id: the peer's own RST_STREAM found nothing, freed nothing, and the
+  peer's next request was refused. A request reset by `send_reset` keeps its
+  place until the frame is written or the peer resets it, as before.
+- That count was also what kept unwritten resets few. Closed requests that
+  still wait to be written, those the peer has reset included (upstream has no
+  limit for these), are now counted apart. With 10000 of them
+  (`UNSENT_CLOSED_MAX`, nginx's limit on queued frames) the next request ends
+  the connection with an io error and, like nginx, without a GOAWAY: the peer
+  reads nothing, so one would only keep the connection.
+- `has_streams` stays true while any of them waits, so a connection that
+  shuts down still writes them.
+- A client's streams, and those a server pushes, count as before.
+- Tests: `a_stream_reset_by_both_sides_leaves_room_for_the_next`,
+  `closed_streams_no_one_reads_of_end_the_connection` (`late_reset_tests`).
+
 ## 30. A request that never left is refused
 
 - A request waits in its stream's queue while the peer's
