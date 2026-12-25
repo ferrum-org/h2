@@ -103,6 +103,7 @@ pub(super) struct Stream {
     pub in_flight_recv_data: WindowSize,
 
     pub loan: Loan,
+    pub read_in: u32,
 
     /// XRAY PATCH (§14): of `in_flight_recv_data`, what the connection's
     /// credit went back for only once it is read.
@@ -221,6 +222,7 @@ impl Stream {
             recv_flow,
             in_flight_recv_data: 0,
             loan: Loan::default(),
+            read_in: 0,
             conn_owed: 0,
             taken_back: 0,
             recv_growth: 0,
@@ -445,7 +447,7 @@ impl Stream {
 
     pub(super) fn settle(&mut self) {
         if !self.is_recv || !self.state.is_recv_streaming() {
-            self.loan.close(self.in_flight_recv_data - self.conn_owed);
+            self.loan.close(self.in_flight_recv_data);
         }
     }
 

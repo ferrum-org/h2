@@ -14,6 +14,7 @@ use bytes::{Buf, Bytes};
 use http::{HeaderMap, Request, Response};
 use std::task::{Context, Poll, Waker};
 use tokio::io::AsyncWrite;
+use tokio::sync::futures::OwnedNotified;
 
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
@@ -73,6 +74,7 @@ pub(crate) enum Behind {
     Accept,
     Cancelled,
     Unsent,
+    Stopped(OwnedNotified),
 }
 
 /// Outcome of receiving a frame that can open a stream.
@@ -235,18 +237,44 @@ where
     /// woken as a stream is accepted or let go of.
     pub fn behind(&mut self, cx: &Context) -> Option<Behind> {
         let me = &mut *self.inner.lock().unwrap();
-        let behind = if me.actions.recv.is_accept_behind() {
+        let server = me.counts.peer().is_server();
+        let behind = if server && me.actions.recv.is_accept_behind() {
             Behind::Accept
-        } else if me.counts.is_cancelled_behind() {
+        } else if server && me.counts.is_cancelled_behind() {
             Behind::Cancelled
-        } else if me.is_unsent_behind() {
+        } else if server && me.is_unsent_behind() {
             Behind::Unsent
+        } else if let Some(no_longer_full) = me.actions.recv.stopped() {
+            Behind::Stopped(no_longer_full)
         } else {
             me.actions.recv.due.set_users(false);
             return None;
         };
         me.actions.task = Some(cx.waker().clone());
         Some(behind)
+    }
+
+    pub fn start_stop_round(&mut self) {
+        self.inner.lock().unwrap().actions.recv.start_stop_round();
+    }
+
+    pub fn cancel_unread(&mut self) -> bool {
+        let me = &mut *self.inner.lock().unwrap();
+        let recv = &mut me.actions.recv;
+        let Some(mut stream) = me.store.find_most(|stream| recv.left_unread(stream)) else {
+            return false;
+        };
+        let send_buffer = &mut *self.send_buffer.inner.lock().unwrap();
+        recv.clear_recv_buffer(&mut stream, &mut None);
+        let _res = (me.actions).send_reset(
+            stream,
+            Reason::CANCEL,
+            Initiator::User,
+            &mut me.counts,
+            send_buffer,
+        );
+        debug_assert!(_res.is_ok());
+        true
     }
 
     /// XRAY PATCH (section 33).

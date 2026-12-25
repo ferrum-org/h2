@@ -30,8 +30,21 @@ impl Pool {
         used.map_or(0, |used| most.min(self.size.saturating_sub(used)))
     }
 
-    pub(super) fn give(&self, bytes: usize) {
-        self.used.fetch_sub(bytes, SeqCst);
+    pub(super) fn size(&self) -> usize {
+        self.size
+    }
+
+    pub(super) fn add(&self, bytes: usize) {
+        self.used.fetch_add(bytes, SeqCst);
+    }
+
+    pub(super) fn is_full(&self) -> bool {
+        self.used.load(SeqCst) >= self.size
+    }
+
+    pub(super) fn give(&self, bytes: usize) -> bool {
+        let used = self.used.fetch_sub(bytes, SeqCst);
+        used >= self.size && used - bytes < self.size
     }
 
     pub(super) fn free(&self) -> usize {

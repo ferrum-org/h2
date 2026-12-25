@@ -138,6 +138,16 @@ impl Store {
         }
     }
 
+    pub fn find_most(&mut self, held: impl Fn(&Stream) -> WindowSize) -> Option<Ptr<'_>> {
+        let streams = self.slab.iter().map(|(index, stream)| {
+            let index = SlabIndex(index as u32);
+            let stream_id = stream.id;
+            (held(stream), Key { index, stream_id })
+        });
+        let (_, key) = streams.filter(|&(held, _)| held > 0).max_by_key(|s| s.0)?;
+        Some(self.resolve(key))
+    }
+
     #[allow(clippy::blocks_in_conditions)]
     pub(crate) fn for_each<F>(&mut self, mut f: F)
     where

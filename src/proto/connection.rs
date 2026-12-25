@@ -14,6 +14,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::AsyncRead;
+use tokio::sync::futures::OwnedNotified;
 
 /// An H2 connection
 #[derive(Debug)]
@@ -51,6 +52,8 @@ where
 
     /// XRAY PATCH (section 33).
     cancelled_wait: Option<Pin<Box<tokio::time::Sleep>>>,
+    stopped_wait: Option<Pin<Box<tokio::time::Sleep>>>,
+    no_longer_full: Option<Pin<Box<OwnedNotified>>>,
 
     /// XRAY PATCH (section 25).
     nginx: Option<NginxLimits>,
@@ -179,6 +182,8 @@ where
                 go_away: GoAway::new(),
                 pending_refusal: None,
                 cancelled_wait: None,
+                stopped_wait: None,
+                no_longer_full: None,
                 nginx,
                 network_wait: streams.network_wait(),
                 due: streams.due(),
@@ -458,9 +463,7 @@ where
             ready!(self.poll_ready(cx))?;
 
             // XRAY PATCH (section 33)
-            if P::r#dyn().is_server() {
-                ready!(self.inner.poll_users(cx, &mut self.codec))?;
-            }
+            ready!(self.inner.poll_users(cx, &mut self.codec))?;
 
             let frame = Pin::new(&mut self.codec).poll_next(cx)?;
             self.inner.count_network_wait(frame.is_pending());
@@ -785,6 +788,29 @@ where
         }
     }
 
+    fn poll_stopped(&mut self, cx: &mut Context, no_longer_full: OwnedNotified) -> Poll<()> {
+        let no_longer_full = self.no_longer_full.insert(Box::pin(no_longer_full));
+        if no_longer_full.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(());
+        }
+        let now = tokio::time::Instant::now();
+        self.stopped_wait
+            .take_if(|wait| now >= wait.deadline() + super::STOPPED_WAIT);
+        let streams = &mut self.streams;
+        let wait = self.stopped_wait.get_or_insert_with(|| {
+            streams.start_stop_round();
+            Box::pin(tokio::time::sleep(super::STOPPED_WAIT))
+        });
+        ready!(wait.as_mut().poll(cx));
+        if self.streams.cancel_unread() {
+            wait.as_mut().reset(now);
+        } else {
+            self.stopped_wait = None;
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+
     fn may_announce_initial_window(&self) -> bool {
         self.due.initial_window() && self.settings.may_announce()
     }
@@ -814,6 +840,9 @@ where
                 self.streams.forgive_cancelled();
             }
             Some(streams::Behind::Unsent) => ready!(self.streams.poll_complete(cx, codec))?,
+            Some(streams::Behind::Stopped(no_longer_full)) => {
+                ready!(self.poll_stopped(cx, no_longer_full));
+            }
             None => {}
         }
         self.cancelled_wait = None;

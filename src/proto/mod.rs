@@ -50,6 +50,7 @@ pub const OPENED_STREAM: u64 = 256;
 pub const HELD_CANCELLED_MAX: usize = 1024;
 pub const UNSENT_CLOSED_MAX: usize = 800;
 pub const HELD_CANCELLED_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+pub const STOPPED_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 // RFC 9113 suggests allowing at minimum 100 streams, it seems reasonable to
 // by default allow a portion of that to be remembered as reset for some time.
 pub const DEFAULT_RESET_STREAM_MAX: usize = 50;
