@@ -759,6 +759,10 @@ does the same, so it must tell its probes apart and drop a lost one.
   reads are left with the small one. Below a quarter of its part the full value is
   announced again, and a stream that already had its window back gives the
   raise up from what it reads.
+- `server::Connection::hold_new_streams(window)` lowers it at once and below
+  16 KiB, for a server that knows an upload is stuck though its pieces come over
+  many connections, none of which holds much. The full value comes back when
+  the server lets go and the connection holds less than a quarter of its part.
 - While the window is lowered, DATA past a stream's window is taken up to what
   was lowered (`FlowControl::takes`): x/net takes a frame out of its window
   before it writes it, and may acknowledge the SETTINGS in between.

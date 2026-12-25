@@ -203,6 +203,11 @@ where
         self.inner.lock().unwrap().actions.recv.due.clone()
     }
 
+    pub fn hold_new_streams(&self, window: Option<WindowSize>) {
+        let mut me = self.inner.lock().unwrap();
+        me.actions.recv.hold_new_streams(window);
+    }
+
     pub fn send_initial_window(&self) -> Option<WindowSize> {
         let mut me = self.inner.lock().unwrap();
         me.actions.recv.take_initial_window()

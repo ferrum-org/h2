@@ -544,6 +544,14 @@ where
         self.connection.hold_new_streams_past(unread);
     }
 
+    /// XRAY PATCH (section 31): while `window` is given, `INITIAL_WINDOW_SIZE`
+    /// is no more than it, whatever the connection holds. For a
+    /// connection with a receive budget and the task that polls it, before it
+    /// does.
+    pub fn hold_new_streams(&mut self, window: Option<u32>) {
+        self.connection.hold_new_streams(window);
+    }
+
     /// Set a new `INITIAL_WINDOW_SIZE` setting (in octets) for stream-level
     /// flow control for received data.
     ///

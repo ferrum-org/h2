@@ -58,6 +58,7 @@ where
     /// XRAY PATCH (section 31).
     network_wait: Option<std::sync::Arc<streams::NetworkWait>>,
     due: std::sync::Arc<streams::Due>,
+    held_to: Option<WindowSize>,
     nothing_to_read_since: Option<tokio::time::Instant>,
 
     /// Ping/pong handler
@@ -180,6 +181,7 @@ where
                 nginx,
                 network_wait: streams.network_wait(),
                 due: streams.due(),
+                held_to: None,
                 nothing_to_read_since: None,
                 ping_pong: PingPong::new(),
                 settings: Settings::new(config.settings),
@@ -203,6 +205,13 @@ where
 
     pub(crate) fn hold_new_streams_past(&self, unread: WindowSize) {
         self.inner.streams.stalled_past(unread);
+    }
+
+    pub(crate) fn hold_new_streams(&mut self, window: Option<WindowSize>) {
+        if self.inner.held_to != window {
+            self.inner.held_to = window;
+            self.inner.streams.hold_new_streams(window);
+        }
     }
 
     pub(crate) fn connection_window_update_sent(&mut self, incr: WindowSize) -> Result<(), Reason> {

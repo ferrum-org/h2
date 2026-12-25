@@ -7,6 +7,7 @@ use crate::{
 };
 
 use bytes::Bytes;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -833,6 +834,75 @@ async fn a_stopped_upload_holds_no_more_than_its_connection_allows_whatever_its_
             assert_eq!(budget.free(), 256 * MIB);
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_holds_new_streams_stops_small_posts_until_it_lets_them_go() {
+    const POST: usize = 8 * KIB;
+    const POSTS: usize = 200;
+    let (client, server) = link(ROUND_TRIP);
+    let budget = ReceiveBudget::new(256 * MIB);
+    let (accepted, mut streams) = mpsc::unbounded_channel::<Accepted>();
+    let (hold, mut held) = tokio::sync::watch::channel(None);
+    tokio::spawn({
+        let budget = budget.clone();
+        async move {
+            let mut connection = server::Builder::new()
+                .max_concurrent_streams(1000)
+                .receive_budget(&budget)
+                .handshake::<_, Bytes>(server)
+                .await
+                .unwrap();
+            loop {
+                connection.hold_new_streams(*held.borrow_and_update());
+                tokio::select! {
+                    Ok(()) = held.changed() => {}
+                    stream = connection.accept() => match stream {
+                        Some(Ok(stream)) => drop(accepted.send(stream)),
+                        _ => return,
+                    },
+                }
+            }
+        }
+    });
+    let sender = dial(client, None).await;
+    let sent = Arc::new(AtomicUsize::new(0));
+    let upload = tokio::spawn({
+        let (sender, sent) = (sender.clone(), sent.clone());
+        async move {
+            for _ in 0..POSTS {
+                let (_, mut send) = post(&sender).await;
+                assert!(write(&mut send, vec![0; POST].into()).await);
+                send.send_data(Bytes::new(), true).unwrap();
+                sent.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        }
+    });
+    let mut bodies = Vec::new();
+    while bodies.len() < 20 {
+        bodies.push(next(&mut streams).await);
+    }
+    hold.send_replace(Some(POST as u32 / 2));
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let stopped = sent.load(Ordering::SeqCst);
+    assert!(
+        stopped < 20 + 3 * ROUND_TRIP.as_millis() as usize / 3,
+        "{stopped}"
+    );
+    let (_response, mut small) = post(&sender).await;
+    small.send_data(vec![0; POST / 2].into(), true).unwrap();
+    hold.send_replace(None);
+    upload.await.unwrap();
+    let mut got = 0;
+    while got < POSTS * POST + POST / 2 {
+        let (request, _respond) = match bodies.is_empty() {
+            true => next(&mut streams).await,
+            false => bodies.remove(0),
+        };
+        got += drain(&mut request.into_body()).await;
+    }
+    assert_eq!(got, POSTS * POST + POST / 2);
 }
 
 async fn drain(body: &mut RecvStream) -> usize {
