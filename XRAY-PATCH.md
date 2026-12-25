@@ -925,3 +925,25 @@ cleanup assertion is weakened.
 connections and its HTTP/2 ones take from one budget. `ReceiveAccount::room`
 waits until bytes it refused can be had: a connection that is out of credit
 because of them gets no data, so nothing else would make it ask again.
+
+## 38. A browser's window grows, its credit goes as often as before
+
+- `Connection::grow_receive_windows` on a client with a browser's credit rule
+  (section 23). `proto/streams/flow_control.rs` (`check_due`, `held_back`),
+  `proto/streams/recv.rs` (`start_window`, `count_waits`,
+  `widen_connection_window`), `budget.rs` (`count_waits_from`).
+- Why: Chromium credits its 6 MiB window by halves, so one stream has as little
+  as 3 MiB on its way: 126 Mbit/s at 200 ms, below x/net's 4 MiB credited every
+  4 KiB (167).
+- The window grows by the rule of section 31. Chromium's half is taken of the
+  window it opened with, so a stream is still credited every 3 MiB and a
+  connection every 7.5 MiB, but for the two or three frames that carry the
+  growth: 16 MiB leave 13 on the way, not 8. SETTINGS and the first
+  WINDOW_UPDATEs do not change.
+- Waits for the network are counted from the start where a stream starts at
+  1 MiB or more: section 31 counted them only once a window had grown that far,
+  and one that starts there never grew. Firefox's raise after HEADERS is part
+  of the window a stream starts with.
+- The connection's window grows to a stream's and what the rule holds back of
+  the connection's credit, 23.5 MiB for Chromium.
+- Test: `a_browsers_download_fills_a_long_path_and_a_stopped_one_holds_no_more_for_it`.

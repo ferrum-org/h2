@@ -1,7 +1,10 @@
 use crate::growth_tests::{
     changing_link, link, open, read, send_all, serve, unread, KIB, MIB, SETTLED,
 };
-use crate::{client, server, ReceiveBudget, RecvStream, SendStream};
+use crate::{
+    client, server, with_browser_receive, BrowserCredit, BrowserReceive, ReceiveBudget, RecvStream,
+    SendStream,
+};
 
 use bytes::Bytes;
 use std::sync::Arc;
@@ -332,6 +335,40 @@ async fn a_reader_that_keeps_up_fills_a_path_that_grew_longer() {
     read(&mut body, 128 * MIB).await;
     let took = start.elapsed();
     assert!(took < Duration::from_secs(3), "{took:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_browsers_download_fills_a_long_path_and_a_stopped_one_holds_no_more_for_it() {
+    for (credit, window, connection_window) in [
+        (BrowserCredit::Chrome, 6 * MIB, 15 * MIB),
+        (BrowserCredit::Firefox, 128 * KIB, 12 * MIB),
+    ] {
+        let (io, server) = link(4 * ROUND_TRIP);
+        serve(server, None, 1024 * MIB);
+        let budget = ReceiveBudget::new(64 * MIB);
+        let browser = BrowserReceive {
+            credit,
+            stream_boost: (12 * MIB).saturating_sub(window) as u32 * u32::from(window < MIB),
+            header_list: None,
+        };
+        let mut builder = with_browser_receive(browser, client::Builder::new);
+        builder
+            .initial_window_size(window as u32)
+            .initial_connection_window_size(connection_window as u32)
+            .receive_budget(&budget);
+        let (sender, mut connection) = builder.handshake(io).await.unwrap();
+        connection.grow_receive_windows(MAX as u32);
+        tokio::spawn(connection);
+        let mut body = open(&sender).await;
+        let mut stopped = open(&sender).await;
+        read(&mut body, 64 * MIB).await;
+        let start = Instant::now();
+        read(&mut body, 128 * MIB).await;
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(3), "{credit:?}: {took:?}");
+        let held = unread(std::slice::from_mut(&mut stopped)).await[0];
+        assert!(held <= 12 * MIB, "{credit:?}: {held}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

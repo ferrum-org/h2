@@ -122,6 +122,9 @@ pub(super) struct Recv {
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     stream_boost: WindowSize,
 
+    /// XRAY PATCH (section 38): what the connection's window has grown by.
+    widened: WindowSize,
+
     /// XRAY PATCH (section 24): [`crate::server::Builder::answer_malformed`].
     answer_malformed: bool,
 
@@ -231,6 +234,7 @@ impl Recv {
             window_growth: None,
             account: config.receive_budget.clone().map(Account::new),
             stream_boost: config.stream_boost,
+            widened: 0,
             answer_malformed: config.answer_malformed,
         }
     }
@@ -641,6 +645,7 @@ impl Recv {
         self.flow.check_due(
             self.window_updates,
             self.in_flight_data,
+            self.widened,
             tokio::time::Instant::now,
         );
         self.check_short();
@@ -696,7 +701,7 @@ impl Recv {
         let capacity = match self.account.as_ref() {
             Some(account) if stream.state.is_recv_streaming() => {
                 let held = stream.in_flight_recv_data - stream.conn_owed;
-                (stream.loan).release(account, self.full_init_window_sz, capacity, held)
+                (stream.loan).release(account, self.start_window(), capacity, held)
             }
             _ => self.resize_window(capacity, stream),
         };
@@ -706,10 +711,13 @@ impl Recv {
         let capacity = capacity - extra as WindowSize;
         let _res = stream.recv_flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
-        let in_flight = stream.in_flight_recv_data;
-        stream
-            .recv_flow
-            .check_due(self.window_updates, in_flight, tokio::time::Instant::now);
+        let (in_flight, growth) = (stream.in_flight_recv_data, stream.loan.growth());
+        stream.recv_flow.check_due(
+            self.window_updates,
+            in_flight,
+            growth,
+            tokio::time::Instant::now,
+        );
 
         // A closed receive half cannot use stream credit. In particular, the
         // application may drain buffered DATA after the driver handled EOF;
@@ -783,14 +791,39 @@ impl Recv {
         self.queue_window_update(stream, task);
     }
 
-    pub fn wider_connection_window(&self, growth: WindowSize) -> Option<WindowSize> {
+    fn start_window(&self) -> WindowSize {
+        self.full_init_window_sz.saturating_add(self.stream_boost)
+    }
+
+    pub fn grow_windows(&mut self, max: WindowSize) {
+        if let Some(account) = &mut self.account {
+            account.grow_to(max);
+        }
+        self.count_waits();
+    }
+
+    fn count_waits(&self) {
+        if let Some(account) = &self.account {
+            account.count_waits_from(self.start_window());
+        }
+    }
+
+    /// XRAY PATCH (section 38): a grown stream's window, and what a browser
+    /// holds back of the connection's credit.
+    pub fn widen_connection_window(&mut self, growth: WindowSize) -> Option<WindowSize> {
         let max = self.account.as_ref().map(Account::max)?;
         let window = self
             .flow
             .available()
             .as_size()
             .saturating_add(self.in_flight_data);
-        (growth > 0 && window < max).then_some(max)
+        let start = window - self.widened;
+        let wide = max.saturating_add(FlowControl::held_back(self.window_updates, start));
+        if growth == 0 || window >= wide {
+            return None;
+        }
+        self.widened = wide - start;
+        Some(wide)
     }
 
     pub fn earned_window(&self, stream: &Stream) -> WindowSize {
@@ -963,6 +996,7 @@ impl Recv {
                 && [(full, lowered), (lowered, full)].contains(&(old_sz, target));
             if !held {
                 self.full_init_window_sz = target;
+                self.count_waits();
             }
 
             tracing::trace!("update_initial_window_size; new={}; old={}", target, old_sz,);

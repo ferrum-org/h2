@@ -148,6 +148,12 @@ impl Account {
         OWN - self.own.load(SeqCst)
     }
 
+    pub(super) fn count_waits_from(&self, start: WindowSize) {
+        if start >= FREELY && start < self.max {
+            self.network_wait.counted.store(true, Relaxed);
+        }
+    }
+
     pub(super) fn network_wait(&self) -> &Arc<NetworkWait> {
         &self.network_wait
     }

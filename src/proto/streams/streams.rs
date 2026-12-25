@@ -185,9 +185,7 @@ where
 
     pub fn grow_receive_windows(&self, max: WindowSize) {
         let mut me = self.inner.lock().unwrap();
-        if let Some(account) = &mut me.actions.recv.account {
-            account.grow_to(max);
-        }
+        me.actions.recv.grow_windows(max);
     }
 
     pub fn network_wait(&self) -> Option<Arc<NetworkWait>> {
@@ -597,7 +595,7 @@ impl<B> DynStreams<'_, B> {
 
 impl Inner {
     fn widen_connection(&mut self, growth: WindowSize) {
-        let Some(size) = self.actions.recv.wider_connection_window(growth) else {
+        let Some(size) = self.actions.recv.widen_connection_window(growth) else {
             return;
         };
         let _res = (self.actions.recv).set_target_connection_window(size, &mut self.actions.task);
