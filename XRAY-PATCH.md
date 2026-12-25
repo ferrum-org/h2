@@ -661,10 +661,14 @@ does the same, so it must tell its probes apart and drop a lost one.
   place until the frame is written or the peer resets it, as before.
 - That count was also what kept unwritten resets few. Closed requests that
   still wait to be written, those the peer has reset included (upstream has no
-  limit for these), are now counted apart. With 10000 of them
-  (`UNSENT_CLOSED_MAX`, nginx's limit on queued frames) the next request ends
-  the connection with an io error and, like nginx, without a GOAWAY: the peer
+  limit for these), are now counted apart. With 800 of them
+  (`UNSENT_CLOSED_MAX`) the next request ends the connection with an io error
+  and, like nginx past its 10000 queued frames, without a GOAWAY: the peer
   reads nothing, so one would only keep the connection.
+- One of them takes 528 bytes of the store. With the 128 live streams 800 fit
+  in its 1024 places, half a MiB; nginx's number would take 5 to 10 MiB.
+- A peer that reads never meets the limit, whatever it sends at once: a server
+  writes at least once for every 21 streams it accepts (section 33).
 - `has_streams` stays true while any of them waits, so a connection that
   shuts down still writes them.
 - A client's streams, and those a server pushes, count as before.

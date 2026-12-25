@@ -200,7 +200,14 @@ fn request(stream: u32) -> Vec<u8> {
     frame(1, 4, stream, &[0x83, 0x84, 0x86, 0x41, 1, b'a'])
 }
 
-async fn requests_taken(reads: usize, streams: usize, answered: bool) -> (usize, bool) {
+const PAUSE: Duration = Duration::from_millis(100);
+
+async fn requests_taken(
+    reads: usize,
+    streams: usize,
+    pause: Duration,
+    answered: bool,
+) -> (usize, bool) {
     let (near, far) = tokio::io::duplex(reads);
     let (_unread, mut near) = tokio::io::split(near);
     let mut connection = server::Builder::new();
@@ -216,7 +223,7 @@ async fn requests_taken(reads: usize, streams: usize, answered: bool) -> (usize,
                     return;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(pause).await;
             for id in ids.iter().filter(|id| **id != 1) {
                 if near
                     .write_all(&frame(3, 0, *id, &8u32.to_be_bytes()))
@@ -256,21 +263,21 @@ async fn requests_taken(reads: usize, streams: usize, answered: bool) -> (usize,
 #[tokio::test(start_paused = true)]
 async fn a_stream_reset_by_both_sides_leaves_room_for_the_next() {
     for answered in [false, true] {
-        let taken = requests_taken(64, 1270, answered).await;
-        assert_eq!(taken, (1270, false), "answered: {answered}");
+        let taken = requests_taken(64, 635, PAUSE, answered).await;
+        assert_eq!(taken, (635, false), "answered: {answered}");
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn closed_streams_no_one_reads_of_end_the_connection() {
     for answered in [false, true] {
-        let (taken, ended) = requests_taken(64, 30_000, answered).await;
+        let (taken, ended) = requests_taken(64, 30_000, PAUSE, answered).await;
         assert!(ended, "answered: {answered}, {taken} taken");
         assert!(
-            (10_000..10_200).contains(&taken),
+            (800..1000).contains(&taken),
             "answered: {answered}, {taken}"
         );
     }
-    let (taken, ended) = requests_taken(1 << 20, 30_000, false).await;
+    let (taken, ended) = requests_taken(1 << 20, 30_000, Duration::ZERO, false).await;
     assert_eq!((taken, ended), (30_000, false));
 }
