@@ -744,6 +744,9 @@ does the same, so it must tell its probes apart and drop a lost one.
   at 100 ms, took over 1 s, none grew, and all of them stayed at 2.6 Mbit/s
   together. The clock is read once per window read, and no more once the
   connection is wide.
+  Widening at the first read instead needs no `Pace`, but sends a
+  WINDOW_UPDATE on every connection: behind REALITY a server then wrote one
+  record more to a client it let in, even one that sent 100 bytes.
 - Connection credit goes back as DATA comes, as in section 14, while the
   budget has room for what the streams hold unread; one
   connection's unread bytes may take three quarters of what is free, less a
