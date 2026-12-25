@@ -56,6 +56,10 @@ pub(super) struct Recv {
 
     stalled_past: WindowSize,
 
+    held_to: Option<WindowSize>,
+
+    announced: Option<WindowSize>,
+
     unacknowledged: Option<u64>,
 
     /// Connection level flow control governing received data
@@ -212,6 +216,8 @@ impl Recv {
             init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             full_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             stalled_past: 0,
+            held_to: None,
+            announced: None,
             unacknowledged: Some(u64::from(DEFAULT_INITIAL_WINDOW_SIZE) + UNACKNOWLEDGED),
             flow,
             in_flight_data: 0 as WindowSize,
@@ -805,25 +811,39 @@ impl Recv {
         self.due.initial_window.store(true, Relaxed);
     }
 
+    pub fn hold_new_streams(&mut self, window: Option<WindowSize>) {
+        self.held_to = window;
+        self.due.initial_window.store(true, Relaxed);
+    }
+
     /// XRAY PATCH (section 31): the INITIAL_WINDOW_SIZE to announce: a small one
     /// for new streams while the connection holds more than `stalled_past`
-    /// unread, the full one again once it holds less than a quarter of that.
+    /// unread, the full one again once it holds less than a quarter of that;
+    /// a smaller one yet while the server asks for it.
     fn due_initial_window(&self) -> Option<WindowSize> {
-        let account = self.account.as_ref().filter(|_| self.stalled_past > 0)?;
-        if self.init_window_sz >= self.full_init_window_sz && !self.unread_past_own() {
+        let (full, now) = (self.full_init_window_sz, self.init_window_sz);
+        if let Some(window) = self.held_to {
+            let lowered = window.min(LOWERED_WINDOW);
+            return (lowered < now).then_some(lowered);
+        }
+        if now >= full && !self.unread_past_own() {
             return None;
         }
-        let part = account.part(self.stalled_past);
-        let (full, lowered) = (self.full_init_window_sz, self.lowered_window());
-        if self.init_window_sz < full {
-            (self.unread < part / 4).then_some(full)
+        let account = self.account.as_ref()?;
+        let part = match self.stalled_past {
+            0 => u64::MAX,
+            most => account.part(most),
+        };
+        if self.unread > part {
+            (LOWERED_WINDOW < now).then_some(LOWERED_WINDOW)
         } else {
-            (self.unread > part && lowered < full).then_some(lowered)
+            (now < full && self.unread < part / 4).then_some(full)
         }
     }
 
     fn unread_past_own(&self) -> bool {
-        self.unread > super::budget::OWN.min(self.stalled_past as usize) as u64
+        self.stalled_past > 0
+            && self.unread > super::budget::OWN.min(self.stalled_past as usize) as u64
     }
 
     fn note_initial_window(&self) -> bool {
@@ -834,21 +854,14 @@ impl Recv {
         due
     }
 
-    fn lowered_window(&self) -> WindowSize {
-        LOWERED_WINDOW.min(self.full_init_window_sz)
-    }
-
     /// The SETTINGS frame to send, if any. Nothing is due again until what is
-    /// unread or the peer's acknowledgement changes.
+    /// unread, what the server holds or the peer's acknowledgement changes.
     pub fn take_initial_window(&mut self) -> Option<WindowSize> {
         self.due.initial_window.store(false, Relaxed);
         let window = self.due_initial_window()?;
-        self.initial_window_sent();
-        Some(window)
-    }
-
-    fn initial_window_sent(&mut self) {
+        self.announced = Some(window);
         self.unacknowledged = Some(u64::from(self.flow.window_size()) + UNACKNOWLEDGED);
+        Some(window)
     }
 
     fn give_back(stream: &mut Stream) -> Result<(), proto::Error> {
@@ -963,9 +976,7 @@ impl Recv {
         if let Some(target) = settings.initial_window_size() {
             let old_sz = self.init_window_sz;
             self.init_window_sz = target;
-            let (full, lowered) = (self.full_init_window_sz, self.lowered_window());
-            let held = self.stalled_past > 0
-                && [(full, lowered), (lowered, full)].contains(&(old_sz, target));
+            let held = self.announced.take() == Some(target);
             if !held {
                 self.full_init_window_sz = target;
             }
@@ -1235,7 +1246,7 @@ impl Recv {
 
         if let Some(left) = &mut self.unacknowledged {
             *left = left.saturating_sub(u64::from(sz));
-            if *left == 0 && self.stalled_past > 0 {
+            if *left == 0 && (self.stalled_past > 0 || self.announced.is_some()) {
                 return Err(Error::library_go_away(Reason::SETTINGS_TIMEOUT));
             }
         }
