@@ -93,6 +93,7 @@ impl FlowControl {
         &mut self,
         refresh: Refresh,
         in_flight: WindowSize,
+        growth: WindowSize,
         now: impl FnOnce() -> tokio::time::Instant,
     ) {
         let unclaimed = self.available.0 as i64 - self.window_size.0 as i64;
@@ -101,7 +102,7 @@ impl FlowControl {
         }
         let due = match refresh {
             Refresh::Chrome => {
-                let full = self.available.0 as i64 + in_flight as i64;
+                let full = self.available.0 as i64 + in_flight as i64 - growth as i64;
                 unclaimed > full / 2
                     || self.last_credit.is_some_and(|at| {
                         now().saturating_duration_since(at) >= CHROME_SMALL_UPDATE_WAIT
@@ -114,6 +115,14 @@ impl FlowControl {
             Refresh::Half | Refresh::Eager => false,
         };
         self.due |= due;
+    }
+
+    pub fn held_back(refresh: Refresh, window: WindowSize) -> WindowSize {
+        match refresh {
+            Refresh::Chrome => window / 2,
+            Refresh::Firefox => FIREFOX_MINIMUM_TO_ACK as WindowSize,
+            Refresh::Half | Refresh::Eager => 0,
+        }
     }
 
     /// XRAY PATCH (section 23): a target window raised on purpose (the
@@ -384,7 +393,7 @@ mod browser_tests {
     }
 
     fn due(mut flow: FlowControl, refresh: Refresh, in_flight: u32, now: Instant) -> Option<u32> {
-        flow.check_due(refresh, in_flight, || now);
+        flow.check_due(refresh, in_flight, 0, || now);
         flow.unclaimed_capacity(refresh, in_flight)
     }
 
@@ -440,9 +449,9 @@ mod browser_tests {
     fn due_credit_stays_until_it_goes() {
         let now = Instant::now();
         let mut flow = flow(6 << 20, (3 << 20) + 1, (3 << 20) + 1, now);
-        flow.check_due(Refresh::Chrome, 0, || now);
+        flow.check_due(Refresh::Chrome, 0, 0, || now);
         // A later check that finds less does not take it back.
-        flow.check_due(Refresh::Chrome, 1 << 30, || now);
+        flow.check_due(Refresh::Chrome, 1 << 30, 0, || now);
         assert!(flow.unclaimed_capacity(Refresh::Chrome, 0).is_some());
         flow.credited(Refresh::Chrome, || now);
         assert_eq!(flow.unclaimed_capacity(Refresh::Chrome, 0), None);

@@ -187,9 +187,7 @@ where
 
     pub fn grow_receive_windows(&self, max: WindowSize) {
         let mut me = self.inner.lock().unwrap();
-        if let Some(account) = &mut me.actions.recv.account {
-            account.grow_to(max);
-        }
+        me.actions.recv.grow_windows(max);
     }
 
     pub fn network_wait(&self) -> Option<Arc<NetworkWait>> {
@@ -947,9 +945,6 @@ impl Inner {
                     return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
                 }
 
-                self.actions
-                    .send
-                    .stream_read(frame.size_increment(), &mut stream);
                 let res = self
                     .actions
                     .send

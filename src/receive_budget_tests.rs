@@ -1,7 +1,10 @@
 use crate::growth_tests::{
-    changing_link, link, open, read, send_all, serve, unread, KIB, MIB, SETTLED,
+    changing_link, link, open, read, send_all, serve, slow_link, unread, KIB, MIB, SETTLED,
 };
-use crate::{client, server, ReceiveBudget, RecvStream, SendStream};
+use crate::{
+    client, server, with_browser_receive, BrowserCredit, BrowserReceive, ReceiveBudget, RecvStream,
+    SendStream,
+};
 
 use bytes::Bytes;
 use std::sync::Arc;
@@ -336,6 +339,106 @@ async fn a_reader_that_keeps_up_fills_a_path_that_grew_longer() {
     assert!(took < Duration::from_secs(3), "{took:?}");
 }
 
+fn browser(credit: BrowserCredit, budget: &Arc<ReceiveBudget>) -> client::Builder {
+    let (window, connection, stream_boost) = match credit {
+        BrowserCredit::Chrome => (6 * MIB, 15 * MIB, 0),
+        BrowserCredit::Firefox => (128 * KIB, 12 * MIB, 12 * MIB - 128 * KIB),
+    };
+    let receive = BrowserReceive {
+        credit,
+        stream_boost: stream_boost as u32,
+        header_list: None,
+    };
+    let mut builder = with_browser_receive(receive, client::Builder::new);
+    builder
+        .initial_window_size(window as u32)
+        .initial_connection_window_size(connection as u32)
+        .receive_budget(budget);
+    builder
+}
+
+async fn window_updates(
+    credit: BrowserCredit,
+    (round_trip, mbit): (u64, usize),
+    grows: bool,
+) -> Vec<(u32, u32)> {
+    let (io, server) = slow_link(Duration::from_millis(round_trip), mbit);
+    let (near, far) = tokio::io::duplex(16 * KIB);
+    let (mut from_server, mut to_server) = tokio::io::split(io);
+    let (mut from_client, mut to_client) = tokio::io::split(far);
+    tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
+    let sent = tokio::spawn(async move {
+        let (mut sent, mut buf) = (Vec::new(), vec![0; 16 * KIB]);
+        while let Ok(n @ 1..) = from_client.read(&mut buf).await {
+            sent.extend_from_slice(&buf[..n]);
+            if to_server.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+        sent
+    });
+    serve(server, 64 * MIB);
+    let budget = ReceiveBudget::new(64 * MIB);
+    let (sender, mut connection) = browser(credit, &budget).handshake(near).await.unwrap();
+    if grows {
+        connection.grow_receive_windows(MAX as u32);
+    }
+    let connection = tokio::spawn(connection);
+    let mut body = open(&sender).await;
+    read(&mut body, 64 * MIB).await;
+    connection.abort();
+    let sent = sent.await.unwrap();
+    let number = |at: usize| u32::from_be_bytes(sent[at..at + 4].try_into().unwrap());
+    let (mut at, mut updates) = (24, Vec::new());
+    while at + 9 <= sent.len() {
+        if sent[at + 3] == 8 {
+            updates.push((number(at + 5), number(at + 9)));
+        }
+        at += 9 + (number(at) >> 8) as usize;
+    }
+    updates
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_browsers_credit_is_its_own_where_the_link_holds_the_download() {
+    for credit in [BrowserCredit::Chrome, BrowserCredit::Firefox] {
+        for link in [
+            (10, 60),
+            (40, 60),
+            (20, 100),
+            (20, 130),
+            (10, 200),
+            (40, 200),
+        ] {
+            let grown = window_updates(credit, link, true).await;
+            let own = window_updates(credit, link, false).await;
+            assert!(own.len() > 20, "{credit:?} {link:?}: {own:?}");
+            assert_eq!(grown, own, "{credit:?} {link:?}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_browsers_download_fills_a_long_path_and_a_stopped_one_holds_no_more_for_it() {
+    for credit in [BrowserCredit::Chrome, BrowserCredit::Firefox] {
+        let (io, server) = link(4 * ROUND_TRIP);
+        serve(server, 1024 * MIB);
+        let budget = ReceiveBudget::new(64 * MIB);
+        let (sender, mut connection) = browser(credit, &budget).handshake(io).await.unwrap();
+        connection.grow_receive_windows(MAX as u32);
+        tokio::spawn(connection);
+        let mut body = open(&sender).await;
+        let mut stopped = open(&sender).await;
+        read(&mut body, 64 * MIB).await;
+        let start = Instant::now();
+        read(&mut body, 128 * MIB).await;
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(3), "{credit:?}: {took:?}");
+        let held = unread(std::slice::from_mut(&mut stopped)).await[0];
+        assert!(held <= 12 * MIB, "{credit:?}: {held}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_reader_that_slowed_down_gives_its_growth_back() {
     let (client, server) = link(ROUND_TRIP);
@@ -515,7 +618,7 @@ async fn a_budget_the_stopped_took_whole_leaves_a_new_connection_its_own_part() 
 async fn stopped_downloads_leave_a_browsers_connection_to_the_others() {
     for stopped in [2, 8] {
         let (client, server) = link(ROUND_TRIP);
-        serve(server, None, 64 * MIB);
+        serve(server, 64 * MIB);
         let budget = ReceiveBudget::new(64 * MIB);
         let sender = dial(client, Some(&budget)).await;
         let mut bodies = Vec::new();
@@ -540,11 +643,14 @@ async fn stopped_downloads_leave_a_browsers_connection_to_the_others() {
 #[tokio::test(start_paused = true)]
 async fn a_spent_budget_holds_the_connection_until_the_reads() {
     let (client, server) = link(ROUND_TRIP);
-    serve(server, None, 64 * MIB);
+    serve(server, 64 * MIB);
     let budget = ReceiveBudget::new(8 * MIB);
     let sender = dial(client, Some(&budget)).await;
     let mut bodies = vec![open(&sender).await, open(&sender).await];
-    let held: usize = unread(&mut bodies).await.iter().sum();
+    tokio::time::sleep(2 * SECOND).await;
+    let held: usize = (bodies.iter_mut())
+        .map(|body| body.flow_control().used_capacity())
+        .sum();
     assert!((8 * MIB..=8 * MIB + OVER).contains(&held), "{held}");
     let mut readers = tokio::task::JoinSet::new();
     for mut body in bodies {
@@ -681,7 +787,9 @@ async fn uploads_that_speak_again_all_at_once_hold_no_more_than_the_budget() {
         }
         connections.push((sender, ping, streams));
     }
-    let held: usize = unread(&mut bodies).await.iter().sum();
+    tokio::time::sleep(2 * SECOND).await;
+    let used = |body: &mut RecvStream| body.flow_control().used_capacity();
+    let held: usize = bodies.iter_mut().map(used).sum();
     assert!(held >= SIZE, "{held}");
     assert!(held <= SIZE + CONNECTIONS * OVER, "{held}");
     let mut live = tokio::task::JoinSet::new();
@@ -724,7 +832,7 @@ async fn a_download_beside_stopped_ones_keeps_its_speed() {
     let mut alone = Duration::ZERO;
     for stopped in [0, 1, 2, 4, 8, 16] {
         let (client, server) = link(2 * ROUND_TRIP);
-        serve(server, None, 256 * MIB);
+        serve(server, 256 * MIB);
         let budget = ReceiveBudget::new(384 * MIB);
         let (sender, mut connection) = client::Builder::new()
             .receive_budget(&budget)
@@ -1329,6 +1437,7 @@ struct Upload {
 async fn play(seed: u64, start: u32, max_frame: usize) -> (bool, bool) {
     let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let total = [4 * MIB, 32 * MIB, 192 * MIB][dice.roll(3)];
+    let may_cancel = total == 4 * MIB;
     let budget = ReceiveBudget::new(total);
     let (client, io) = tokio::io::duplex(256 * MIB);
     let conn_window = [(1u32 << 31) - 1, MIB as u32][dice.roll(2)];
@@ -1399,7 +1508,13 @@ async fn play(seed: u64, start: u32, max_frame: usize) -> (bool, bool) {
                             .release_capacity(d.len())
                             .unwrap();
                     }
-                    std::task::Poll::Ready(Some(Err(e))) => panic!("seed {seed}: body {id}: {e}"),
+                    std::task::Poll::Ready(Some(Err(e))) => {
+                        let cancelled = may_cancel && e.reason() == Some(crate::Reason::CANCEL);
+                        assert!(cancelled, "seed {seed}: body {id}: {e}");
+                        ss.iter_mut().find(|s| s.id == id).unwrap().dead = true;
+                        end = true;
+                        break;
+                    }
                     std::task::Poll::Ready(None) => {
                         end = true;
                         break;
@@ -1502,7 +1617,13 @@ async fn play(seed: u64, start: u32, max_frame: usize) -> (bool, bool) {
                 }
                 3 => {
                     let s = ss.iter_mut().find(|s| s.id == id).unwrap();
-                    assert!(s.dead, "seed {seed}: stream {id} reset {}", word(9));
+                    let cancelled = may_cancel && word(9) == 8;
+                    assert!(
+                        s.dead || cancelled,
+                        "seed {seed}: stream {id} reset {}",
+                        word(9)
+                    );
+                    s.dead = true;
                 }
                 7 => panic!("seed {seed}: GOAWAY {}", word(13)),
                 _ => {}

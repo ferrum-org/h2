@@ -118,7 +118,6 @@ pub(crate) struct Config {
     /// XRAY PATCH (section 26): a request over the peer's limit fails.
     pub refuse_over_limit: bool,
     pub peer_sized_data_frames: bool,
-    pub go_send_growth: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -167,7 +166,6 @@ where
                 browser: config.browser,
                 refuse_over_limit: config.refuse_over_limit,
                 peer_sized_data_frames: config.peer_sized_data_frames,
-                go_send_growth: config.go_send_growth,
             }
         }
         let nginx = config.nginx.map(NginxLimits::new);

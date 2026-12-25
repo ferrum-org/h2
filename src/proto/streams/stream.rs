@@ -1,7 +1,7 @@
 use crate::Reason;
 
 use super::budget::Loan;
-use super::growth::Reader;
+use super::supply::Supply;
 use super::*;
 
 use std::fmt;
@@ -47,8 +47,6 @@ pub(super) struct Stream {
 
     /// Send data flow control
     pub send_flow: FlowControl,
-
-    pub send_reader: Reader,
 
     /// Amount of send capacity that has been requested, but not yet allocated.
     pub requested_send_capacity: WindowSize,
@@ -104,6 +102,8 @@ pub(super) struct Stream {
 
     pub loan: Loan,
     pub read_in: u32,
+
+    pub supply: Supply,
 
     /// XRAY PATCH (§14): of `in_flight_recv_data`, what the connection's
     /// credit went back for only once it is read.
@@ -202,7 +202,6 @@ impl Stream {
             next_pending_send: None,
             is_pending_send: false,
             send_flow,
-            send_reader: Reader::default(),
             requested_send_capacity: 0,
             buffered_send_data: 0,
             send_task: None,
@@ -223,6 +222,7 @@ impl Stream {
             in_flight_recv_data: 0,
             loan: Loan::default(),
             read_in: 0,
+            supply: Supply::default(),
             conn_owed: 0,
             taken_back: 0,
             recv_growth: 0,

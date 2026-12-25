@@ -1,4 +1,3 @@
-use super::growth::Pool;
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -16,6 +15,44 @@ const STREAM_PART: usize = 4;
 const NOT_FOR_GROWTH: usize = 8;
 const SHARE: usize = 256 << 10;
 const COUNTED_EVERY: usize = 64 << 10;
+
+#[derive(Debug)]
+struct Pool {
+    size: usize,
+    used: AtomicUsize,
+}
+
+impl Pool {
+    fn new(size: usize) -> Self {
+        Pool {
+            size,
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    fn take(&self, most: usize) -> usize {
+        let more = |used: usize| Some(used + most.min(self.size.saturating_sub(used)));
+        let used = self.used.try_update(SeqCst, SeqCst, more);
+        used.map_or(0, |used| most.min(self.size.saturating_sub(used)))
+    }
+
+    fn add(&self, bytes: usize) {
+        self.used.fetch_add(bytes, SeqCst);
+    }
+
+    fn is_full(&self) -> bool {
+        self.used.load(SeqCst) >= self.size
+    }
+
+    fn give(&self, bytes: usize) -> bool {
+        let used = self.used.fetch_sub(bytes, SeqCst);
+        used >= self.size && used - bytes < self.size
+    }
+
+    fn free(&self) -> usize {
+        self.size.saturating_sub(self.used.load(SeqCst))
+    }
+}
 
 /// XRAY PATCH (section 31): memory for the DATA streams hold unread, shared by
 /// the connections given it.
@@ -55,8 +92,7 @@ impl ReceiveBudget {
     }
 
     fn free_for_growth(&self) -> usize {
-        self.free()
-            .saturating_sub(self.pool.size() / NOT_FOR_GROWTH)
+        self.free().saturating_sub(self.pool.size / NOT_FOR_GROWTH)
     }
 
     fn give(&self, bytes: usize) {
@@ -240,6 +276,12 @@ impl Account {
         self.max
     }
 
+    pub(super) fn count_waits_from(&self, start: WindowSize) {
+        if start >= FREELY && start < self.max {
+            self.network_wait.counted.store(true, Relaxed);
+        }
+    }
+
     pub(super) fn network_wait(&self) -> &Arc<NetworkWait> {
         &self.network_wait
     }
@@ -346,12 +388,10 @@ impl Loan {
     pub(super) fn release(
         &mut self,
         account: &Account,
-        start: WindowSize,
         read: WindowSize,
         held: WindowSize,
     ) -> WindowSize {
         let silent = self.speak();
-        self.weigh(start, account, read);
         let credit = self.resize(account, read);
         self.settle(held);
         if silent {
@@ -377,7 +417,13 @@ impl Loan {
         self.settle(held);
     }
 
-    fn weigh(&mut self, start: WindowSize, account: &Account, read: WindowSize) {
+    pub(super) fn earn_twice(&mut self, start: WindowSize, account: &Account) -> WindowSize {
+        let window = (start + self.growth).saturating_mul(2).min(account.max);
+        self.earned = self.earned.max(window.saturating_sub(start));
+        window
+    }
+
+    pub(super) fn weigh(&mut self, start: WindowSize, account: &Account, read: WindowSize) {
         let window = start + self.growth;
         self.read = self.read.saturating_add(read);
         if self.since.is_some() && self.read < window && self.read - self.timed < TIMED_EVERY {
@@ -394,9 +440,7 @@ impl Loan {
         if slow {
             self.earned = self.earned.min(self.growth / 2);
         } else if window < FREELY || self.waited * WAITED_PART > took {
-            let window = window.saturating_mul(2).min(account.max);
-            self.earned = self.earned.max(window.saturating_sub(start));
-            if window >= FREELY {
+            if self.earn_twice(start, account) >= FREELY {
                 account.network_wait.counted.store(true, Relaxed);
             }
         }

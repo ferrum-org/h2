@@ -588,34 +588,15 @@ does the same, so it must tell its probes apart and drop a lost one.
   and its answer: `send_response` fails and the handler resets.
 - Test: `late_reset_tests`.
 
-## 28. A Go client's downloads are held to what it reads (XHTTP server)
+## 28. (removed) A Go client's downloads were held to what it reads
 
-- `proto/streams/growth.rs`, `prioritize.rs` (`try_assign_capacity`,
-  `Cap::hold` where capacity changes), `stream.rs` (`send_reader`),
-  `streams.rs` and `send.rs` (`stream_read`), `server.rs`
-  (`Builder::go_send_growth`). Off by default.
-- What: a stream has at most 256 KiB sent and not credited. Once its reader
-  takes a whole limit within 1 s the limit doubles, up to 4 MiB. What is past
-  256 KiB comes from one pool of the connection, `go_send_growth` bytes, and
-  is counted by what streams hold, not by what they were promised: one that
-  was read and went quiet counts nothing. No stream may go past 256 KiB by
-  more than 16 times what the pool has free (the dynamic threshold of
-  shared-memory switches, Choudhury and Hahne): one may take nearly all of
-  it, several that read settle at equal parts. No round trips, PINGs, rates,
-  idle timers or walks over the streams.
-- The pool is a hard bound, since the sender takes from it before it sends.
-  A stream that waits for it has 256 KiB with its client, whose reads credit
-  it, so nothing has to wake it.
-- Only clients with the windows of Go's x/net are held (4 MiB per stream in
-  SETTINGS, a first connection WINDOW_UPDATE of 1 GiB), which credit every
-  4 KiB read. Any other limit could stop a client for good below its own
-  threshold: nginx's `grpc_pass` announces 2^31-1 and credits once a quarter
-  is left, Envoy and netty credit at half, h2 at a third, grpc-go at a
-  quarter. Nothing on the wire tells grpc-go from those, so gRPC downloads
-  are not held.
-- Why: a stock Go client gives every stream 4 MiB, so 12 stopped downloads
-  end an iOS Network Extension (about 50 MB).
-- Tests: `growth_tests`.
+- A stream had 256 KiB sent and not credited, and what it grew past that came
+  from one pool of the connection. A stopped download kept the pool: beside one
+  the next had 256 KiB a round trip, 28 Mbit/s at 100 ms where x/net's 4 MiB
+  give 250, and a larger pool only takes more stopped ones to the same.
+- The bytes are the client's: a server holds a stream's send buffer whether its
+  client was sent 256 KiB or 4 MiB. The window a client gives is what it takes.
+- Test: `a_go_clients_download_keeps_its_speed_beside_those_it_stopped_reading`.
 
 ## 29. Streams that never left the store
 
@@ -762,7 +743,7 @@ does the same, so it must tell its probes apart and drop a lost one.
   the budget and 336 KiB each.
 - PING and WINDOW_UPDATE wait behind the DATA not read, and x/net gives a
   connection up after 15 s without an answer. So a stream nobody has read for
-  10 s of that (`STOPPED_WAIT`) is reset with CANCEL, the one that holds most
+  3 s of that (`STOPPED_WAIT`) is reset with CANCEL, the one that holds most
   first, until the connection is read again. Its reader gets the error at once,
   not what was left: no body ends early as if whole. One that is read is never
   reset.
@@ -921,7 +902,7 @@ cleanup assertion is weakened.
   every frame that ended with its buffer cost one more read.
 - Not with an arena, and not for a connection whose last frame was anything
   else: how many WINDOW_UPDATEs one read takes decides how a sender's streams
-  share the connection (`growth_tests`).
+  share the connection.
 
 ## 36. The receive budget for connections that are not HTTP/2's
 
@@ -930,3 +911,30 @@ cleanup assertion is weakened.
 connections and its HTTP/2 ones take from one budget. `ReceiveAccount::room`
 waits until bytes it refused can be had: a connection that is out of credit
 because of them gets no data, so nothing else would make it ask again.
+
+## 38. A browser's window grows once its server is out of credit
+
+- `Connection::grow_receive_windows` on a client with a browser's credit rule
+  (section 23). `proto/streams/supply.rs`, `recv.rs` (`grow_if_starved`,
+  `widen_connection`), `flow_control.rs` (`check_due`, `held_back`).
+- Why: Chromium credits its 6 MiB window by halves, so one stream has as little
+  as 3 MiB on its way: 126 Mbit/s at 200 ms, below x/net's 4 MiB credited every
+  4 KiB (167).
+- A window doubles, to 16 MiB, when DATA stopped at the last byte an earlier
+  WINDOW_UPDATE allowed, the reader had read all of it, and what came next was
+  at least an eighth of the time since the stop before. A pause on the way of
+  the growth itself does not count. Where the link holds the download DATA goes
+  on past that byte, and every WINDOW_UPDATE is the browser's own.
+- The connection is judged by the same rule for its own credit, and grows once:
+  to 16 MiB and what the rule holds back of it, 23.5 MiB for Chromium.
+- Chromium's half is taken of the window it opened with, so a grown stream is
+  still credited every 3 MiB and a connection every 7.5 MiB. A WINDOW_UPDATE
+  that carries growth is larger by it. SETTINGS and the first WINDOW_UPDATEs do
+  not change.
+- A browser's window does not shrink for a slow reader, only for a budget spent.
+- Other clients grow by the rule of section 31. Waits for the network are
+  counted from the start where a stream starts at 1 MiB or more: section 31
+  counted them only once a window had grown that far, and one that starts there
+  never grew.
+- Tests: `a_browsers_credit_is_its_own_where_the_link_holds_the_download`,
+  `a_browsers_download_fills_a_long_path_and_a_stopped_one_holds_no_more_for_it`.
