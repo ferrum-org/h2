@@ -750,7 +750,8 @@ does the same, so it must tell its probes apart and drop a lost one.
   use is taken from the budget's free bytes. So connections that hold much
   grow less than one that holds nothing. A stream past its part, or whose window took over 1 s to read,
   gives growth back: what is read goes to the budget instead of the peer,
-  down to the initial window. A stream that stopped being read keeps its
+  down to the initial window. The clock is read once per 64 KiB read, so a
+  reader slower than 64 KiB/s gives back later. A stream that stopped being read keeps its
   growth until it ends.
 - Connection credit goes back as DATA comes, as in section 14, while the
   budget has room for what the streams hold unread; one
@@ -838,6 +839,12 @@ does the same, so it must tell its probes apart and drop a lost one.
 - Why: it reads all that has arrived before it accepts, so 21 tunnels opened
   and left within one stall of the server ended all the others. grpc-go and
   x/net serve such a burst.
+- The connection asks for either, and for the INITIAL_WINDOW_SIZE of section
+  31, before each frame, but takes the streams' lock for it only if `Due`
+  says there may be something: it is set under that lock, and cleared by the
+  look that finds nothing. A window that falls due while the connection reads
+  finds no task to wake, so `poll` looks at `Due` once more before it waits.
+  Test: `windows_read_free_while_the_connection_reads_are_raised_without_another_frame`.
 - What a rapid reset holds stays small: a reset stream counts against no
   concurrency limit, and its user lets go only once its task runs. The wait
   ends by itself because a user may rightly hold one for long (a dial, an

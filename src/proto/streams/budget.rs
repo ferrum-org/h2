@@ -7,8 +7,9 @@ use tokio::time::Instant;
 
 pub(super) const COPIED_PAST: WindowSize = 64 << 10;
 const CONNECTIONS: usize = 16;
-const OWN: usize = 1 << 20;
+pub(super) const OWN: usize = 1 << 20;
 const READ_WITHIN: Duration = Duration::from_secs(1);
+const TIMED_EVERY: WindowSize = 64 << 10;
 const FREELY: WindowSize = 1 << 20;
 const WAITED_PART: u32 = 2;
 const BEHIND_PART: u32 = 8;
@@ -196,6 +197,7 @@ pub(super) struct Loan {
     growth: WindowSize,
     earned: WindowSize,
     read: WindowSize,
+    timed: WindowSize,
     since: Option<Instant>,
     waited: Duration,
     dry: Option<Dry>,
@@ -272,10 +274,14 @@ impl Loan {
     }
 
     fn weigh(&mut self, start: WindowSize, account: &Account, read: WindowSize) {
-        let now = Instant::now();
-        let since = *self.since.get_or_insert(now);
         let window = start + self.growth;
         self.read = self.read.saturating_add(read);
+        if self.since.is_some() && self.read < window && self.read - self.timed < TIMED_EVERY {
+            return;
+        }
+        self.timed = self.read;
+        let now = Instant::now();
+        let since = *self.since.get_or_insert(now);
         let took = now.duration_since(since);
         let slow = took >= READ_WITHIN;
         if !slow && self.read < window {
@@ -295,6 +301,7 @@ impl Loan {
         }
         self.since = Some(now);
         self.read = 0;
+        self.timed = 0;
         self.waited = Duration::ZERO;
     }
 

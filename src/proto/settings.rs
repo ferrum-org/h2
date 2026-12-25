@@ -87,6 +87,10 @@ impl Settings {
         }
     }
 
+    pub(crate) fn may_announce(&self) -> bool {
+        matches!(self.local, Local::Synced)
+    }
+
     pub(crate) fn announce_initial_window(&mut self, due: impl FnOnce() -> Option<u32>) {
         if let Local::Synced = self.local {
             if let Some(size) = due() {
