@@ -84,7 +84,6 @@ async fn read_at(body: &mut RecvStream, rate: usize, until: Instant) -> usize {
     got
 }
 
-/// Time the network cost the reader is lost to it: it catches up on 5 ms.
 async fn read_evenly(body: &mut RecvStream, rate: usize, period: Duration) -> usize {
     let (until, mut got) = (Instant::now() + period, 0);
     let mut busy = Instant::now();
@@ -1401,7 +1400,6 @@ async fn a_waiting_reader_gets_its_window_back_when_it_is_lowered() {
 
 type Hook = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
-/// Runs `hook` in the middle of a connection's read that finds nothing.
 struct Hooked {
     io: DuplexStream,
     hook: Hook,
@@ -1447,15 +1445,10 @@ impl tokio::io::AsyncWrite for Hooked {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn windows_read_free_while_the_connection_reads_are_raised_without_another_frame() {
+async fn lowered(hook: &Hook) -> (Raw, Vec<Accepted>) {
     let (client, io) = tokio::io::duplex(4 * MIB);
-    let hook = Hook::default();
-    let hooked = Hooked {
-        io,
-        hook: hook.clone(),
-    };
-    let mut streams = listen_holding(hooked, 4 * MIB);
+    let hook = hook.clone();
+    let mut streams = listen_holding(Hooked { io, hook }, 4 * MIB);
     let mut raw = Raw::dial(client).await;
     raw.hear(SETTLED).await;
     raw.frame(4, 1, 0, &[]).await;
@@ -1469,23 +1462,35 @@ async fn windows_read_free_while_the_connection_reads_are_raised_without_another
         raw.hear(SETTLED).await;
         stopped.push(next(&mut streams).await);
     }
+    assert_eq!(raw.initial, 16 * KIB as i64);
+    (raw, stopped)
+}
+
+fn read_all(bodies: &mut [RecvStream]) {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    for body in bodies {
+        while let std::task::Poll::Ready(Some(data)) = body.poll_data(&mut cx) {
+            let n = data.unwrap().len();
+            body.flow_control().release_capacity(n).unwrap();
+        }
+    }
+}
+
+fn halves(streams: Vec<Accepted>) -> (Vec<RecvStream>, Vec<server::SendResponse<Bytes>>) {
+    let halves = |(request, respond): Accepted| (request.into_body(), respond);
+    streams.into_iter().map(halves).unzip()
+}
+
+#[tokio::test(start_paused = true)]
+async fn windows_read_free_while_the_connection_reads_are_raised_without_another_frame() {
+    let hook = Hook::default();
+    let (mut raw, stopped) = lowered(&hook).await;
     raw.frame(4, 1, 0, &[]).await;
     raw.hear(SETTLED).await;
-    assert_eq!(raw.initial, 16 * KIB as i64);
-
-    let (mut bodies, mut responses): (Vec<_>, Vec<_>) = stopped
-        .into_iter()
-        .map(|(request, respond)| (request.into_body(), respond))
-        .unzip();
+    let (mut bodies, mut responses) = halves(stopped);
     let (done, all_read) = tokio::sync::oneshot::channel();
     *hook.lock().unwrap() = Some(Box::new(move || {
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        for body in &mut bodies {
-            while let std::task::Poll::Ready(Some(data)) = body.poll_data(&mut cx) {
-                let n = data.unwrap().len();
-                body.flow_control().release_capacity(n).unwrap();
-            }
-        }
+        read_all(&mut bodies);
         let _ = done.send(bodies);
     }));
     let _answer = responses[0]
@@ -1494,4 +1499,29 @@ async fn windows_read_free_while_the_connection_reads_are_raised_without_another
     raw.hear(SETTLED).await;
     let _bodies = all_read.await.unwrap();
     assert_eq!(raw.initial, MIB as i64);
+}
+
+#[tokio::test(start_paused = true)]
+async fn windows_read_free_before_the_lowering_is_acknowledged_are_raised_after_it() {
+    let (mut raw, stopped) = lowered(&Hook::default()).await;
+    let (mut bodies, _responses) = halves(stopped);
+    read_all(&mut bodies);
+    raw.hear(SETTLED).await;
+    raw.frame(4, 1, 0, &[]).await;
+    raw.hear(SETTLED).await;
+    assert_eq!(raw.initial, MIB as i64);
+}
+
+#[tokio::test(start_paused = true)]
+async fn windows_are_raised_once_the_unread_streams_are_let_go_of() {
+    for reset in [true, false] {
+        let (mut raw, stopped) = lowered(&Hook::default()).await;
+        raw.frame(4, 1, 0, &[]).await;
+        raw.hear(SETTLED).await;
+        let (bodies, responses) = halves(stopped);
+        drop(bodies);
+        let _kept = (!reset).then_some(responses);
+        raw.hear(SETTLED).await;
+        assert_eq!(raw.initial, MIB as i64, "reset: {reset}");
+    }
 }

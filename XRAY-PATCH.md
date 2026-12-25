@@ -846,7 +846,8 @@ does the same, so it must tell its probes apart and drop a lost one.
   says there may be something: it is set under that lock, and cleared by the
   look that finds nothing. A window that falls due while the connection reads
   finds no task to wake, so `poll` looks at `Due` once more before it waits.
-  Test: `windows_read_free_while_the_connection_reads_are_raised_without_another_frame`.
+  Unread DATA thrown away with its stream counts as read. Tests: `windows_*` in
+  `receive_budget_tests`, `late_reset_tests`.
 - What a rapid reset holds stays small: a reset stream counts against no
   concurrency limit, and its user lets go only once its task runs. The wait
   ends by itself because a user may rightly hold one for long (a dial, an

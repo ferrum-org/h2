@@ -604,7 +604,6 @@ impl Inner {
         debug_assert!(_res.is_ok());
     }
 
-    /// XRAY PATCH (section 37).
     fn is_unsent_behind(&mut self) -> bool {
         if self.counts.is_unsent_behind() {
             let send = &mut self.actions.send;

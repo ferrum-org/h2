@@ -385,8 +385,6 @@ where
                     };
                     let result = match polled {
                         Poll::Ready(result) => result,
-                        // XRAY PATCH (section 31): it came about after the
-                        // last look, with no task to wake.
                         Poll::Pending if self.inner.may_announce_initial_window() => continue,
                         // The connection is not ready to make progress
                         Poll::Pending => {
@@ -792,8 +790,7 @@ where
     }
 
     /// XRAY PATCH (section 33): whoever accepts, or holds a stream the peer
-    /// has reset, goes first; the latter for a while only. So does what waits
-    /// to be written for closed streams (section 37).
+    /// has reset, goes first; the latter for a while only.
     fn poll_users<T>(
         &mut self,
         cx: &mut Context,

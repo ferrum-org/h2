@@ -22,9 +22,6 @@ const UNACKNOWLEDGED: u64 = 1 << 20;
 /// too much unread: a new tunnel's first request fits.
 const LOWERED_WINDOW: WindowSize = 16 << 10;
 
-/// XRAY PATCH (sections 31, 33): what a connection looks for under the streams'
-/// lock before it reads a frame. Set under that lock where it may have come
-/// about, so that a connection with nothing of it takes no lock.
 #[derive(Debug, Default)]
 pub(crate) struct Due {
     initial_window: AtomicBool,
@@ -838,8 +835,6 @@ impl Recv {
         LOWERED_WINDOW.min(self.full_init_window_sz)
     }
 
-    /// The SETTINGS frame to send, if any. Nothing is due again until what is
-    /// unread or the peer's acknowledgement changes.
     pub fn take_initial_window(&mut self) -> Option<WindowSize> {
         self.due.initial_window.store(false, Relaxed);
         let window = self.due_initial_window()?;
@@ -1394,6 +1389,11 @@ impl Recv {
             }
         }
         stream.settle();
+        if self.note_initial_window() {
+            if let Some(task) = task.take() {
+                task.wake();
+            }
+        }
     }
 
     /// Get the max ID of streams we can receive.

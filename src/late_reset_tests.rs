@@ -2,7 +2,7 @@ use crate::{client, server, Reason};
 
 use bytes::Bytes;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 #[derive(Clone, Copy, Debug)]
 enum Answer {
@@ -194,6 +194,39 @@ async fn cancelled_streams_still_held_make_the_connection_wait() {
             assert!(expected.contains(&held.len()), "{how}: {}", held.len());
         }
     }
+}
+
+async fn greeted() -> (DuplexStream, server::Connection<DuplexStream, bytes::Bytes>) {
+    let (mut near, far) = tokio::io::duplex(1 << 20);
+    let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    hello.extend(frame(4, 0, 0, &[]));
+    near.write_all(&hello).await.unwrap();
+    (near, server::handshake(far).await.unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_burst_of_requests_waits_until_those_before_it_are_accepted() {
+    let (mut near, mut connection) = greeted().await;
+    let sent: Vec<u8> = (0..100).flat_map(|at| request(2 * at + 1)).collect();
+    near.write_all(&sent).await.unwrap();
+    let _first = connection.accept().await.unwrap().unwrap();
+    let read = connection.num_wired_streams();
+    assert!((20..30).contains(&read), "{read}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn streams_cancelled_a_few_at_a_time_make_the_connection_wait() {
+    let (mut near, mut connection) = greeted().await;
+    let mut held = Vec::new();
+    for at in 0..1500 {
+        let mut sent = request(2 * at + 1);
+        sent.extend(frame(3, 0, 2 * at + 1, &8u32.to_be_bytes()));
+        near.write_all(&sent).await.unwrap();
+        while let Ok(stream) = tokio::time::timeout(Duration::ZERO, connection.accept()).await {
+            held.push(stream.unwrap().unwrap());
+        }
+    }
+    assert!((1024..1100).contains(&held.len()), "{}", held.len());
 }
 
 fn request(stream: u32) -> Vec<u8> {
