@@ -888,14 +888,32 @@ cleanup assertion is weakened.
 
 - `codec/framed_read.rs` (`prepare_read_buffer`): once a DATA frame past
   8 KiB came, an empty read buffer is reserved for one more like it, up to
-  16 KiB and a frame head. It goes when nothing is left to read.
+  16 KiB and a frame head, out of the one before if its frames are gone. One
+  larger than an 8 KiB frame goes when nothing is left to read; a smaller one
+  stays, or a server took one more for each frame of a Go client's upload.
+  A frame that is all of its buffer takes it whole: a cut would allocate
+  the count of its owners.
 - Why: tokio-util's buffer starts with 8192 bytes and a Go client's DATA frame
   is 8201. Each frame came 9 bytes short, so the codec took a larger buffer
   and moved the whole frame there: one copy of every byte, and the frame
   still had a buffer to itself.
-- `fills_its_buffer`: a frame that starts its buffer and is 15/16 of it or
-  more says so (`frame::Data`), and is not copied by section 31. An arena's
-  frames never are.
+- `Frames` cuts the frames instead of tokio-util's `LengthDelimitedCodec`,
+  which reserved a new buffer behind each frame: that buffer's size was then
+  taken for a part of the frame's own, so hardly any frame counted as filling
+  its buffer and all of them were still copied. `Frames` reserves nothing
+  behind a frame, and one the rest of the buffer has no room for starts a
+  buffer of its size (8 KiB at least). With an arena the buffer grows as before.
+  Test: `a_large_frame_nobody_reads_takes_memory_once`.
+- `BufferUse` (`frame::Data`) says what a frame's buffer holds besides it. One
+  that starts its buffer and leaves a 32nd of it at most is not copied by
+  section 31. One that 8 KiB would do for, cut from a larger buffer, is copied
+  always, not only behind 64 KiB of unread: a 1000-byte frame after a 16 KiB one
+  held 16 KiB, twice what it did before this section. An arena's frames are
+  neither.
+  Test: `small_frames_between_large_ones_hold_little_more_than_they_are`.
+- After the last large frame an empty read buffer is 8 KiB again. It is never
+  left without room: `reserve(1)` on an empty `BytesMut` takes 8 bytes, and
+  every frame that ended with its buffer cost one more read.
 - Not with an arena, and not for a connection whose last frame was anything
   else: how many WINDOW_UPDATEs one read takes decides how a sender's streams
   share the connection (`growth_tests`).
