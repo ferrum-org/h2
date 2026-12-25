@@ -1,7 +1,7 @@
 use super::budget::Account;
 use super::*;
 use crate::codec::UserError;
-use crate::frame::{PushPromiseHeaderError, Reason, DEFAULT_INITIAL_WINDOW_SIZE};
+use crate::frame::{BufferUse, PushPromiseHeaderError, Reason, DEFAULT_INITIAL_WINDOW_SIZE};
 use crate::proto;
 
 use bytes::BytesMut;
@@ -1127,7 +1127,7 @@ impl Recv {
             return Ok(());
         }
 
-        let fills_its_buffer = frame.fills_its_buffer();
+        let buffer_use = frame.buffer_use();
         let mut payload = frame.into_payload();
         let joined = payload.len() < SMALL_DATA
             && match stream.pending_recv.back_mut(&mut self.buffer) {
@@ -1135,10 +1135,15 @@ impl Recv {
                 _ => false,
             };
         if !joined {
-            if self.account.is_some()
-                && !fills_its_buffer
-                && stream.in_flight_recv_data > super::budget::COPIED_PAST
-            {
+            let copied = match buffer_use {
+                BufferUse::Fills => false,
+                BufferUse::Shares => {
+                    self.account.is_some()
+                        && stream.in_flight_recv_data > super::budget::COPIED_PAST
+                }
+                BufferUse::Wastes => true,
+            };
+            if copied {
                 payload = Bytes::copy_from_slice(&payload);
             }
             let event = Event::Data(DataEvent::Frame(payload));

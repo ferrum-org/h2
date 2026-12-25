@@ -1,4 +1,4 @@
-use crate::frame::{self, Frame, Kind, Reason};
+use crate::frame::{self, BufferUse, Frame, Kind, Reason};
 use crate::frame::{
     DEFAULT_MAX_FRAME_SIZE, DEFAULT_SETTINGS_HEADER_TABLE_SIZE, MAX_MAX_FRAME_SIZE,
 };
@@ -21,8 +21,8 @@ use tokio_util::codec::{Decoder, FramedRead as InnerFramedRead};
 // 16 MB "sane default" taken from golang http2
 const DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: usize = 16 << 20;
 
-/// What tokio-util's read buffer starts with.
 const READ_BUFFER: usize = 8 << 10;
+const MAX_SMALL_BUFFER: usize = READ_BUFFER + frame::HEADER_LEN;
 const MAX_READ_BUFFER: usize = DEFAULT_MAX_FRAME_SIZE as usize + frame::HEADER_LEN;
 
 #[derive(Debug)]
@@ -42,22 +42,17 @@ pub struct FramedRead<T> {
     arena_needed: usize,
     oversized_read: bool,
 
-    // XRAY PATCH (section 35): the size of the last frame, if it was DATA past
-    // READ_BUFFER.
     large_data: Option<usize>,
-    // Where the next frame starts, unless the read buffer is another by then.
+    buffer_size: usize,
     next_frame_at: usize,
 
     // The second of two coalesced WINDOW_UPDATE runs, returned next.
     window_update: Option<frame::WindowUpdate>,
 }
 
-/// XRAY PATCH (section 35): cuts whole frames, heads included, out of the read
-/// buffer.
 #[derive(Debug)]
 pub struct Frames {
     max_payload: usize,
-    // The length of the frame whose head has come.
     frame: Option<usize>,
     arena: bool,
 }
@@ -174,6 +169,7 @@ impl<T> FramedRead<T> {
             arena_needed: 0,
             oversized_read: false,
             large_data: None,
+            buffer_size: READ_BUFFER,
             next_frame_at: 0,
             window_update: None,
         }
@@ -218,30 +214,47 @@ impl<T> FramedRead<T> {
         self.inner.decoder_mut().arena = timeout.is_some();
     }
 
-    /// XRAY PATCH (section 35): an empty read buffer takes a DATA frame like
-    /// the last one whole.
     fn prepare_read_buffer(&mut self) {
-        if let Some(size) = self.large_data {
-            let buffer = self.inner.read_buffer_mut();
-            if buffer.is_empty() && buffer.capacity() < size && !buffer.try_reclaim(size) {
-                *buffer = BytesMut::with_capacity(size);
+        let buffer = self.inner.read_buffer_mut();
+        if self.arena_timeout.is_some() || !buffer.is_empty() {
+            return;
+        }
+        let (size, enough) = match self.large_data {
+            Some(size) => (size, buffer.capacity() >= size),
+            None if self.buffer_size > MAX_SMALL_BUFFER => {
+                *buffer = BytesMut::new();
+                (READ_BUFFER, false)
             }
+            None => (READ_BUFFER, buffer.capacity() > 0),
+        };
+        if !enough && !buffer.try_reclaim(size) {
+            *buffer = BytesMut::with_capacity(size);
+            self.buffer_size = size;
         }
     }
 
     fn drop_large_buffer(&mut self) {
         let buffer = self.inner.read_buffer_mut();
-        let large = buffer.capacity() > READ_BUFFER + frame::HEADER_LEN;
-        if self.large_data.is_some() && buffer.is_empty() && large {
+        if self.large_data.is_some() && buffer.is_empty() && buffer.capacity() > MAX_SMALL_BUFFER {
             *buffer = BytesMut::new();
         }
     }
 
-    /// XRAY PATCH (section 35): a frame that starts its buffer and leaves a
-    /// sixteenth of it at most.
-    fn fills_its_buffer(&self, frame: &BytesMut) -> bool {
-        let buffer = frame.len() + self.inner.read_buffer().capacity();
-        frame.as_ptr() as usize != self.next_frame_at && frame.len() >= buffer - buffer / 16
+    fn buffer_use(&mut self, frame: &BytesMut) -> BufferUse {
+        let starts_buffer = frame.as_ptr() as usize != self.next_frame_at;
+        if starts_buffer {
+            self.buffer_size = frame.len() + self.inner.read_buffer().capacity();
+        }
+        let size = self.buffer_size;
+        if self.arena_timeout.is_some() {
+            BufferUse::Shares
+        } else if starts_buffer && frame.len() >= size - size / 32 {
+            BufferUse::Fills
+        } else if size > MAX_SMALL_BUFFER && frame.len() <= MAX_SMALL_BUFFER {
+            BufferUse::Wastes
+        } else {
+            BufferUse::Shares
+        }
     }
 
     fn prepare_read_arena(&mut self) {
@@ -713,7 +726,7 @@ where
                 }
             }
 
-            let fills_its_buffer = self.fills_its_buffer(&bytes);
+            let buffer_use = self.buffer_use(&bytes);
             self.next_frame_at = self.inner.read_buffer().as_ptr() as usize;
 
             tracing::trace!(read.bytes = bytes.len());
@@ -725,7 +738,7 @@ where
                     return Poll::Ready(Some(Ok(first.into())));
                 }
                 if let Frame::Data(data) = &mut frame {
-                    data.set_fills_its_buffer(fills_its_buffer);
+                    data.set_buffer_use(buffer_use);
                 }
                 return Poll::Ready(Some(Ok(frame)));
             }

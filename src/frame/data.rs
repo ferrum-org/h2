@@ -13,7 +13,14 @@ pub struct Data<T = Bytes> {
     data: T,
     flags: DataFlags,
     pad_len: Option<u8>,
-    fills_its_buffer: bool,
+    buffer_use: BufferUse,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BufferUse {
+    Fills,
+    Shares,
+    Wastes,
 }
 
 impl<T: PartialEq> PartialEq for Data<T> {
@@ -42,7 +49,7 @@ impl<T> Data<T> {
             data: payload,
             flags: DataFlags::default(),
             pad_len: None,
-            fills_its_buffer: false,
+            buffer_use: BufferUse::Shares,
         }
     }
 
@@ -122,7 +129,7 @@ impl<T> Data<T> {
             data: f(self.data),
             flags: self.flags,
             pad_len: self.pad_len,
-            fills_its_buffer: self.fills_its_buffer,
+            buffer_use: self.buffer_use,
         }
     }
 }
@@ -148,17 +155,16 @@ impl Data<Bytes> {
             data: payload,
             flags,
             pad_len,
-            fills_its_buffer: false,
+            buffer_use: BufferUse::Shares,
         })
     }
 
-    /// XRAY PATCH (section 35): holding the payload holds little else.
-    pub(crate) fn fills_its_buffer(&self) -> bool {
-        self.fills_its_buffer
+    pub(crate) fn buffer_use(&self) -> BufferUse {
+        self.buffer_use
     }
 
-    pub(crate) fn set_fills_its_buffer(&mut self, fills: bool) {
-        self.fills_its_buffer = fills;
+    pub(crate) fn set_buffer_use(&mut self, buffer_use: BufferUse) {
+        self.buffer_use = buffer_use;
     }
 
     pub(crate) fn flow_controlled_len(&self) -> usize {
@@ -182,7 +188,7 @@ mod tests {
             data: Bytes::copy_from_slice(data),
             flags: DataFlags::default(),
             pad_len,
-            fills_its_buffer: false,
+            buffer_use: BufferUse::Shares,
         }
     }
 

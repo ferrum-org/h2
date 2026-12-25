@@ -130,3 +130,50 @@ async fn a_large_frame_nobody_reads_takes_memory_once() {
         assert!(times <= FRAMES + FRAMES / 4, "{} times, {}", times, size);
     }
 }
+
+#[tokio::test]
+async fn small_frames_between_large_ones_hold_little_more_than_they_are() {
+    const STREAMS: u8 = 100;
+    const ROUNDS: usize = 20;
+    const SMALL: usize = 1_000;
+    const ENTRY: usize = 512;
+    for large in [9_000, 16_384] {
+        let budget = h2::ReceiveBudget::new(64 << 20);
+        let (mut connection, mut peer, (read, _response)) = upload(&budget, 16 << 20).await;
+        let mut read = read.into_body();
+        let mut unread = Vec::new();
+        for stream in 1..=STREAMS {
+            let head = [0x83, 0x86, 0x84, 0x41, 1, b'a'];
+            let open = frame(1, 4, 2 * stream + 1, &head);
+            peer.write_all(&open).await.unwrap();
+            unread.push(connection.accept().await.unwrap().unwrap());
+        }
+        let held = HELD.with(Cell::get);
+        for _ in 0..ROUNDS {
+            for stream in 1..=STREAMS {
+                for piece in [
+                    frame(0, 0, 1, &vec![0; large]),
+                    frame(0, 0, 2 * stream + 1, &[0; SMALL]),
+                ] {
+                    peer.write_all(&piece).await.unwrap();
+                }
+                let mut left = large;
+                while left > 0 {
+                    let data = poll_fn(|cx| {
+                        assert!(connection.poll_accept(cx).is_pending());
+                        read.poll_data(cx)
+                    });
+                    let data = data.await.unwrap().unwrap();
+                    left -= data.len();
+                    read.flow_control().release_capacity(data.len()).unwrap();
+                }
+            }
+        }
+        let idle = poll_fn(|cx| Poll::Ready(connection.poll_accept(cx).is_pending()));
+        assert!(idle.await);
+        let held = (HELD.with(Cell::get) - held) as usize;
+        let frames = STREAMS as usize * ROUNDS;
+        let most = frames * (SMALL + ENTRY);
+        assert!(held <= most, "{} of {} held, {}", held, most, large);
+    }
+}
