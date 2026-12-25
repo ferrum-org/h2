@@ -84,6 +84,23 @@ async fn read_at(body: &mut RecvStream, rate: usize, until: Instant) -> usize {
     got
 }
 
+/// Time the network cost the reader is lost to it: it catches up on 5 ms.
+async fn read_evenly(body: &mut RecvStream, rate: usize, period: Duration) -> usize {
+    let (until, mut got) = (Instant::now() + period, 0);
+    let mut busy = Instant::now();
+    while Instant::now() < until {
+        let data = body.data().await.unwrap().unwrap();
+        got += data.len();
+        body.flow_control().release_capacity(data.len()).unwrap();
+        busy = busy.max(Instant::now() - Duration::from_millis(5))
+            + Duration::from_nanos(data.len() as u64 * 1_000_000_000 / rate as u64);
+        if busy > Instant::now() + Duration::from_millis(2) {
+            tokio::time::sleep_until(busy).await;
+        }
+    }
+    got
+}
+
 async fn echo((request, mut respond): Accepted) {
     let mut body = request.into_body();
     let response = respond.send_response(http::Response::new(()), false);
@@ -231,23 +248,58 @@ async fn a_reader_behind_the_network_gets_no_more_than_1_mib() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_reader_that_falls_behind_gives_its_window_back() {
+async fn a_reader_that_falls_behind_is_never_short_of_its_own_pace() {
     let (client, server) = link(ROUND_TRIP);
-    let budget = ReceiveBudget::new(256 * MIB);
-    let mut streams = listen(server, &budget);
+    let mut streams = listen(server, &ReceiveBudget::new(256 * MIB));
     let sender = dial(client, None).await;
     let _responses = uploads(&sender, 1, 1024 * MIB).await;
     let (request, _respond) = next(&mut streams).await;
     let mut body = request.into_body();
     read(&mut body, 128 * MIB).await;
-    let grown = 256 * MIB - budget.free();
-    assert!(grown > 2 * MIB, "{grown}");
+    let start = Instant::now();
     for _ in 0..256 {
         read(&mut body, MIB).await;
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    let grown = 256 * MIB - budget.free();
-    assert!(grown <= MIB, "{grown}");
+    let took = start.elapsed();
+    assert!(took < Duration::from_millis(6500), "{took:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_slower_than_the_path_gets_all_it_can_read_and_no_wider_a_window() {
+    for round_trip in [2 * ROUND_TRIP, 4 * ROUND_TRIP] {
+        for pace in [15, 25, 35] {
+            let (client, server) = link(round_trip);
+            let budget = ReceiveBudget::new(256 * MIB);
+            let mut streams = listen(server, &budget);
+            let sender = dial(client, None).await;
+            let _responses = uploads(&sender, 1, 1024 * MIB).await;
+            let (request, _respond) = next(&mut streams).await;
+            let mut body = request.into_body();
+            let rate = pace * 1_000_000;
+            read_evenly(&mut body, rate, SETTLED).await;
+            let got = read_evenly(&mut body, rate, SETTLED).await;
+            let asked = 5 * rate;
+            assert!(got > asked / 100 * 97, "{got} of {asked}, {round_trip:?}");
+            let grown = 256 * MIB - budget.free();
+            let on_the_way = rate / 1000 * round_trip.as_millis() as usize;
+            assert!(grown < 3 * on_the_way, "{grown}, {on_the_way} on the way");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_stream_grows_by_a_quarter_of_the_budget() {
+    let (client, server) = link(4 * ROUND_TRIP);
+    let budget = ReceiveBudget::new(16 * MIB);
+    let mut streams = listen(server, &budget);
+    let sender = dial(client, None).await;
+    let _responses = uploads(&sender, 1, 256 * MIB).await;
+    let (request, _respond) = next(&mut streams).await;
+    let mut body = request.into_body();
+    read(&mut body, 128 * MIB).await;
+    let grown = 16 * MIB - budget.free();
+    assert!((2 * MIB..=5 * MIB).contains(&grown), "{grown}");
 }
 
 #[tokio::test(start_paused = true)]
