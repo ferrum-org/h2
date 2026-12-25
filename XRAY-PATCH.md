@@ -749,8 +749,18 @@ does the same, so it must tell its probes apart and drop a lost one.
   of 0. Frames are always read, so PING and SETTINGS are answered at once. What
   was granted before still comes: a client holds at most the budget and a
   connection window for each connection, and a server, whose connection window
-  is no bound, the windows its streams had grown to: 96 of them that spoke
-  again at once held 469 MiB of a budget of 32 until they were reset.
+  is no bound, the windows its streams had grown to.
+- What those windows promise past 1 MiB a stream is one more sum of the budget
+  (`promised`), a silent stream's included: a stream takes up to a quarter of
+  what is left of it (`Loan::most_growth`) and gives it back as its window
+  shrinks or it ends. So streams that speak again all at once are sent at most
+  the budget and 1 MiB each, over any number of connections. Without it 160
+  that had grown and fallen silent held 1666 MiB of a budget of 192; now 381.
+  The price: next to 8 such streams a new one is as fast as alone, next to 40
+  its window stays near 1 MiB (32 MiB in 4.7 s at 100 ms, 1.3 s alone).
+  A connection's window grows to 1 MiB and a quarter of what is left of the sum
+  (`Account::connection_max`), but is not added to it: it lets in no more than
+  the windows of its streams, which are.
 - A stream that holds more than 1 MiB unread gets no WINDOW_UPDATE while half
   the budget is spent (`Recv::has_enough`), and gets it as it is read below
   that. Without it 28 of 100 applications that read 10 KB/s each were reset:
@@ -929,7 +939,12 @@ cleanup assertion is weakened.
 `ReceiveBudget` and the same shares as section 31's `Account`: ferrum's HTTP/3
 connections and its HTTP/2 ones take from one budget. `ReceiveAccount::room`
 waits until bytes it refused can be had: a connection that is out of credit
-because of them gets no data, so nothing else would make it ask again.
+because of them gets no data, so nothing else would make it ask again. What it
+takes for growth is in the sum of promised windows, not in what is unread: 419
+MiB of windows without a byte of data made HTTP/2 streams give theirs back and
+be reset. `give` does not say which of the two it returns, and takes it from
+the unread bytes first, so those are never counted for longer than they are
+there.
 
 ## 38. A browser's window grows once its server is out of credit
 

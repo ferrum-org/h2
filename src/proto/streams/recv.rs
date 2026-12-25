@@ -874,13 +874,13 @@ impl Recv {
     }
 
     pub fn wider_connection_window(&self, growth: WindowSize) -> Option<WindowSize> {
-        let max = self.account.as_ref().map(Account::max)?;
+        let max = self.account.as_ref().map(Account::connection_max)?;
         let grows = growth > 0 && !self.is_browser();
         (grows && self.full_connection_window() < max).then_some(max)
     }
 
     fn widen_connection(&mut self) {
-        let max = self.account.as_ref().map_or(0, Account::max);
+        let max = self.account.as_ref().map_or(0, Account::connection_max);
         let window = self.full_connection_window();
         let start = window - self.widened;
         let wide = max.saturating_add(FlowControl::held_back(self.window_updates, start));

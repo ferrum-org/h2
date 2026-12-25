@@ -68,6 +68,7 @@ impl Pool {
 pub struct ReceiveBudget {
     pool: Pool,
     unread: Pool,
+    promised: Pool,
     silent: Mutex<Silent>,
     start: Instant,
     freed: Notify,
@@ -139,6 +140,7 @@ impl ReceiveBudget {
         Arc::new(ReceiveBudget {
             pool: Pool::new(size),
             unread: Pool::new(size),
+            promised: Pool::new(size),
             silent: Default::default(),
             start: Instant::now(),
             freed: Notify::new(),
@@ -261,6 +263,7 @@ pub struct ReceiveAccount {
     budget: Arc<ReceiveBudget>,
     used: AtomicUsize,
     own: AtomicUsize,
+    unread: AtomicUsize,
     refused: Notify,
 }
 
@@ -271,6 +274,7 @@ impl ReceiveAccount {
             budget: budget.clone(),
             used: Default::default(),
             own: Default::default(),
+            unread: Default::default(),
             refused: Notify::new(),
         }
     }
@@ -287,12 +291,17 @@ impl ReceiveAccount {
         let own = most.min(self.own_left());
         self.own.fetch_add(own, SeqCst);
         self.used.fetch_add(own, SeqCst);
-        own + self.take_shared(most - own)
+        let promised = self.budget.promised.take(most - own);
+        let shared = self.take_shared(promised);
+        self.budget.promised.give(promised - shared);
+        own + shared
     }
 
     /// Takes up to `most` bytes for unread data.
     pub fn take_unread(&self, most: usize) -> usize {
         let taken = self.take_shared(self.unread_room().min(most));
+        self.unread.fetch_add(taken, SeqCst);
+        self.budget.unread.add(taken);
         if taken < most {
             self.refused.notify_one();
         }
@@ -318,7 +327,10 @@ impl ReceiveAccount {
         self.own.fetch_sub(own, SeqCst);
         self.used.fetch_sub(bytes, SeqCst);
         self.budget.give(bytes - own);
-        self.budget.give_unread(bytes - own);
+        let unread = (bytes - own).min(self.unread.load(SeqCst));
+        self.unread.fetch_sub(unread, SeqCst);
+        self.budget.give_unread(unread);
+        self.budget.promised.give(bytes - own - unread);
     }
 
     fn own_left(&self) -> usize {
@@ -331,7 +343,6 @@ impl ReceiveAccount {
 
     fn take_shared(&self, most: usize) -> usize {
         let taken = self.budget.pool.take(most);
-        self.budget.unread.add(taken);
         self.used.fetch_add(taken, SeqCst);
         taken
     }
@@ -387,6 +398,11 @@ impl Account {
 
     pub(super) fn max(&self) -> WindowSize {
         self.max
+    }
+
+    pub(super) fn connection_max(&self) -> WindowSize {
+        let promised = self.budget.promised.free() / STREAM_PART;
+        (OWN + promised).min(self.max as usize) as WindowSize
     }
 
     pub(super) fn count_waits_from(&self, start: WindowSize) {
@@ -465,6 +481,7 @@ pub(super) struct Loan {
     lender: Option<Lender>,
     own: usize,
     shared: usize,
+    promised: usize,
     silent_since: Option<u64>,
     growth: WindowSize,
     earned: WindowSize,
@@ -609,11 +626,23 @@ impl Loan {
         self.borrow(account, own, shared);
         let more = (covered + own + shared) as WindowSize;
         self.growth += more;
+        self.count_promised();
         read + more
+    }
+
+    fn count_promised(&mut self) {
+        let past_own = (self.growth as usize).saturating_sub(OWN);
+        if let Some(lender) = &self.lender {
+            lender.budget.promised.add(past_own);
+            lender.budget.promised.give(self.promised);
+            self.promised = past_own;
+        }
     }
 
     fn most_growth(&self, account: &Account) -> WindowSize {
         let part = (account.budget.free_for_growth() + self.shared) / STREAM_PART;
+        let promised = (account.budget.promised.free() + self.promised) / STREAM_PART;
+        let part = part.min(OWN + promised);
         let most = part.max(self.growth as usize + account.own_left());
         most.min(self.earned as usize) as WindowSize
     }
@@ -628,6 +657,9 @@ impl Loan {
     }
 
     fn settle(&mut self, held: WindowSize) {
+        if self.promised > 0 {
+            self.count_promised();
+        }
         let counted = self.own + self.shared;
         let back = counted.saturating_sub(self.growth.max(held) as usize);
         let Some(lender) = self.lender.as_ref().filter(|_| back > 0) else {
