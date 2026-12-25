@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, Weak};
-use tokio::sync::{futures::OwnedNotified, Notify};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 pub(super) const COPIED_PAST: WindowSize = 64 << 10;
@@ -18,7 +18,7 @@ const STREAM_PART: usize = 4;
 const NOT_FOR_GROWTH: usize = 8;
 const SHARE: usize = 256 << 10;
 const COUNTED_EVERY: usize = 64 << 10;
-const STOPPED_SECONDS: u64 = 11;
+const UNREAD_SECONDS: u64 = 31;
 
 #[derive(Debug)]
 struct Pool {
@@ -42,6 +42,10 @@ impl Pool {
 
     fn add(&self, bytes: usize) {
         self.used.fetch_add(bytes, SeqCst);
+    }
+
+    fn is_half_spent(&self) -> bool {
+        self.used.load(SeqCst) >= self.size / 2
     }
 
     fn is_full(&self) -> bool {
@@ -68,14 +72,58 @@ pub struct ReceiveBudget {
     start: Instant,
     freed: Notify,
     holders: Mutex<BTreeMap<usize, Weak<Mutex<Inner>>>>,
-    full_since: Mutex<Option<u64>>,
-    no_longer_full: Arc<Notify>,
+    no_longer_full: Notify,
+    watched: AtomicBool,
+}
+
+#[derive(Debug)]
+pub(super) struct Unread {
+    pub(super) since: u64,
+    pub(super) held: WindowSize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct LongestUnread {
-    pub(super) since: u64,
-    pub(super) held: Reverse<WindowSize>,
+pub(super) struct Turn {
+    wait: u64,
+    held: Reverse<WindowSize>,
+    since: u64,
+}
+
+impl Unread {
+    pub(super) fn turn(self, now: u64) -> Turn {
+        Turn {
+            wait: (self.since + UNREAD_SECONDS).saturating_sub(now),
+            held: Reverse(self.held),
+            since: self.since,
+        }
+    }
+}
+
+struct Watch<'a>(&'a ReceiveBudget);
+
+impl Watch<'_> {
+    async fn until_there_is_room(self) {
+        let Watch(budget) = self;
+        loop {
+            let mut room = std::pin::pin!(budget.no_longer_full.notified());
+            room.as_mut().enable();
+            if !budget.unread.is_full() {
+                return budget.pay_connections();
+            }
+            match budget.cancel_longest_unread() {
+                None => tokio::task::yield_now().await,
+                Some(wait) => {
+                    let _ = tokio::time::timeout(wait, room).await;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Watch<'_> {
+    fn drop(&mut self) {
+        self.0.watched.store(false, SeqCst);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -95,8 +143,8 @@ impl ReceiveBudget {
             start: Instant::now(),
             freed: Notify::new(),
             holders: Default::default(),
-            full_since: Default::default(),
-            no_longer_full: Default::default(),
+            no_longer_full: Notify::new(),
+            watched: Default::default(),
         })
     }
 
@@ -124,37 +172,48 @@ impl ReceiveBudget {
         self.start.elapsed().as_secs() + 1
     }
 
-    /// Resets the stream nobody has read for longest, or says when to ask
-    /// again.
-    pub(crate) fn cancel_longest_unread(&self) -> Option<Duration> {
-        let mut full_since = self.full_since.lock().unwrap();
-        if !self.unread.is_full() {
-            return None;
+    fn watch(self: &Arc<Self>) {
+        if self.watched.load(SeqCst) || self.watched.swap(true, SeqCst) {
+            return;
         }
-        let now = self.second();
-        let since = full_since.filter(|&since| now < since + 2 * STOPPED_SECONDS);
-        let since = *full_since.insert(since.unwrap_or(now));
-        let wait = |since: u64| Duration::from_secs(since + STOPPED_SECONDS - now);
-        if now < since + STOPPED_SECONDS {
-            return Some(wait(since));
-        }
-        let holders: Vec<_> = (self.holders.lock().unwrap().values())
-            .filter_map(Weak::upgrade)
-            .collect();
-        let longest = holders.iter().filter_map(|holder| {
-            let unread = holder.lock().ok()?.longest_unread()?;
-            Some((unread, holder))
+        let budget = self.clone();
+        tokio::spawn(async move {
+            Watch(&budget).until_there_is_room().await;
+            while budget.unread.is_full() && !budget.watched.swap(true, SeqCst) {
+                Watch(&budget).until_there_is_room().await;
+            }
         });
-        let Some((unread, holder)) = longest.min_by_key(|longest| longest.0) else {
-            return Some(Duration::from_secs(STOPPED_SECONDS));
+    }
+
+    fn connections(&self) -> Vec<Arc<Mutex<Inner>>> {
+        let holders = self.holders.lock().unwrap();
+        holders.values().filter_map(Weak::upgrade).collect()
+    }
+
+    fn pay_connections(&self) {
+        for connection in self.connections() {
+            if let Ok(mut connection) = connection.lock() {
+                connection.pay_connection();
+            }
+        }
+    }
+
+    fn cancel_longest_unread(&self) -> Option<Duration> {
+        let now = self.second();
+        let connections = self.connections();
+        let first = connections.iter().filter_map(|connection| {
+            let turn = connection.lock().ok()?.first_unread(now)?;
+            Some((turn, connection))
+        });
+        let Some((turn, connection)) = first.min_by_key(|first| first.0) else {
+            return Some(Duration::from_secs(UNREAD_SECONDS));
         };
-        if now < unread.since + STOPPED_SECONDS {
-            return Some(wait(unread.since));
+        if turn.wait > 0 {
+            return Some(Duration::from_secs(turn.wait));
         }
-        if let Ok(mut holder) = holder.lock() {
-            holder.cancel_unread(unread);
+        if let Ok(mut connection) = connection.lock() {
+            connection.cancel_unread(turn, now);
         }
-        *full_since = Some(now - STOPPED_SECONDS);
         None
     }
 
@@ -355,12 +414,16 @@ impl Account {
         self.unread = unread;
     }
 
+    pub(super) fn is_half_spent(&self) -> bool {
+        self.budget.unread.is_half_spent()
+    }
+
     pub(super) fn is_over(&self) -> bool {
         self.unread > SHARE && self.budget.unread.is_full()
     }
 
-    pub(super) fn no_longer_full(&self) -> OwnedNotified {
-        self.budget.no_longer_full.clone().notified_owned()
+    pub(super) fn watch(&self) {
+        self.budget.watch();
     }
 
     pub(super) fn hold_for(&self, connection: &Arc<Mutex<Inner>>) {

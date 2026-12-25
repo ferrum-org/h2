@@ -1,4 +1,4 @@
-use super::budget::LongestUnread;
+use super::budget::Turn;
 use super::recv::RecvHeaderBlockError;
 use super::store::{self, Entry, Resolve, Store};
 use super::{
@@ -15,7 +15,6 @@ use bytes::{Buf, Bytes};
 use http::{HeaderMap, Request, Response};
 use std::task::{Context, Poll, Waker};
 use tokio::io::AsyncWrite;
-use tokio::sync::futures::OwnedNotified;
 
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
@@ -75,7 +74,6 @@ pub(crate) enum Behind {
     Accept,
     Cancelled,
     Unsent,
-    Stopped(OwnedNotified),
 }
 
 /// Outcome of receiving a frame that can open a stream.
@@ -240,15 +238,12 @@ where
     /// woken as a stream is accepted or let go of.
     pub fn behind(&mut self, cx: &Context) -> Option<Behind> {
         let me = &mut *self.inner.lock().unwrap();
-        let server = me.counts.peer().is_server();
-        let behind = if server && me.actions.recv.is_accept_behind() {
+        let behind = if me.actions.recv.is_accept_behind() {
             Behind::Accept
-        } else if server && me.counts.is_cancelled_behind() {
+        } else if me.counts.is_cancelled_behind() {
             Behind::Cancelled
-        } else if server && me.is_unsent_behind() {
+        } else if me.is_unsent_behind() {
             Behind::Unsent
-        } else if let Some(no_longer_full) = me.actions.recv.stopped() {
-            Behind::Stopped(no_longer_full)
         } else {
             me.actions.recv.due.set_users(false);
             return None;
@@ -620,16 +615,25 @@ impl Inner {
         self.counts.is_unsent_behind()
     }
 
-    pub(super) fn longest_unread(&mut self) -> Option<LongestUnread> {
+    pub(super) fn first_unread(&mut self, now: u64) -> Option<Turn> {
         let recv = &self.actions.recv;
-        Some(self.store.find_first(|stream| recv.unread(stream))?.0)
+        let turn = |stream: &Stream| Some(recv.unread(stream)?.turn(now));
+        Some(self.store.find_first(turn)?.0)
     }
 
-    pub(super) fn cancel_unread(&mut self, unread: LongestUnread) {
+    pub(super) fn pay_connection(&mut self) {
+        let Actions { recv, task, .. } = &mut self.actions;
+        recv.pay_connection(task);
+    }
+
+    pub(super) fn cancel_unread(&mut self, turn: Turn, now: u64) {
         let Actions {
             recv, send, task, ..
         } = &mut self.actions;
-        let chosen = |stream: &Stream| recv.unread(stream).filter(|&u| u == unread);
+        let chosen = |stream: &Stream| {
+            let own = recv.unread(stream)?.turn(now);
+            Some(own).filter(|&own| own == turn)
+        };
         let Some((_, stream)) = self.store.find_first(chosen) else {
             return;
         };

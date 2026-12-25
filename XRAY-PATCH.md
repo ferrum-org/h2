@@ -296,11 +296,16 @@ does the same, so it must tell its probes apart and drop a lost one.
   `release_closed_capacity`, `clear_recv_buffer`), `proto/streams/mod.rs`,
   `proto/streams/stream.rs` (`conn_owed`), `proto/connection.rs`,
   `client.rs` (`Builder::connection_window_on_receive`): with it, or with a
-  receive budget (section 31), `recv_data` returns the connection part of a
+  receive budget that is not full (section 31), `recv_data` returns the connection part of a
   DATA frame's credit as soon as it is accepted, and releasing (or dropping)
   the data returns only the stream part. Each stream is still bounded by its
-  own window. Off by default; `xray_grpc` enables it on its client when that
-  has a pool of stream windows (section 18).
+  own window. Past a full budget what is read, by any stream, pays the
+  connection (`Recv::pay_for`), and all is paid once there is room. While credit
+  is owed, a browser's receive rule (section 23) sends it once more of it is
+  unclaimed than the peer has left (`FlowControl::check_short`): Chromium's rule
+  waits for half the full window, and credit short of that would never go.
+  Off by default; `xray_grpc` enables it on its client when that has a pool of
+  stream windows (section 18).
 - Why: upstream returns connection credit only when the application reads,
   and gRPC's connection window equals its stream window. One tunnel whose
   reader stalls (a frozen Android app, a paused player, a slow upload
@@ -315,7 +320,8 @@ does the same, so it must tell its probes apart and drop a lost one.
   `vendor_patches::connection_credit_on_receipt_lets_the_other_streams_go_on`
   and `stalled_tunnel_isolation`.
 - What bounds it: section 31; unbounded, gRPC's way, a client buffers every
-  stream's window.
+  stream's window. Test:
+  `flow_control::browser_tests::past_the_limit_credit_goes_once_more_than_the_peer_has_left`.
 
 ## 15. Go's HPACK encoding choices
 
@@ -738,17 +744,28 @@ does the same, so it must tell its probes apart and drop a lost one.
 - So streams that speak again all at once may be sent more than the budget.
   What is really unread is counted apart, by connection, every 64 KiB
   (`Account::count_unread`). While that fills the budget, a connection that
-  holds more than 256 KiB is not read (`Behind::Stopped`), writes on, and is
-  read again as soon as there is room. All connections together hold at most
-  the budget and 336 KiB each.
-- PING and WINDOW_UPDATE wait behind the DATA not read, and x/net gives a
-  connection up after 15 s without an answer. So once the budget has been full
-  for 10 to 11 s, streams nobody has read for as long are reset with CANCEL
-  until it is not, one at a time: first the one unread for longest among all
-  the connections that hold more than 256 KiB, then, within the same second,
-  the largest (`ReceiveBudget::cancel_longest_unread`). The reader gets the
-  error at once, not what was left: no body ends early as if whole. One that is read,
-  however slowly, is never reset, and none is while the budget has room.
+  holds more than 256 KiB gets no credit for DATA on receipt, only for what is
+  read, and one with `hold_new_streams_past` announces an INITIAL_WINDOW_SIZE
+  of 0. Frames are always read, so PING and SETTINGS are answered at once. What
+  was granted before still comes: a client holds at most the budget and a
+  connection window for each connection, and a server, whose connection window
+  is no bound, the windows its streams had grown to: 96 of them that spoke
+  again at once held 469 MiB of a budget of 32 until they were reset.
+- A stream that holds more than 1 MiB unread gets no WINDOW_UPDATE while half
+  the budget is spent (`Recv::has_enough`), and gets it as it is read below
+  that. Without it 28 of 100 applications that read 10 KB/s each were reset:
+  the budget stayed full, and the relay writes to a socket only once a third
+  of its buffer is free, up to a minute apart at that speed.
+- Once the budget is full, streams whose reader has taken nothing for 30 to
+  31 s are reset with CANCEL until it is not, the largest first, whichever
+  connection it is on (`ReceiveBudget::cancel_longest_unread`, run by one task
+  for as long as the budget is full). The reader gets the error at once, not
+  what was left: no body ends early as if whole. None is reset while the budget
+  has room. One read at least every 30 s never is, one read less often may be:
+  h2 sees the relay take data, not the application.
+- When all are read and the budget is full, a new stream waits for what the
+  others read: 100 downloads at 50 KB/s, each with 6 MiB granted, kept one for
+  34 to 40 s. Credit belongs to the connection, so it cannot be kept for one.
 - Connection credit goes back as DATA comes (section 14).
 - DATA behind 64 KiB of unread is copied into a buffer of its size unless it
   fills the one it was read into (section 35): any other keeps bytes nobody

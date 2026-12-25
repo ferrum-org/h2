@@ -640,18 +640,40 @@ async fn stopped_downloads_leave_a_browsers_connection_to_the_others() {
     }
 }
 
+async fn dial_pinging(io: DuplexStream, budget: &Arc<ReceiveBudget>) -> (Sender, crate::PingPong) {
+    let (sender, mut connection) = client::Builder::new()
+        .initial_window_size(6 * MIB as u32)
+        .initial_connection_window_size(15 * MIB as u32)
+        .receive_budget(budget)
+        .handshake(io)
+        .await
+        .unwrap();
+    let ping = connection.ping_pong().unwrap();
+    tokio::spawn(connection);
+    (sender, ping)
+}
+
+async fn answered(ping: &mut crate::PingPong) -> Duration {
+    let start = Instant::now();
+    ping.ping(crate::Ping::opaque()).await.unwrap();
+    start.elapsed()
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_spent_budget_holds_the_connection_until_the_reads() {
+async fn a_spent_budget_holds_the_credit_until_the_reads_and_answers_pings() {
     let (client, server) = link(ROUND_TRIP);
     serve(server, 64 * MIB);
     let budget = ReceiveBudget::new(8 * MIB);
-    let sender = dial(client, Some(&budget)).await;
-    let mut bodies = vec![open(&sender).await, open(&sender).await];
+    let (sender, mut ping) = dial_pinging(client, &budget).await;
+    let mut bodies = Vec::new();
+    for _ in 0..8 {
+        bodies.push(open(&sender).await);
+    }
     tokio::time::sleep(2 * SECOND).await;
-    let held: usize = (bodies.iter_mut())
-        .map(|body| body.flow_control().used_capacity())
-        .sum();
-    assert!((8 * MIB..=8 * MIB + OVER).contains(&held), "{held}");
+    let held: usize = unread(&mut bodies).await.iter().sum();
+    let most = 8 * MIB + 15 * MIB + OVER;
+    assert!((8 * MIB..=most).contains(&held), "{held}");
+    assert!(answered(&mut ping).await < SECOND);
     let mut readers = tokio::task::JoinSet::new();
     for mut body in bodies {
         readers.spawn(async move { read(&mut body, 64 * MIB).await });
@@ -731,7 +753,7 @@ async fn whole_responses_nobody_reads_end_with_an_error_and_not_early() {
         whole.push(open(&sender).await);
         tokio::time::sleep(SECOND).await;
     }
-    tokio::time::sleep(20 * SECOND).await;
+    tokio::time::sleep(40 * SECOND).await;
     read(&mut open(&sender).await, 4 * MIB).await;
     let mut cancelled = 0;
     for body in &mut whole {
@@ -799,54 +821,90 @@ async fn is_whole(body: &mut RecvStream, size: usize) -> bool {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_one_unread_for_longest_is_cancelled_whatever_its_connection_and_no_other() {
-    for oldest in [0, 1] {
+async fn the_largest_unread_for_30_s_is_cancelled_whatever_its_connection_and_no_other() {
+    for largest in [0, 1] {
         let budget = ReceiveBudget::new(12 * MIB);
         let ways = [
             answering_sizes(&budget).await,
             answering_sizes(&budget).await,
         ];
-        let mut slow = download(&ways[oldest], 2 * MIB).await;
+        let mut slow = download(&ways[largest], 5 * MIB).await;
         let slowly = tokio::spawn(async move {
-            for _ in 0..30 {
-                tokio::time::sleep(SECOND).await;
+            for _ in 0..4 {
+                tokio::time::sleep(29 * SECOND).await;
                 read(&mut slow, 1).await;
             }
-            read(&mut slow, MIB).await;
+            read(&mut slow, 4 * MIB).await;
         });
         let mut paused = Vec::new();
-        for (n, size) in [2 * MIB, 4 * MIB, 3 * MIB, 3 * MIB].into_iter().enumerate() {
-            tokio::time::sleep(3 * SECOND).await;
-            paused.push((download(&ways[(oldest + n) % 2], size).await, size));
+        for (n, size) in [2 * MIB, 3 * MIB].into_iter().enumerate() {
+            paused.push((download(&ways[(largest + n + 1) % 2], size).await, size));
         }
-        tokio::time::sleep(9 * SECOND).await;
-        assert!(budget.free() < MIB, "{}", budget.free());
+        tokio::time::sleep(25 * SECOND).await;
+        for size in [4 * MIB, MIB] {
+            paused.push((download(&ways[largest], size).await, size));
+        }
+        tokio::time::sleep(4 * SECOND).await;
+        assert_eq!(cancelled(&mut paused), 0);
+        tokio::time::sleep(4 * SECOND).await;
+        assert_eq!(cancelled(&mut paused), 1);
+        tokio::time::sleep(60 * SECOND).await;
         slowly.await.unwrap();
         let mut whole = Vec::new();
         for (body, size) in &mut paused {
             whole.push(is_whole(body, *size).await);
         }
-        assert_eq!(whole, [false, true, true, true], "{oldest}");
+        assert_eq!(whole, [true, false, true, true], "{largest}");
     }
 }
 
+fn cancelled(bodies: &mut [(RecvStream, usize)]) -> usize {
+    let held = bodies
+        .iter_mut()
+        .map(|(body, _)| body.flow_control().used_capacity());
+    held.filter(|&held| held == 0).count()
+}
+
 #[tokio::test(start_paused = true)]
-async fn of_those_unread_for_as_long_the_largest_is_cancelled() {
-    let budget = ReceiveBudget::new(8 * MIB);
-    let ways = [
-        answering_sizes(&budget).await,
-        answering_sizes(&budget).await,
-    ];
-    let mut paused = Vec::new();
-    for (n, size) in [2 * MIB, 4 * MIB, 3 * MIB].into_iter().enumerate() {
-        paused.push((download(&ways[n % 2], size).await, size));
+async fn what_a_connection_held_when_it_went_is_not_held_against_the_others() {
+    const LEFT: usize = 16_275;
+    let budget = ReceiveBudget::new(2 * MIB);
+    for _ in 0..200 {
+        let way = answering_sizes(&budget).await;
+        let mut body = download(&way, 180_125 + LEFT).await;
+        tokio::time::sleep(SECOND).await;
+        read(&mut body, 180_125).await;
+        assert_eq!(body.flow_control().used_capacity(), LEFT);
     }
-    tokio::time::sleep(40 * SECOND).await;
-    let mut whole = Vec::new();
-    for (body, size) in &mut paused {
-        whole.push(is_whole(body, *size).await);
+    let way = answering_sizes(&budget).await;
+    let mut paused = download(&way, MIB).await;
+    tokio::time::sleep(100 * SECOND).await;
+    assert!(is_whole(&mut paused, MIB).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn readers_by_the_drop_are_never_cancelled_and_hold_up_no_ping() {
+    const READERS: usize = 12;
+    let budget = ReceiveBudget::new(32 * MIB);
+    let (client, server) = link(ROUND_TRIP);
+    serve(server, 64 * MIB);
+    let (sender, mut ping) = dial_pinging(client, &budget).await;
+    let mut readers = tokio::task::JoinSet::new();
+    for _ in 0..READERS {
+        let mut body = open(&sender).await;
+        readers.spawn(async move {
+            for _ in 0..10 {
+                tokio::time::sleep(25 * SECOND).await;
+                read(&mut body, 1).await;
+            }
+        });
     }
-    assert_eq!(whole, [true, false, true]);
+    for _ in 0..200 {
+        tokio::time::sleep(SECOND).await;
+        assert!(budget.free() < MIB, "{}", budget.free());
+        assert!(answered(&mut ping).await < SECOND);
+    }
+    assert_eq!(readers.join_all().await.len(), READERS);
 }
 
 #[tokio::test(start_paused = true)]
@@ -863,15 +921,8 @@ async fn nothing_is_cancelled_while_the_budget_has_room() {
     }
 }
 
-async fn dial_pinging(io: DuplexStream) -> (Sender, crate::PingPong) {
-    let (sender, mut connection) = client::handshake(io).await.unwrap();
-    let ping = connection.ping_pong().unwrap();
-    tokio::spawn(connection);
-    (sender, ping)
-}
-
 #[tokio::test(start_paused = true)]
-async fn uploads_that_speak_again_all_at_once_hold_no_more_than_the_budget() {
+async fn uploads_that_speak_again_all_at_once_leave_the_others_and_the_pings_their_way() {
     const CONNECTIONS: usize = 16;
     const SIZE: usize = 32 * MIB;
     let budget = ReceiveBudget::new(SIZE);
@@ -879,7 +930,7 @@ async fn uploads_that_speak_again_all_at_once_hold_no_more_than_the_budget() {
     for _ in 0..CONNECTIONS {
         let (client, server) = link(ROUND_TRIP);
         let mut streams = listen(server, &budget);
-        let (sender, ping) = dial_pinging(client).await;
+        let (sender, ping) = dial_pinging(client, &ReceiveBudget::new(SIZE)).await;
         let silent = fallen_silent(&sender, &mut streams, 6).await;
         tokio::time::sleep(2 * SECOND).await;
         held.push((sender, ping, streams, silent));
@@ -894,40 +945,22 @@ async fn uploads_that_speak_again_all_at_once_hold_no_more_than_the_budget() {
         connections.push((sender, ping, streams));
     }
     tokio::time::sleep(2 * SECOND).await;
-    let used = |body: &mut RecvStream| body.flow_control().used_capacity();
-    let held: usize = bodies.iter_mut().map(used).sum();
+    let held: usize = unread(&mut bodies).await.iter().sum();
     assert!(held >= SIZE, "{held}");
-    assert!(held <= SIZE + CONNECTIONS * OVER, "{held}");
     let mut live = tokio::task::JoinSet::new();
     for (sender, mut ping, mut streams) in connections {
         live.spawn(async move {
-            let start = Instant::now();
-            ping.ping(crate::Ping::opaque()).await.unwrap();
-            let answered = start.elapsed();
+            let answered = answered(&mut ping).await;
             (answered, upload_beside(&sender, &mut streams).await)
         });
     }
     let took = live.join_all().await;
     let at_start = ROUND_TRIP * (32 * MIB / START) as u32;
-    let alive =
-        |&(answered, took): &(Duration, Duration)| answered < 15 * SECOND && took < at_start;
+    let alive = |&(answered, took): &(Duration, Duration)| answered < SECOND && took < at_start;
     assert!(took.iter().all(alive), "{took:?}");
+    tokio::time::sleep(60 * SECOND).await;
     let held: usize = unread(&mut bodies).await.iter().sum();
-    assert!(held <= SIZE + CONNECTIONS * OVER, "{held}");
-    let mut cancelled = 0;
-    for body in &mut bodies {
-        while let Ok(Some(data)) = tokio::time::timeout(SECOND, body.data()).await {
-            match data {
-                Ok(data) => body.flow_control().release_capacity(data.len()).unwrap(),
-                Err(error) => {
-                    assert_eq!(error.reason(), Some(crate::Reason::CANCEL));
-                    cancelled += 1;
-                    break;
-                }
-            }
-        }
-    }
-    assert!(cancelled > 0);
+    assert!(held < SIZE, "{held}");
     drop((bodies, kept));
     tokio::time::sleep(SETTLED).await;
     assert_eq!(budget.free(), SIZE);
@@ -1230,6 +1263,50 @@ impl Raw {
             }
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn posts_to_a_site_that_stopped_send_nothing_once_the_budget_is_spent() {
+    const POST: usize = 20 * KIB;
+    let budget = ReceiveBudget::new(8 * MIB);
+    let mut kept = Vec::new();
+    for _ in 0..100 {
+        let (client, server) = link(ROUND_TRIP);
+        let (accepted, mut streams) = mpsc::unbounded_channel::<Accepted>();
+        let shared = budget.clone();
+        tokio::spawn(async move {
+            let mut connection = server::Builder::new()
+                .initial_window_size(START as u32)
+                .initial_connection_window_size((1 << 31) - 1)
+                .receive_budget(&shared)
+                .handshake::<_, Bytes>(server)
+                .await
+                .unwrap();
+            connection.hold_new_streams_past(MAX as u32);
+            while let Some(Ok(stream)) = connection.accept().await {
+                let _ = accepted.send(stream);
+            }
+        });
+        let sender = dial(client, None).await;
+        for _ in 0..100 {
+            let (response, send) = post(&sender).await;
+            tokio::spawn(send_all(send, POST, true));
+            kept.push((response, None));
+            tokio::time::sleep(Duration::from_millis(4)).await;
+        }
+        while let Ok(Some(stream)) = tokio::time::timeout(SECOND / 10, streams.recv()).await {
+            kept.last_mut()
+                .unwrap()
+                .1
+                .get_or_insert_with(Vec::new)
+                .push(stream);
+        }
+    }
+    let held: usize = (kept.iter_mut())
+        .flat_map(|(_, streams)| streams.iter_mut().flatten())
+        .map(|(request, _)| request.body_mut().flow_control().used_capacity())
+        .sum();
+    assert!(held < 100 * MIB, "{held}");
 }
 
 fn listen_holding(
