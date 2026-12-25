@@ -655,8 +655,8 @@ does the same, so it must tell its probes apart and drop a lost one.
 ## 37. A request this side resets gives up its place at once (server)
 
 - `proto/streams/counts.rs` (`transition_after`, `is_unsent_behind`),
-  `proto/streams/recv.rs` (`open`), `proto/streams/stream.rs`
-  (`is_unsent_closed`).
+  `proto/streams/prioritize.rs` (`forget_reset_by_peer`), `proto/connection.rs`
+  (`poll2`), `proto/streams/stream.rs` (`is_unsent_closed`).
 - What: a request whose user let go of it counts against
   `max_concurrent_streams` no more once nothing but its RST_STREAM is left to
   send. Upstream counts it until that frame is written, though past 50 such
@@ -664,21 +664,28 @@ does the same, so it must tell its probes apart and drop a lost one.
   store by id: the peer's own RST_STREAM found nothing, freed nothing, and the
   peer's next request was refused. A request reset by `send_reset` keeps its
   place until the frame is written or the peer resets it, as before.
-- That count was also what kept unwritten resets few. Closed requests that
-  still wait to be written, those the peer has reset included (upstream has no
-  limit for these), are now counted apart. With 800 of them
-  (`UNSENT_CLOSED_MAX`) the next request ends the connection with an io error
-  and, like nginx past its 10000 queued frames, without a GOAWAY: the peer
-  reads nothing, so one would only keep the connection.
+- That count was also what kept unwritten resets few, though never those the
+  peer reset itself: they waited in the send queue with nothing to send, and
+  a peer that read nothing could leave any number of them there (upstream has
+  no limit for them either). Closed requests that wait in that queue are now
+  counted apart. At 800 of them (`UNSENT_CLOSED_MAX`) those the peer reset are
+  forgotten (`forget_reset_by_peer`). If 800 are still left, all with an
+  RST_STREAM to write, the server reads no further until it has written them;
+  writing them needs room in the socket and no frame from the peer.
+- No connection ends for this. A peer that reads slowly, or whose network is
+  gone for some seconds, reaches 800 by cancelling a few hundred requests a
+  second. Nor does the server just stop reading at 800: a peer that reads
+  nothing until all it has to say is written would wait for the server, and
+  the server for it.
+- nginx differs: it queues no RST_STREAM for a stream the client reset and ends
+  a connection at 10000 queued control frames.
 - One of them takes 528 bytes of the store. With the 128 live streams 800 fit
-  in its 1024 places, half a MiB; nginx's number would take 5 to 10 MiB.
-- A peer that reads never meets the limit, whatever it sends at once: a server
-  writes at least once for every 21 streams it accepts (section 33).
-- `has_streams` stays true while any of them waits, so a connection that
-  shuts down still writes them.
+  in its 1024 places, half a MiB.
 - A client's streams, and those a server pushes, count as before.
 - Tests: `a_stream_reset_by_both_sides_leaves_room_for_the_next`,
-  `closed_streams_no_one_reads_of_end_the_connection` (`late_reset_tests`).
+  `requests_a_peer_cancels_while_it_cannot_read_are_forgotten`,
+  `resets_that_wait_to_be_written_hold_the_next_request_until_then`
+  (`late_reset_tests`).
 
 ## 30. A request that never left is refused
 

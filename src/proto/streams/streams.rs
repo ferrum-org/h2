@@ -238,6 +238,15 @@ where
         behind
     }
 
+    pub fn is_unsent_behind(&self) -> bool {
+        let me = &mut *self.inner.lock().unwrap();
+        if me.counts.is_unsent_behind() {
+            let send = &mut me.actions.send;
+            send.forget_reset_by_peer(&mut me.store, &mut me.counts);
+        }
+        me.counts.is_unsent_behind()
+    }
+
     /// XRAY PATCH (section 33).
     pub fn forgive_cancelled(&mut self) {
         self.inner.lock().unwrap().counts.forgive_cancelled();

@@ -202,14 +202,15 @@ fn request(stream: u32) -> Vec<u8> {
 
 const PAUSE: Duration = Duration::from_millis(100);
 
-async fn requests_taken(
-    reads: usize,
-    streams: usize,
-    pause: Duration,
-    answered: bool,
-) -> (usize, bool) {
+struct Taken {
+    unread: usize,
+    most_kept: usize,
+    read: usize,
+}
+
+async fn requests_taken(reads: usize, streams: usize, pause: Duration, answered: bool) -> Taken {
     let (near, far) = tokio::io::duplex(reads);
-    let (_unread, mut near) = tokio::io::split(near);
+    let (mut unread, mut near) = tokio::io::split(near);
     let mut connection = server::Builder::new();
     connection.max_concurrent_streams(128);
     tokio::spawn(async move {
@@ -219,19 +220,12 @@ async fn requests_taken(
         let ids: Vec<u32> = (1..).step_by(2).take(streams).collect();
         for ids in ids.chunks(127) {
             for id in ids {
-                if near.write_all(&request(*id)).await.is_err() {
-                    return;
-                }
+                near.write_all(&request(*id)).await.unwrap();
             }
             tokio::time::sleep(pause).await;
             for id in ids.iter().filter(|id| **id != 1) {
-                if near
-                    .write_all(&frame(3, 0, *id, &8u32.to_be_bytes()))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
+                let cancel = frame(3, 0, *id, &8u32.to_be_bytes());
+                near.write_all(&cancel).await.unwrap();
             }
         }
         std::future::pending::<()>().await;
@@ -242,44 +236,55 @@ async fn requests_taken(
         .send_response(http::Response::new(()), false)
         .unwrap();
     stalled.send_data(vec![0; 60_000].into(), false).unwrap();
-    let mut taken = 1;
-    let accept = async {
-        while let Some(stream) = connection.accept().await {
-            let Ok((_, mut respond)) = stream else {
-                return;
-            };
-            if answered {
-                let _ = respond.send_response(http::Response::new(()), true);
+    let (mut taken, mut most_kept) = (1, 0);
+    let mut accept = async || {
+        let accepting = async {
+            while let Some(stream) = connection.accept().await {
+                let (_, mut respond) = stream.unwrap();
+                if answered {
+                    let _ = respond.send_response(http::Response::new(()), true);
+                }
+                taken += 1;
+                most_kept = most_kept.max(connection.num_wired_streams());
             }
-            taken += 1;
-        }
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(600), accepting).await;
+        assert!(ended.is_err(), "the connection ended");
+        (taken, most_kept)
     };
-    let ended = tokio::time::timeout(Duration::from_secs(600), accept)
-        .await
-        .is_ok();
-    (taken, ended)
+    let (before, most_kept) = accept().await;
+    tokio::spawn(async move { tokio::io::copy(&mut unread, &mut tokio::io::sink()).await });
+    let (after, _) = accept().await;
+    Taken {
+        unread: before,
+        most_kept,
+        read: after,
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_stream_reset_by_both_sides_leaves_room_for_the_next() {
     for answered in [false, true] {
         let taken = requests_taken(64, 635, PAUSE, answered).await;
-        assert_eq!(taken, (635, false), "answered: {answered}");
+        assert_eq!(taken.unread, 635, "answered: {answered}");
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn closed_streams_no_one_reads_of_end_the_connection() {
-    for answered in [false, true] {
-        let (taken, ended) = requests_taken(64, 30_000, PAUSE, answered).await;
-        assert!(ended, "answered: {answered}, {taken} taken");
-        assert!(
-            (800..1000).contains(&taken),
-            "answered: {answered}, {taken}"
-        );
-    }
-    let (taken, ended) = requests_taken(1 << 20, 30_000, Duration::ZERO, false).await;
-    assert_eq!((taken, ended), (30_000, false));
+async fn requests_a_peer_cancels_while_it_cannot_read_are_forgotten() {
+    let taken = requests_taken(64, 30_000, PAUSE, true).await;
+    assert_eq!(taken.unread, 30_000);
+    assert!(taken.most_kept < 1000, "{} kept", taken.most_kept);
+}
+
+#[tokio::test(start_paused = true)]
+async fn resets_that_wait_to_be_written_hold_the_next_request_until_then() {
+    let taken = requests_taken(64, 30_000, PAUSE, false).await;
+    assert!((800..1000).contains(&taken.unread), "{}", taken.unread);
+    assert!(taken.most_kept < 1000, "{} kept", taken.most_kept);
+    assert_eq!(taken.read, 30_000);
+    let taken = requests_taken(1 << 20, 30_000, Duration::ZERO, false).await;
+    assert_eq!(taken.unread, 30_000);
 }
 
 #[tokio::test(start_paused = true)]
