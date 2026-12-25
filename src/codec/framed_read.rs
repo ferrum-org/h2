@@ -16,8 +16,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::AsyncRead;
 use tokio::time::{Duration, Instant, Sleep};
-use tokio_util::codec::FramedRead as InnerFramedRead;
-use tokio_util::codec::{LengthDelimitedCodec, LengthDelimitedCodecError};
+use tokio_util::codec::{Decoder, FramedRead as InnerFramedRead};
 
 // 16 MB "sane default" taken from golang http2
 const DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: usize = 16 << 20;
@@ -28,7 +27,7 @@ const MAX_READ_BUFFER: usize = DEFAULT_MAX_FRAME_SIZE as usize + frame::HEADER_L
 
 #[derive(Debug)]
 pub struct FramedRead<T> {
-    inner: InnerFramedRead<T, LengthDelimitedCodec>,
+    inner: InnerFramedRead<T, Frames>,
 
     decoder: FrameDecoder,
 
@@ -51,6 +50,80 @@ pub struct FramedRead<T> {
 
     // The second of two coalesced WINDOW_UPDATE runs, returned next.
     window_update: Option<frame::WindowUpdate>,
+}
+
+/// XRAY PATCH (section 35): cuts whole frames, heads included, out of the read
+/// buffer.
+#[derive(Debug)]
+pub struct Frames {
+    max_payload: usize,
+    // The length of the frame whose head has come.
+    frame: Option<usize>,
+    arena: bool,
+}
+
+#[derive(Debug)]
+struct FrameTooLarge;
+
+impl std::fmt::Display for FrameTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("frame size too big")
+    }
+}
+
+impl std::error::Error for FrameTooLarge {}
+
+impl Default for Frames {
+    fn default() -> Self {
+        Frames {
+            max_payload: DEFAULT_MAX_FRAME_SIZE as usize,
+            frame: None,
+            arena: false,
+        }
+    }
+}
+
+impl Frames {
+    fn make_room(&self, buffer: &mut BytesMut, frame: usize) {
+        let missing = frame.saturating_sub(buffer.len());
+        if self.arena {
+            buffer.reserve(missing);
+        } else if buffer.capacity() < frame && !buffer.try_reclaim(missing) {
+            let mut own = BytesMut::with_capacity(frame.max(READ_BUFFER));
+            own.extend_from_slice(buffer);
+            *buffer = own;
+        }
+    }
+}
+
+impl Decoder for Frames {
+    type Item = BytesMut;
+    type Error = io::Error;
+
+    fn decode(&mut self, buffer: &mut BytesMut) -> io::Result<Option<BytesMut>> {
+        let frame = match (self.frame, &buffer[..]) {
+            (Some(frame), _) => frame,
+            (None, &[a, b, c, ..]) => {
+                let payload = u32::from_be_bytes([0, a, b, c]) as usize;
+                if payload > self.max_payload {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, FrameTooLarge));
+                }
+                let frame = frame::HEADER_LEN + payload;
+                self.make_room(buffer, frame);
+                self.frame = Some(frame);
+                frame
+            }
+            _ => return Ok(None),
+        };
+        if buffer.len() < frame {
+            return Ok(None);
+        }
+        self.frame = None;
+        if !self.arena && buffer.len() == frame && buffer.capacity() == frame {
+            return Ok(Some(std::mem::take(buffer)));
+        }
+        Ok(Some(buffer.split_to(frame)))
+    }
 }
 
 #[derive(Debug)]
@@ -84,8 +157,12 @@ enum Continuable {
 }
 
 impl<T> FramedRead<T> {
-    pub fn new(inner: InnerFramedRead<T, LengthDelimitedCodec>) -> FramedRead<T> {
-        let decoder = FrameDecoder::new(inner.decoder().max_frame_length());
+    pub fn new(io: T) -> FramedRead<T>
+    where
+        T: AsyncRead,
+    {
+        let inner = InnerFramedRead::new(io, Frames::default());
+        let decoder = FrameDecoder::new(inner.decoder().max_payload);
         FramedRead {
             inner,
             decoder,
@@ -138,6 +215,7 @@ impl<T> FramedRead<T> {
 
     pub(crate) fn set_receive_buffer_idle_timeout(&mut self, timeout: Option<Duration>) {
         self.arena_timeout = timeout;
+        self.inner.decoder_mut().arena = timeout.is_some();
     }
 
     /// XRAY PATCH (section 35): an empty read buffer takes a DATA frame like
@@ -145,9 +223,17 @@ impl<T> FramedRead<T> {
     fn prepare_read_buffer(&mut self) {
         if let Some(size) = self.large_data {
             let buffer = self.inner.read_buffer_mut();
-            if buffer.is_empty() && buffer.capacity() < size {
+            if buffer.is_empty() && buffer.capacity() < size && !buffer.try_reclaim(size) {
                 *buffer = BytesMut::with_capacity(size);
             }
+        }
+    }
+
+    fn drop_large_buffer(&mut self) {
+        let buffer = self.inner.read_buffer_mut();
+        let large = buffer.capacity() > READ_BUFFER + frame::HEADER_LEN;
+        if self.large_data.is_some() && buffer.is_empty() && large {
+            *buffer = BytesMut::new();
         }
     }
 
@@ -218,7 +304,7 @@ impl<T> FramedRead<T> {
     /// Returns the current max frame size setting
     #[inline]
     pub fn max_frame_size(&self) -> usize {
-        self.inner.decoder().max_frame_length()
+        self.inner.decoder().max_payload
     }
 
     /// Updates the max frame size setting.
@@ -227,7 +313,7 @@ impl<T> FramedRead<T> {
     #[inline]
     pub fn set_max_frame_size(&mut self, val: usize) {
         assert!(DEFAULT_MAX_FRAME_SIZE as usize <= val && val <= MAX_MAX_FRAME_SIZE as usize);
-        self.inner.decoder_mut().set_max_frame_length(val);
+        self.inner.decoder_mut().max_payload = val;
         // Update max CONTINUATION frames too, since its based on this
         self.decoder.set_max_frame_size(val);
     }
@@ -602,9 +688,7 @@ where
                 Poll::Ready(None) => return Poll::Ready(None),
                 Poll::Pending => {
                     self.poll_arena_idle(cx);
-                    if self.large_data.is_some() && self.inner.read_buffer().is_empty() {
-                        *self.inner.read_buffer_mut() = BytesMut::new();
-                    }
+                    self.drop_large_buffer();
                     return Poll::Pending;
                 }
             };
@@ -652,7 +736,7 @@ where
 fn map_err(err: io::Error) -> Error {
     if let io::ErrorKind::InvalidData = err.kind() {
         if let Some(custom) = err.get_ref() {
-            if custom.is::<LengthDelimitedCodecError>() {
+            if custom.is::<FrameTooLarge>() {
                 return Error::library_go_away(Reason::FRAME_SIZE_ERROR);
             }
         }
@@ -746,17 +830,10 @@ mod arena_tests {
         out.freeze()
     }
     pub(super) fn reader(input: Bytes) -> FramedRead<Input> {
-        let mut reader = FramedRead::new(
-            tokio_util::codec::length_delimited::Builder::new()
-                .big_endian()
-                .length_field_length(3)
-                .length_adjustment(9)
-                .num_skip(0)
-                .new_read(Input {
-                    chunks: VecDeque::from([input]),
-                    eof: false,
-                }),
-        );
+        let mut reader = FramedRead::new(Input {
+            chunks: VecDeque::from([input]),
+            eof: false,
+        });
         reader.set_receive_buffer_idle_timeout(Some(Duration::from_secs(1)));
         reader.set_max_frame_size(DEFAULT_MAX_FRAME_SIZE as usize);
         reader
