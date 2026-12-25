@@ -774,7 +774,10 @@ impl Raw {
     }
 }
 
-fn listen_holding(io: DuplexStream, held: usize) -> mpsc::UnboundedReceiver<Accepted> {
+fn listen_holding(
+    io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    held: usize,
+) -> mpsc::UnboundedReceiver<Accepted> {
     let (accepted, streams) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let mut connection = server::Builder::new()
@@ -1342,4 +1345,101 @@ async fn a_waiting_reader_gets_its_window_back_when_it_is_lowered() {
     tokio::time::timeout(Duration::from_secs(600), rest)
         .await
         .expect("the upload went on");
+}
+
+type Hook = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+/// Runs `hook` in the middle of a connection's read that finds nothing.
+struct Hooked {
+    io: DuplexStream,
+    hook: Hook,
+}
+
+impl tokio::io::AsyncRead for Hooked {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let read = std::pin::Pin::new(&mut self.io).poll_read(cx, buf);
+        if read.is_pending() {
+            if let Some(hook) = self.hook.lock().unwrap().take() {
+                hook();
+            }
+        }
+        read
+    }
+}
+
+impl tokio::io::AsyncWrite for Hooked {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn windows_read_free_while_the_connection_reads_are_raised_without_another_frame() {
+    let (client, io) = tokio::io::duplex(4 * MIB);
+    let hook = Hook::default();
+    let hooked = Hooked {
+        io,
+        hook: hook.clone(),
+    };
+    let mut streams = listen_holding(hooked, 4 * MIB);
+    let mut raw = Raw::dial(client).await;
+    raw.hear(SETTLED).await;
+    raw.frame(4, 1, 0, &[]).await;
+    let mut stopped = Vec::new();
+    while !raw.lowered {
+        let stream = 2 * stopped.len() as u32 + 1;
+        raw.post(stream).await;
+        for _ in 0..32 {
+            raw.data(stream, 16 * KIB).await;
+        }
+        raw.hear(SETTLED).await;
+        stopped.push(next(&mut streams).await);
+    }
+    raw.frame(4, 1, 0, &[]).await;
+    raw.hear(SETTLED).await;
+    assert_eq!(raw.initial, 16 * KIB as i64);
+
+    let (mut bodies, mut responses): (Vec<_>, Vec<_>) = stopped
+        .into_iter()
+        .map(|(request, respond)| (request.into_body(), respond))
+        .unzip();
+    let (done, all_read) = tokio::sync::oneshot::channel();
+    *hook.lock().unwrap() = Some(Box::new(move || {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for body in &mut bodies {
+            while let std::task::Poll::Ready(Some(data)) = body.poll_data(&mut cx) {
+                let n = data.unwrap().len();
+                body.flow_control().release_capacity(n).unwrap();
+            }
+        }
+        let _ = done.send(bodies);
+    }));
+    let _answer = responses[0]
+        .send_response(http::Response::new(()), false)
+        .unwrap();
+    raw.hear(SETTLED).await;
+    let _bodies = all_read.await.unwrap();
+    assert_eq!(raw.initial, MIB as i64);
 }

@@ -57,6 +57,7 @@ where
 
     /// XRAY PATCH (section 31).
     network_wait: Option<std::sync::Arc<streams::NetworkWait>>,
+    due: std::sync::Arc<streams::Due>,
     nothing_to_read_since: Option<tokio::time::Instant>,
 
     /// Ping/pong handler
@@ -180,6 +181,7 @@ where
                 cancelled_wait: None,
                 nginx,
                 network_wait: streams.network_wait(),
+                due: streams.due(),
                 nothing_to_read_since: None,
                 ping_pong: PingPong::new(),
                 settings: Settings::new(config.settings),
@@ -258,7 +260,10 @@ where
         ready!(self.inner.ping_pong.send_pending_ping(cx, &mut self.codec))?;
         self.inner
             .settings
-            .announce_initial_window(|| self.inner.streams.send_initial_window());
+            .announce_initial_window(|| match self.inner.due.initial_window() {
+                true => self.inner.streams.send_initial_window(),
+                false => None,
+            });
         ready!(self
             .inner
             .settings
@@ -380,6 +385,9 @@ where
                     };
                     let result = match polled {
                         Poll::Ready(result) => result,
+                        // XRAY PATCH (section 31): it came about after the
+                        // last look, with no task to wake.
+                        Poll::Pending if self.inner.may_announce_initial_window() => continue,
                         // The connection is not ready to make progress
                         Poll::Pending => {
                             let fatal = self.inner.nginx.as_ref().is_some_and(|n| n.fatal);
@@ -779,9 +787,16 @@ where
         }
     }
 
+    fn may_announce_initial_window(&self) -> bool {
+        self.due.initial_window() && self.settings.may_announce()
+    }
+
     /// XRAY PATCH (section 33): whoever accepts, or holds a stream the peer
     /// has reset, goes first; the latter for a while only.
     fn poll_users(&mut self, cx: &mut Context) -> Poll<()> {
+        if !self.due.users() {
+            return Poll::Ready(());
+        }
         match self.streams.behind(cx) {
             Some(streams::Behind::Accept) => return Poll::Pending,
             Some(streams::Behind::Cancelled) => {

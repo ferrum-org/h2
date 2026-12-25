@@ -1,7 +1,8 @@
 use super::recv::RecvHeaderBlockError;
 use super::store::{self, Entry, Resolve, Store};
 use super::{
-    Buffer, BufferStatus, Config, Counts, NetworkWait, Prioritized, Recv, Send, Stream, StreamId,
+    Buffer, BufferStatus, Config, Counts, Due, NetworkWait, Prioritized, Recv, Send, Stream,
+    StreamId,
 };
 use crate::codec::{Codec, SendError, UserError};
 use crate::ext::Protocol;
@@ -199,13 +200,13 @@ where
         me.actions.recv.stalled_past(unread);
     }
 
+    pub fn due(&self) -> Arc<Due> {
+        self.inner.lock().unwrap().actions.recv.due.clone()
+    }
+
     pub fn send_initial_window(&self) -> Option<WindowSize> {
         let mut me = self.inner.lock().unwrap();
-        let window = me.actions.recv.due_initial_window();
-        if window.is_some() {
-            me.actions.recv.initial_window_sent();
-        }
-        window
+        me.actions.recv.take_initial_window()
     }
 
     pub fn next_incoming(&mut self) -> Option<StreamRef<B>> {
@@ -238,6 +239,7 @@ where
         } else if me.counts.is_cancelled_behind() {
             Behind::Cancelled
         } else {
+            me.actions.recv.due.set_users(false);
             return None;
         };
         me.actions.task = Some(cx.waker().clone());
@@ -811,6 +813,7 @@ impl Inner {
                 let reason = Reason::STREAM_CLOSED;
                 actions.reset(reason, Initiator::Library, &mut send_buffer, stream, counts);
                 counts.hold_cancelled(stream);
+                actions.recv.due.set_users(true);
             }
 
             // Any stream error after receiving a DATA frame means
@@ -873,6 +876,7 @@ impl Inner {
         self.counts.transition(stream, |counts, stream| {
             actions.recv.recv_reset(frame, stream);
             counts.hold_cancelled(stream);
+            actions.recv.due.set_users(true);
             actions.send.handle_error(send_buffer, stream, counts);
             assert!(stream.state.is_closed());
             Ok(())

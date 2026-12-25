@@ -826,6 +826,12 @@ does the same, so it must tell its probes apart and drop a lost one.
 - Why: it reads all that has arrived before it accepts, so 21 tunnels opened
   and left within one stall of the server ended all the others. grpc-go and
   x/net serve such a burst.
+- The connection asks for either, and for the INITIAL_WINDOW_SIZE of section
+  31, before each frame, but takes the streams' lock for it only if `Due`
+  says there may be something: it is set under that lock, and cleared by the
+  look that finds nothing. A window that falls due while the connection reads
+  finds no task to wake, so `poll` looks at `Due` once more before it waits.
+  Test: `windows_read_free_while_the_connection_reads_are_raised_without_another_frame`.
 - What a rapid reset holds stays small: a reset stream counts against no
   concurrency limit, and its user lets go only once its task runs. The wait
   ends by itself because a user may rightly hold one for long (a dial, an

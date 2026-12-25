@@ -7,7 +7,7 @@ use tokio::time::Instant;
 
 pub(super) const COPIED_PAST: WindowSize = 64 << 10;
 const CONNECTIONS: usize = 16;
-const OWN: usize = 1 << 20;
+pub(super) const OWN: usize = 1 << 20;
 const READ_WITHIN: Duration = Duration::from_secs(1);
 const FREELY: WindowSize = 1 << 20;
 const WAITED_PART: u32 = 2;

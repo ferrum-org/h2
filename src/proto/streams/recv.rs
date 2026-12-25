@@ -9,7 +9,8 @@ use http::{HeaderMap, Request, Response};
 
 use std::cmp::Ordering;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
@@ -21,8 +22,33 @@ const UNACKNOWLEDGED: u64 = 1 << 20;
 /// too much unread: a new tunnel's first request fits.
 const LOWERED_WINDOW: WindowSize = 16 << 10;
 
+/// XRAY PATCH (sections 31, 33): what a connection looks for under the streams'
+/// lock before it reads a frame. Set under that lock where it may have come
+/// about, so that a connection with nothing of it takes no lock.
+#[derive(Debug, Default)]
+pub(crate) struct Due {
+    initial_window: AtomicBool,
+    users: AtomicBool,
+}
+
+impl Due {
+    pub(crate) fn initial_window(&self) -> bool {
+        self.initial_window.load(Relaxed)
+    }
+
+    pub(crate) fn users(&self) -> bool {
+        self.users.load(Relaxed)
+    }
+
+    pub(super) fn set_users(&self, due: bool) {
+        self.users.store(due, Relaxed);
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Recv {
+    pub(super) due: Arc<Due>,
+
     /// Initial window size of remote initiated streams
     init_window_sz: WindowSize,
 
@@ -182,6 +208,7 @@ impl Recv {
         flow.begin(tokio::time::Instant::now());
 
         Recv {
+            due: Default::default(),
             init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             full_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             stalled_past: 0,
@@ -435,6 +462,9 @@ impl Recv {
                 // corresponding headers frame pushed to `stream.pending_recv`.
                 self.pending_accept.push(stream);
                 self.accept_waiting += 1;
+                if self.is_accept_behind() {
+                    self.due.set_users(true);
+                }
             }
         } else {
             // This is an informational response (1xx status code)
@@ -708,7 +738,7 @@ impl Recv {
                 task.wake();
             }
         }
-        if self.due_initial_window().is_some() {
+        if self.note_initial_window() {
             if let Some(task) = task.take() {
                 task.wake();
             }
@@ -779,13 +809,17 @@ impl Recv {
 
     pub fn stalled_past(&mut self, unread: WindowSize) {
         self.stalled_past = unread;
+        self.due.initial_window.store(true, Relaxed);
     }
 
     /// XRAY PATCH (section 31): the INITIAL_WINDOW_SIZE to announce: a small one
     /// for new streams while the connection holds more than `stalled_past`
     /// unread, the full one again once it holds less than a quarter of that.
-    pub fn due_initial_window(&self) -> Option<WindowSize> {
+    fn due_initial_window(&self) -> Option<WindowSize> {
         let account = self.account.as_ref().filter(|_| self.stalled_past > 0)?;
+        if self.init_window_sz >= self.full_init_window_sz && !self.unread_past_own() {
+            return None;
+        }
         let part = account.part(self.stalled_past);
         let (full, lowered) = (self.full_init_window_sz, self.lowered_window());
         if self.init_window_sz < full {
@@ -795,11 +829,32 @@ impl Recv {
         }
     }
 
+    fn unread_past_own(&self) -> bool {
+        self.unread > super::budget::OWN.min(self.stalled_past as usize) as u64
+    }
+
+    fn note_initial_window(&self) -> bool {
+        let due = self.due_initial_window().is_some();
+        if due {
+            self.due.initial_window.store(true, Relaxed);
+        }
+        due
+    }
+
     fn lowered_window(&self) -> WindowSize {
         LOWERED_WINDOW.min(self.full_init_window_sz)
     }
 
-    pub fn initial_window_sent(&mut self) {
+    /// The SETTINGS frame to send, if any. Nothing is due again until what is
+    /// unread or the peer's acknowledgement changes.
+    pub fn take_initial_window(&mut self) -> Option<WindowSize> {
+        self.due.initial_window.store(false, Relaxed);
+        let window = self.due_initial_window()?;
+        self.initial_window_sent();
+        Some(window)
+    }
+
+    fn initial_window_sent(&mut self) {
         self.unacknowledged = Some(u64::from(self.flow.window_size()) + UNACKNOWLEDGED);
     }
 
@@ -907,6 +962,7 @@ impl Recv {
         store: &mut Store,
     ) -> Result<(), proto::Error> {
         self.unacknowledged = None;
+        self.due.initial_window.store(true, Relaxed);
         if let Some(val) = settings.is_extended_connect_protocol_enabled() {
             self.is_extended_connect_protocol_enabled = val;
         }
@@ -1096,6 +1152,7 @@ impl Recv {
         // Track the data as in-flight
         stream.in_flight_recv_data += sz;
         self.unread += sz as u64;
+        self.note_initial_window();
         let owed = match &self.account {
             Some(account) => {
                 let held = stream.in_flight_recv_data - stream.conn_owed;
