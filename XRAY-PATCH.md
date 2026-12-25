@@ -598,34 +598,15 @@ does the same, so it must tell its probes apart and drop a lost one.
   and its answer: `send_response` fails and the handler resets.
 - Test: `late_reset_tests`.
 
-## 28. A Go client's downloads are held to what it reads (XHTTP server)
+## 28. (removed) A Go client's downloads were held to what it reads
 
-- `proto/streams/growth.rs`, `prioritize.rs` (`try_assign_capacity`,
-  `Cap::hold` where capacity changes), `stream.rs` (`send_reader`),
-  `streams.rs` and `send.rs` (`stream_read`), `server.rs`
-  (`Builder::go_send_growth`). Off by default.
-- What: a stream has at most 256 KiB sent and not credited. Once its reader
-  takes a whole limit within 1 s the limit doubles, up to 4 MiB. What is past
-  256 KiB comes from one pool of the connection, `go_send_growth` bytes, and
-  is counted by what streams hold, not by what they were promised: one that
-  was read and went quiet counts nothing. No stream may go past 256 KiB by
-  more than 16 times what the pool has free (the dynamic threshold of
-  shared-memory switches, Choudhury and Hahne): one may take nearly all of
-  it, several that read settle at equal parts. No round trips, PINGs, rates,
-  idle timers or walks over the streams.
-- The pool is a hard bound, since the sender takes from it before it sends.
-  A stream that waits for it has 256 KiB with its client, whose reads credit
-  it, so nothing has to wake it.
-- Only clients with the windows of Go's x/net are held (4 MiB per stream in
-  SETTINGS, a first connection WINDOW_UPDATE of 1 GiB), which credit every
-  4 KiB read. Any other limit could stop a client for good below its own
-  threshold: nginx's `grpc_pass` announces 2^31-1 and credits once a quarter
-  is left, Envoy and netty credit at half, h2 at a third, grpc-go at a
-  quarter. Nothing on the wire tells grpc-go from those, so gRPC downloads
-  are not held.
-- Why: a stock Go client gives every stream 4 MiB, so 12 stopped downloads
-  end an iOS Network Extension (about 50 MB).
-- Tests: `growth_tests`.
+- A stream had 256 KiB sent and not credited, and what it grew past that came
+  from one pool of the connection. A stopped download kept the pool: beside one
+  the next had 256 KiB a round trip, 28 Mbit/s at 100 ms where x/net's 4 MiB
+  give 250, and a larger pool only takes more stopped ones to the same.
+- The bytes are the client's: a server holds a stream's send buffer whether its
+  client was sent 256 KiB or 4 MiB. The window a client gives is what it takes.
+- Test: `a_go_clients_download_keeps_its_speed_beside_those_it_stopped_reading`.
 
 ## 29. Streams that never left the store
 

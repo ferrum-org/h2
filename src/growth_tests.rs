@@ -54,20 +54,12 @@ pub(crate) async fn send_all(mut send: SendStream<Bytes>, size: usize, end: bool
     let _ = std::future::poll_fn(|cx| send.poll_reset(cx)).await;
 }
 
-pub(crate) fn serve(io: DuplexStream, growth: Option<usize>, size: usize) {
-    serve_and(io, growth, size, true);
-}
-
-fn serve_and(io: DuplexStream, growth: Option<usize>, size: usize, end: bool) {
+pub(crate) fn serve(io: DuplexStream, size: usize) {
     tokio::spawn(async move {
-        let mut builder = server::Builder::new();
-        if let Some(growth) = growth {
-            builder.go_send_growth(growth as u32);
-        }
-        let mut connection = builder.handshake::<_, Bytes>(io).await.unwrap();
+        let mut connection = server::handshake(io).await.unwrap();
         while let Some(Ok((_, mut respond))) = connection.accept().await {
             let send = respond.send_response(http::Response::new(()), false);
-            tokio::spawn(send_all(send.unwrap(), size, end));
+            tokio::spawn(send_all(send.unwrap(), size, true));
         }
     });
 }
@@ -116,130 +108,24 @@ pub(crate) async fn unread(bodies: &mut [RecvStream]) -> Vec<usize> {
     bodies.iter_mut().map(used).collect()
 }
 
-const SHARED: usize = 4 * MIB;
-
 #[tokio::test(start_paused = true)]
-async fn stopped_downloads_of_a_go_client_hold_256_kib_and_what_fast_ones_grew() {
-    let (client, server) = link(Duration::from_millis(50));
-    serve(server, Some(SHARED), 64 * MIB);
-    let sender = xnet_client(client).await;
-    let mut unopened = Vec::new();
-    for _ in 0..20 {
-        unopened.push(open(&sender).await);
-    }
-    assert!(unread(&mut unopened).await.iter().all(|&n| n == 256 * KIB));
-
-    let mut fast = Vec::new();
-    for _ in 0..4 {
-        let mut body = open(&sender).await;
-        read(&mut body, 16 * MIB).await;
-        fast.push(body);
-    }
-    let held: usize = unread(&mut fast).await.iter().sum();
-    assert!(held > 4 * 256 * KIB, "{held}");
-    assert!(held <= 4 * 256 * KIB + SHARED, "{held}");
-
-    let mut beside = open(&sender).await;
-    read(&mut beside, 16 * MIB).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_ended_download_gives_its_growth_to_the_next() {
-    let (client, server) = link(Duration::from_millis(50));
-    serve(server, Some(SHARED), 16 * MIB);
-    let sender = xnet_client(client).await;
-    for _ in 0..3 {
-        let start = Instant::now();
-        read(&mut open(&sender).await, 16 * MIB).await;
-        assert!(start.elapsed() < Duration::from_millis(1100));
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_quiet_download_that_was_read_takes_nothing_from_its_neighbour() {
-    let (client, server) = link(Duration::from_millis(200));
-    serve_and(server, Some(SHARED), 32 * MIB, false);
-    let sender = xnet_client(client).await;
-    let mut quiet = Vec::new();
+async fn a_go_clients_download_keeps_its_speed_beside_those_it_stopped_reading() {
     let mut took = Vec::new();
-    for _ in 0..4 {
-        let start = Instant::now();
-        let mut body = open(&sender).await;
-        read(&mut body, 32 * MIB).await;
-        took.push(start.elapsed());
-        quiet.push(body);
+    for stopped in [0, 1, 4, 16] {
+        let (client, server) = link(Duration::from_millis(100));
+        serve(server, 128 * MIB);
+        let sender = xnet_client(client).await;
+        let mut unread = Vec::new();
+        for _ in 0..stopped {
+            let mut body = open(&sender).await;
+            read(&mut body, 16 * MIB).await;
+            unread.push(body);
+        }
         tokio::time::sleep(SETTLED).await;
-    }
-    assert!(took[3] < took[0] + Duration::from_millis(50), "{took:?}");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_second_download_gets_its_share_beside_one_that_took_the_pool() {
-    let (client, server) = link(Duration::from_millis(200));
-    serve(server, Some(SHARED), 512 * MIB);
-    let sender = xnet_client(client).await;
-    let mut first = open(&sender).await;
-    read(&mut first, 32 * MIB).await;
-    let mut second = open(&sender).await;
-    let until = Instant::now() + Duration::from_secs(10);
-    let count = |mut body: RecvStream| async move {
-        let mut got = 0;
-        while let Ok(Some(chunk)) = tokio::time::timeout_at(until, body.data()).await {
-            let n = chunk.unwrap().len();
-            body.flow_control().release_capacity(n).unwrap();
-            got += n;
-        }
-        got
-    };
-    read(&mut second, 1).await;
-    let (first, second) = tokio::join!(tokio::spawn(count(first)), tokio::spawn(count(second)));
-    let (first, second) = (first.unwrap(), second.unwrap());
-    assert!(second * 2 > first, "{first} {second}");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_slow_reader_never_grows() {
-    let (client, server) = link(Duration::from_millis(50));
-    serve(server, Some(SHARED), 64 * MIB);
-    let sender = xnet_client(client).await;
-    let mut body = open(&sender).await;
-    for _ in 0..100 {
-        read(&mut body, 1).await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(unread(std::slice::from_mut(&mut body)).await[0] <= 256 * KIB);
-}
-
-#[tokio::test(start_paused = true)]
-async fn clients_that_credit_late_are_not_capped() {
-    for (stream, connection) in [(4, 16), (6, 15), (12, 12), (4, 1024)] {
-        let (client, server) = link(Duration::from_millis(50));
-        serve(server, Some(SHARED), 64 * MIB);
-        let sender = connect(client, stream * MIB, connection * MIB, false).await;
         let mut body = open(&sender).await;
-        let held = unread(std::slice::from_mut(&mut body)).await[0];
-        assert_eq!(held, stream * MIB);
+        let start = Instant::now();
         read(&mut body, 64 * MIB).await;
+        took.push(start.elapsed());
     }
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_proxy_that_credits_once_a_quarter_of_its_window_is_left_never_stalls() {
-    for (stream, connection) in [(1, 1), (4, 4), (16, 16)] {
-        let (client, server) = link(Duration::from_millis(50));
-        serve(server, Some(SHARED), 64 * MIB);
-        let sender = connect(client, stream * MIB, connection * MIB, true).await;
-        let mut body = open(&sender).await;
-        let (mut left, mut owed) = (64 * MIB, 0);
-        while left > 0 {
-            let next = tokio::time::timeout(Duration::from_secs(20), body.data()).await;
-            let chunk = next.expect("DATA stalled").unwrap().unwrap();
-            left -= chunk.len();
-            owed += chunk.len();
-            if owed > stream * MIB / 4 * 3 {
-                body.flow_control().release_capacity(owed).unwrap();
-                owed = 0;
-            }
-        }
-    }
+    assert!(took.iter().all(|t| *t < took[0] * 11 / 10), "{took:?}");
 }

@@ -1,4 +1,3 @@
-use super::growth::Pool;
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::Arc;
@@ -13,6 +12,35 @@ const TIMED_EVERY: WindowSize = 64 << 10;
 const FREELY: WindowSize = 1 << 20;
 const WAITED_PART: u32 = 4;
 const STREAM_PART: usize = 4;
+
+#[derive(Debug)]
+struct Pool {
+    size: usize,
+    used: AtomicUsize,
+}
+
+impl Pool {
+    fn new(size: usize) -> Self {
+        Pool {
+            size,
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    fn take(&self, most: usize) -> usize {
+        let more = |used: usize| Some(used + most.min(self.size.saturating_sub(used)));
+        let used = self.used.try_update(SeqCst, SeqCst, more);
+        used.map_or(0, |used| most.min(self.size.saturating_sub(used)))
+    }
+
+    fn give(&self, bytes: usize) {
+        self.used.fetch_sub(bytes, SeqCst);
+    }
+
+    fn free(&self) -> usize {
+        self.size.saturating_sub(self.used.load(SeqCst))
+    }
+}
 
 /// XRAY PATCH (section 31): memory for the DATA streams hold past their first
 /// 64 KiB, shared by the connections given it.

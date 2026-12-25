@@ -285,8 +285,6 @@ pub struct Builder {
     /// XRAY PATCH: DATA frames sized by the peer's limit, not a TLS record.
     peer_sized_data_frames: bool,
 
-    go_send_growth: Option<u32>,
-
     unadvertised_header_list_size: Option<u32>,
 }
 
@@ -760,7 +758,6 @@ impl Builder {
             nginx: None,
             receive_budget: None,
             peer_sized_data_frames: false,
-            go_send_growth: None,
             unadvertised_header_list_size: None,
         }
     }
@@ -1204,15 +1201,6 @@ impl Builder {
     /// each (XRAY-PATCH §8). Off by default.
     pub fn peer_sized_data_frames(&mut self, enabled: bool) -> &mut Self {
         self.peer_sized_data_frames = enabled;
-        self
-    }
-
-    /// XRAY PATCH (section 28): a client with the windows of Go's x/net has
-    /// at most 256 KiB sent and not credited per stream, 4 MiB if its reader
-    /// keeps up, and `growth` past 256 KiB on all streams together. Other
-    /// clients are not held. Off by default.
-    pub fn go_send_growth(&mut self, growth: u32) -> &mut Self {
-        self.go_send_growth = Some(growth);
         self
     }
 
@@ -1704,7 +1692,6 @@ where
                             browser: None,
                             refuse_over_limit: false,
                             peer_sized_data_frames: self.builder.peer_sized_data_frames,
-                            go_send_growth: self.builder.go_send_growth,
                         },
                     );
 

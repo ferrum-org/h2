@@ -344,7 +344,7 @@ async fn a_browsers_download_fills_a_long_path_and_a_stopped_one_holds_no_more_f
         (BrowserCredit::Firefox, 128 * KIB, 12 * MIB),
     ] {
         let (io, server) = link(4 * ROUND_TRIP);
-        serve(server, None, 1024 * MIB);
+        serve(server, 1024 * MIB);
         let budget = ReceiveBudget::new(64 * MIB);
         let browser = BrowserReceive {
             credit,
@@ -550,7 +550,7 @@ async fn a_budget_the_stopped_took_whole_leaves_a_new_connection_its_own_part() 
 async fn stopped_downloads_leave_a_browsers_connection_to_the_others() {
     for stopped in [2, 8] {
         let (client, server) = link(ROUND_TRIP);
-        serve(server, None, 64 * MIB);
+        serve(server, 64 * MIB);
         let budget = ReceiveBudget::new(64 * MIB);
         let sender = dial(client, Some(&budget)).await;
         let mut bodies = Vec::new();
@@ -575,7 +575,7 @@ async fn stopped_downloads_leave_a_browsers_connection_to_the_others() {
 #[tokio::test(start_paused = true)]
 async fn a_spent_budget_holds_the_connection_until_the_reads() {
     let (client, server) = link(ROUND_TRIP);
-    serve(server, None, 64 * MIB);
+    serve(server, 64 * MIB);
     let budget = ReceiveBudget::new(8 * MIB);
     let sender = dial(client, Some(&budget)).await;
     let mut bodies = Vec::new();

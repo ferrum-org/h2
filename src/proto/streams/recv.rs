@@ -1795,7 +1795,6 @@ mod tests {
             browser: None,
             refuse_over_limit: false,
             peer_sized_data_frames: false,
-            go_send_growth: None,
         };
         let mut recv = Recv::new(peer::Dyn::Server, &config);
         let mut store = Store::new();

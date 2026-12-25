@@ -1405,7 +1405,6 @@ where
                 browser: builder.browser.map(|b| b.credit),
                 refuse_over_limit: builder.refuse_over_limit,
                 peer_sized_data_frames: builder.peer_sized_data_frames,
-                go_send_growth: None,
             },
         );
         let send_request = SendRequest {

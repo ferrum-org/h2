@@ -2,7 +2,6 @@ mod budget;
 mod buffer;
 mod counts;
 mod flow_control;
-mod growth;
 mod prioritize;
 mod recv;
 mod send;
@@ -106,8 +105,6 @@ pub struct Config {
     /// XRAY PATCH: DATA frames up to the peer's `SETTINGS_MAX_FRAME_SIZE`
     /// instead of one TLS record (§8).
     pub peer_sized_data_frames: bool,
-
-    pub go_send_growth: Option<u32>,
 }
 
 trait DebugStructExt<'a, 'b> {
