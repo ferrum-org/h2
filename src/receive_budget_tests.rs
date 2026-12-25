@@ -1019,6 +1019,8 @@ async fn windows_grown_elsewhere_are_not_taken_for_unread_data() {
     }
     tokio::time::sleep(SETTLED).await;
     assert_eq!(budget.free(), 16 * MIB);
+    let all = crate::ReceiveAccount::new(&budget).take_growth(16 * MIB);
+    assert_eq!(all, 16 * MIB);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1084,6 +1086,17 @@ async fn a_connection_is_paid_once_what_others_read_makes_room() {
     let mut new = download(&ways[2], MIB).await;
     let whole = tokio::time::timeout(SECOND, is_whole(&mut new, MIB)).await;
     assert_eq!(whole, Ok(true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_budget_told_to_wait_120_s_cancels_nothing_sooner() {
+    let budget = ReceiveBudget::with_unread_for(4 * MIB, 120 * SECOND);
+    let way = answering_sizes(&budget).await;
+    for (unread_for, whole) in [(118, true), (123, false)] {
+        let mut paused = download(&way, 5 * MIB).await;
+        tokio::time::sleep(unread_for * SECOND).await;
+        assert_eq!(is_whole(&mut paused, 5 * MIB).await, whole, "{unread_for}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

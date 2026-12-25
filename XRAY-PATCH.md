@@ -778,12 +778,15 @@ does the same, so it must tell its probes apart and drop a lost one.
   the budget stayed full, and the relay writes to a socket only once a third
   of its buffer is free, up to a minute apart at that speed.
 - Once the budget is full, streams whose reader has taken nothing for 30 to
-  31 s are reset with CANCEL until it is not, the largest first, whichever
+  31 s (`ReceiveBudget::with_unread_for` sets another time) are reset with CANCEL until it is not, the largest first, whichever
   connection it is on (`ReceiveBudget::cancel_longest_unread`, run by one task
   for as long as the budget is full). The reader gets the error at once, not
   what was left: no body ends early as if whole. None is reset while the budget
-  has room. One read at least every 30 s never is, one read less often may be:
-  h2 sees the relay take data, not the application.
+  has room. One read at least that often never is, one read less often may be:
+  h2 sees the relay take data, not the application. A server's relay writes to
+  the socket of a site, whose window may stay at 0 for 90 s though the site
+  reads 3 KB/s: at 30 s up to 49 of 1000 such uploads were reset, so a server
+  waits 120 s.
 - When all are read and the budget is full, a new stream waits for what the
   others read: 100 downloads at 50 KB/s, each with 6 MiB granted, kept one for
   34 to 40 s. Credit belongs to the connection, so it cannot be kept for one.

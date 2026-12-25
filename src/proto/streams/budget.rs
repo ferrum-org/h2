@@ -18,7 +18,7 @@ const STREAM_PART: usize = 4;
 const NOT_FOR_GROWTH: usize = 8;
 const SHARE: usize = 256 << 10;
 const COUNTED_EVERY: usize = 64 << 10;
-const UNREAD_SECONDS: u64 = 31;
+const UNREAD_FOR: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 struct Pool {
@@ -69,6 +69,7 @@ pub struct ReceiveBudget {
     pool: Pool,
     unread: Pool,
     promised: Pool,
+    unread_seconds: u64,
     silent: Mutex<Silent>,
     start: Instant,
     freed: Notify,
@@ -91,9 +92,9 @@ pub(super) struct Turn {
 }
 
 impl Unread {
-    pub(super) fn turn(self, now: u64) -> Turn {
+    pub(super) fn turn(self, now: u64, unread_seconds: u64) -> Turn {
         Turn {
-            wait: (self.since + UNREAD_SECONDS).saturating_sub(now),
+            wait: (self.since + unread_seconds).saturating_sub(now),
             held: Reverse(self.held),
             since: self.since,
         }
@@ -137,10 +138,16 @@ struct Silent {
 impl ReceiveBudget {
     /// A budget of `size` bytes.
     pub fn new(size: usize) -> Arc<Self> {
+        Self::with_unread_for(size, UNREAD_FOR)
+    }
+
+    /// The same, but once full it resets streams unread for `unread_for`, not 30 s.
+    pub fn with_unread_for(size: usize, unread_for: Duration) -> Arc<Self> {
         Arc::new(ReceiveBudget {
             pool: Pool::new(size),
             unread: Pool::new(size),
             promised: Pool::new(size),
+            unread_seconds: unread_for.as_secs() + 1,
             silent: Default::default(),
             start: Instant::now(),
             freed: Notify::new(),
@@ -204,17 +211,20 @@ impl ReceiveBudget {
         let now = self.second();
         let connections = self.connections();
         let first = connections.iter().filter_map(|connection| {
-            let turn = connection.lock().ok()?.first_unread(now)?;
+            let turn = connection
+                .lock()
+                .ok()?
+                .first_unread(now, self.unread_seconds)?;
             Some((turn, connection))
         });
         let Some((turn, connection)) = first.min_by_key(|first| first.0) else {
-            return Some(Duration::from_secs(UNREAD_SECONDS));
+            return Some(Duration::from_secs(self.unread_seconds));
         };
         if turn.wait > 0 {
             return Some(Duration::from_secs(turn.wait));
         }
         if let Ok(mut connection) = connection.lock() {
-            connection.cancel_unread(turn, now);
+            connection.cancel_unread(turn, now, self.unread_seconds);
         }
         None
     }

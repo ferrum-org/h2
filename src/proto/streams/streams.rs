@@ -615,9 +615,9 @@ impl Inner {
         self.counts.is_unsent_behind()
     }
 
-    pub(super) fn first_unread(&mut self, now: u64) -> Option<Turn> {
+    pub(super) fn first_unread(&mut self, now: u64, unread_seconds: u64) -> Option<Turn> {
         let recv = &self.actions.recv;
-        let turn = |stream: &Stream| Some(recv.unread(stream)?.turn(now));
+        let turn = |stream: &Stream| Some(recv.unread(stream)?.turn(now, unread_seconds));
         Some(self.store.find_first(turn)?.0)
     }
 
@@ -626,12 +626,12 @@ impl Inner {
         recv.pay_connection(task);
     }
 
-    pub(super) fn cancel_unread(&mut self, turn: Turn, now: u64) {
+    pub(super) fn cancel_unread(&mut self, turn: Turn, now: u64, unread_seconds: u64) {
         let Actions {
             recv, send, task, ..
         } = &mut self.actions;
         let chosen = |stream: &Stream| {
-            let own = recv.unread(stream)?.turn(now);
+            let own = recv.unread(stream)?.turn(now, unread_seconds);
             Some(own).filter(|&own| own == turn)
         };
         let Some((_, stream)) = self.store.find_first(chosen) else {
