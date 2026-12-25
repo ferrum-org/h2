@@ -1127,6 +1127,7 @@ impl Recv {
             return Ok(());
         }
 
+        let fills_its_buffer = frame.fills_its_buffer();
         let mut payload = frame.into_payload();
         let joined = payload.len() < SMALL_DATA
             && match stream.pending_recv.back_mut(&mut self.buffer) {
@@ -1134,7 +1135,10 @@ impl Recv {
                 _ => false,
             };
         if !joined {
-            if self.account.is_some() && stream.in_flight_recv_data > super::budget::COPIED_PAST {
+            if self.account.is_some()
+                && !fills_its_buffer
+                && stream.in_flight_recv_data > super::budget::COPIED_PAST
+            {
                 payload = Bytes::copy_from_slice(&payload);
             }
             let event = Event::Data(DataEvent::Frame(payload));
