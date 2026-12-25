@@ -732,6 +732,17 @@ does the same, so it must tell its probes apart and drop a lost one.
   the peer, down to the initial window. The clock is read once per 64 KiB read,
   so a reader slower than 64 KiB/s gives back later. A stream that stopped
   being read keeps its growth until it ends.
+- A connection's window goes to the limit of `grow_receive_windows` once a
+  stream has grown, or once its streams together read as much as the
+  connection's window within 1 s (`Pace`). A stream's own growth is not
+  enough: streams that share 64 KiB a round trip each read their window in
+  as many round trips as there are streams, so 6 downloads at 200 ms, or 16
+  at 100 ms, took over 1 s, none grew, and all of them stayed at 2.6 Mbit/s
+  together. The clock is read once per window read, and no more once the
+  connection is wide.
+  Widening at the first read instead needs no `Pace`, but sends a
+  WINDOW_UPDATE on every connection: behind REALITY a server then wrote one
+  record more to a client it let in, even one that sent 100 bytes.
 - A stream is charged its growth or its unread bytes, whichever is more, so the
   credit it was given and the data that came for it are not counted twice.
 - A stream whose reader has read all there was is not charged once 1 to 2 s
