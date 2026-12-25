@@ -231,6 +231,26 @@ async fn a_reader_behind_the_network_gets_no_more_than_1_mib() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_reader_that_falls_behind_gives_its_window_back() {
+    let (client, server) = link(ROUND_TRIP);
+    let budget = ReceiveBudget::new(256 * MIB);
+    let mut streams = listen(server, &budget);
+    let sender = dial(client, None).await;
+    let _responses = uploads(&sender, 1, 1024 * MIB).await;
+    let (request, _respond) = next(&mut streams).await;
+    let mut body = request.into_body();
+    read(&mut body, 128 * MIB).await;
+    let grown = 256 * MIB - budget.free();
+    assert!(grown > 2 * MIB, "{grown}");
+    for _ in 0..256 {
+        read(&mut body, MIB).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let grown = 256 * MIB - budget.free();
+    assert!(grown <= MIB, "{grown}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_reader_that_never_waited_gets_no_more_than_1_mib() {
     let (client, server) = tokio::io::duplex(MIB);
     let budget = ReceiveBudget::new(256 * MIB);
