@@ -722,11 +722,13 @@ does the same, so it must tell its probes apart and drop a lost one.
 - Growth is taken from the budget before its credit goes out, and only when
   the stream is read: a window read within 1 s doubles, up to the limit given
   to `grow_receive_windows`; past 1 MiB only if the reader waited for the
-  network more than half of that time: it had read all there was, and the
+  network more than a quarter of that time: it had read all there was, and the
   connection had nothing to read either (`NetworkWait`, counted once a stream
-  may hold 1 MiB). If it waited less than an eighth, the window halves, down
-  to 1 MiB: a window that grew while the path was slow does not stay a queue
-  once the reader is behind. A reader or a CPU that is behind gains nothing from a larger
+  may hold 1 MiB). With half, a reader that sets the pace itself (a site
+  slower than the path) stopped at a window short of its pace by up to a
+  fifth. Nor is a window made smaller because its reader hardly waits: that is
+  how a window wide enough looks, and halved it was short again (200 Mbit/s of
+  240 at 200 ms). A reader or a CPU that is behind gains nothing from a larger
   window but a queue: on a fast link four streams of 16 MiB outgrew the CPU
   cache and each byte was read from memory once more (+40% cycles). No round
   trip is measured: seen from here, the time from a WINDOW_UPDATE to its bytes
