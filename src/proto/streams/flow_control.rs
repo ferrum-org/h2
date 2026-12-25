@@ -86,8 +86,8 @@ impl FlowControl {
     /// XRAY PATCH (section 23): whether a browser's `refresh` sends credit
     /// now, as a read releases it.
     /// Chromium: once more than half of the full window (available plus
-    /// `in_flight`) is unclaimed, or any of it 5 s after the last
-    /// WINDOW_UPDATE. Firefox: once 4 MiB are, or the window the peer has
+    /// `in_flight`, less `growth`) is unclaimed, or any of it 5 s after the
+    /// last WINDOW_UPDATE. Firefox: once 4 MiB are, or the window the peer has
     /// left is at most 96 KiB. Credit due stays so until it goes.
     pub fn check_due(
         &mut self,
@@ -115,22 +115,6 @@ impl FlowControl {
             Refresh::Half | Refresh::Eager => false,
         };
         self.due |= due;
-    }
-
-    /// XRAY PATCH (sections 14, 23): while streams owe the connection the
-    /// credit they got past the limit of what may be credited on receipt, a
-    /// browser's credit goes once more of it is unclaimed than the peer has
-    /// left: Chromium's half a window, of the window the peer still gets.
-    /// What they owe shrinks that window, maybe below the full window's
-    /// rule: credit held back under it would otherwise never go.
-    pub fn check_short(&mut self, refresh: Refresh) {
-        let unclaimed = self.available.0 as i64 - self.window_size.0 as i64;
-        if matches!(refresh, Refresh::Chrome | Refresh::Firefox)
-            && unclaimed > 0
-            && unclaimed > self.window_size.0 as i64
-        {
-            self.due = true;
-        }
     }
 
     pub fn held_back(refresh: Refresh, window: WindowSize) -> WindowSize {
@@ -457,35 +441,6 @@ mod browser_tests {
         // No time rule.
         let later = now + Duration::from_secs(60);
         assert_eq!(due(short, Refresh::Firefox, 0, later), None);
-    }
-
-    /// Past the limit of credit on receipt (section 14): a browser's credit
-    /// goes once more of it is unclaimed than the peer has left, whatever
-    /// the full window's rule; not at as much. Upstream's and x/net's rules
-    /// are their own.
-    #[test]
-    fn past_the_limit_credit_goes_once_more_than_the_peer_has_left() {
-        let now = Instant::now();
-        // 15 MiB, 13 MiB of it received: the peer has 2 MiB left.
-        let short = |read| {
-            let mut f = flow(15 << 20, 13 << 20, read, now);
-            f.check_short(Refresh::Chrome);
-            f.unclaimed_capacity(Refresh::Chrome, 0)
-        };
-        assert_eq!(short(2 << 20), None, "as much as the peer has left");
-        assert_eq!(short((2 << 20) + 1), Some((2 << 20) + 1));
-        let mut firefox = flow(12 << 20, 6 << 20, 1, now);
-        firefox.check_short(Refresh::Firefox);
-        assert_eq!(firefox.unclaimed_capacity(Refresh::Firefox, 0), None);
-        let mut firefox = flow(12 << 20, 8 << 20, 5 << 20, now);
-        firefox.check_short(Refresh::Firefox);
-        assert_eq!(
-            firefox.unclaimed_capacity(Refresh::Firefox, 0),
-            Some(5 << 20)
-        );
-        let mut half = flow(6 << 20, 4 << 20, (1 << 20) - 1, now);
-        half.check_short(Refresh::Half);
-        assert_eq!(half.unclaimed_capacity(Refresh::Half, 0), None);
     }
 
     /// Credit found due stays so until it goes; a target raised on purpose

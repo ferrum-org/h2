@@ -294,22 +294,13 @@ does the same, so it must tell its probes apart and drop a lost one.
 
 - `proto/streams/recv.rs` (`recv_data`, `release_capacity`,
   `release_closed_capacity`, `clear_recv_buffer`), `proto/streams/mod.rs`,
-  `proto/streams/stream.rs` (`conn_owed`), `proto/streams/flow_control.rs`
-  (`check_short`), `proto/connection.rs`,
-  `client.rs` (`Builder::connection_window_on_receive`): with it,
-  `recv_data` returns the connection part of a DATA frame's credit as soon
-  as it is accepted, and releasing (or dropping) the data returns only the
-  stream part. Each stream is still bounded by its own window. With a
-  receive budget (section 31) a frame gets its connection credit on receipt
-  only while the budget has room for it; past that the stream owes the
-  connection that frame's credit (`conn_owed`), paid as its data is
-  released. While streams owe the connection credit, a browser's receive
-  rule (section 23) sends it once more of it is unclaimed than the peer has
-  left (`FlowControl::check_short`), as DATA comes and as it is read:
-  Chromium's rule waits for half the full window, and what streams owe takes
-  from the window the peer gets, so credit short of that rule would never go.
-  Off by default; `xray_grpc` enables it on its client when that has a pool
-  of stream windows (section 18).
+  `proto/streams/stream.rs` (`conn_owed`), `proto/connection.rs`,
+  `client.rs` (`Builder::connection_window_on_receive`): with it, or with a
+  receive budget (section 31), `recv_data` returns the connection part of a
+  DATA frame's credit as soon as it is accepted, and releasing (or dropping)
+  the data returns only the stream part. Each stream is still bounded by its
+  own window. Off by default; `xray_grpc` enables it on its client when that
+  has a pool of stream windows (section 18).
 - Why: upstream returns connection credit only when the application reads,
   and gRPC's connection window equals its stream window. One tunnel whose
   reader stalls (a frozen Android app, a paused player, a slow upload
@@ -323,9 +314,8 @@ does the same, so it must tell its probes apart and drop a lost one.
   connection update per stream update either way. Tests: xray-grpc
   `vendor_patches::connection_credit_on_receipt_lets_the_other_streams_go_on`
   and `stalled_tunnel_isolation`.
-- Why the budget bounds it: unbounded, gRPC's way, a client buffers every
-  stream's window. Test:
-  `flow_control::browser_tests::past_the_limit_credit_goes_once_more_than_the_peer_has_left`.
+- What bounds it: section 31; unbounded, gRPC's way, a client buffers every
+  stream's window.
 
 ## 15. Go's HPACK encoding choices
 
@@ -697,7 +687,8 @@ does the same, so it must tell its probes apart and drop a lost one.
 - `proto/streams/budget.rs` holds the whole rule: `ReceiveBudget` (bytes,
   shared by the connections given it), `Account` (a connection's use of it)
   and `Loan` (a stream's). `recv.rs` calls it where DATA comes
-  (`Loan::receive`), where it is read (`release`), where a stream goes on for
+  (`Loan::receive`), where it is read (`release`), where a reader has read all
+  there was (`ran_dry`), where a stream goes on for
   another (`inherit`) and, through `Stream::settle`, wherever the receive
   half ends: the last frame, a reset of either side, a lost connection. From
   then on a stream holds what it has unread and no growth.
@@ -729,20 +720,36 @@ does the same, so it must tell its probes apart and drop a lost one.
   window at 8 MiB on a path of 50 ms and at a fraction of the path once its
   round trip had grown. Growth goes as WINDOW_UPDATEs of that stream,
   so no other stream gets it and no SETTINGS change.
-- One stream may grow by a quarter of what is left once the connection's own
-  use is taken from the budget's free bytes. So connections that hold much
-  grow less than one that holds nothing. A stream past its part, or whose window took over 1 s to read,
-  gives growth back: what is read goes to the budget instead of the peer,
-  down to the initial window. The clock is read once per 64 KiB read, so a
-  reader slower than 64 KiB/s gives back later. A stream that stopped being read keeps its
-  growth until it ends.
-- Connection credit goes back as DATA comes, as in section 14, while the
-  budget has room for what the streams hold unread; one
-  connection's unread bytes may take three quarters of what is free, less a
-  quarter of its use. Past that the credit waits for the read (`conn_owed`),
-  as in a browser. No stream is reset for it, and frames are always read.
-- A stream is charged its growth or its unread bytes, whichever is more, so the credit it was given and the data that came for it are not
-  counted twice.
+- One stream may grow by a quarter of the budget's free bytes, an eighth of the
+  budget left out of them. A stream past its part, or whose window took over
+  1 s to read, gives growth back: what is read goes to the budget instead of
+  the peer, down to the initial window. The clock is read once per 64 KiB read,
+  so a reader slower than 64 KiB/s gives back later. A stream that stopped
+  being read keeps its growth until it ends.
+- A stream is charged its growth or its unread bytes, whichever is more, so the
+  credit it was given and the data that came for it are not counted twice.
+- A stream whose reader has read all there was is not charged once 1 to 2 s
+  have passed without DATA (`ReceiveBudget::fall_silent`), and is charged again
+  as DATA comes, whatever is left. A window once given cannot be taken back,
+  and 200 silent tunnels had 188 MiB of 192 charged with nothing held: a new
+  one got 5 Mbit/s of 377. Charged for unread bytes alone, streams that echo
+  each other were promised more than fits, the connection stopped, and the
+  WINDOW_UPDATEs that would have let them go on stayed in the socket.
+- So streams that speak again all at once may be sent more than the budget.
+  What is really unread is counted apart, by connection, every 64 KiB
+  (`Account::count_unread`). While that fills the budget, a connection that
+  holds more than 256 KiB is not read (`Behind::Stopped`), writes on, and is
+  read again as soon as there is room. All connections together hold at most
+  the budget and 336 KiB each.
+- PING and WINDOW_UPDATE wait behind the DATA not read, and x/net gives a
+  connection up after 15 s without an answer. So once the budget has been full
+  for 10 to 11 s, streams nobody has read for as long are reset with CANCEL
+  until it is not, one at a time: first the one unread for longest among all
+  the connections that hold more than 256 KiB, then, within the same second,
+  the largest (`ReceiveBudget::cancel_longest_unread`). The reader gets the
+  error at once, not what was left: no body ends early as if whole. One that is read,
+  however slowly, is never reset, and none is while the budget has room.
+- Connection credit goes back as DATA comes (section 14).
 - DATA behind 64 KiB of unread is copied into a buffer of its size unless it
   fills the one it was read into (section 35): any other keeps bytes nobody
   counted, 1 more for each of its own with 57 KB of WINDOW_UPDATEs behind

@@ -1,3 +1,4 @@
+use super::budget::LongestUnread;
 use super::recv::RecvHeaderBlockError;
 use super::store::{self, Entry, Resolve, Store};
 use super::{
@@ -14,6 +15,7 @@ use bytes::{Buf, Bytes};
 use http::{HeaderMap, Request, Response};
 use std::task::{Context, Poll, Waker};
 use tokio::io::AsyncWrite;
+use tokio::sync::futures::OwnedNotified;
 
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
@@ -73,6 +75,7 @@ pub(crate) enum Behind {
     Accept,
     Cancelled,
     Unsent,
+    Stopped(OwnedNotified),
 }
 
 /// Outcome of receiving a frame that can open a stream.
@@ -107,7 +110,7 @@ pub(crate) struct OpaqueStreamRef {
 ///
 /// TODO: better name
 #[derive(Debug)]
-struct Inner {
+pub(super) struct Inner {
     /// Tracks send & recv stream concurrency.
     counts: Counts,
 
@@ -156,8 +159,12 @@ where
     pub fn new(config: Config) -> Self {
         let peer = P::r#dyn();
 
+        let inner = Inner::new(peer, config);
+        if let Some(account) = &inner.lock().unwrap().actions.recv.account {
+            account.hold_for(&inner);
+        }
         Streams {
-            inner: Inner::new(peer, config),
+            inner,
             send_buffer: Arc::new(SendBuffer::new()),
             _p: ::std::marker::PhantomData,
         }
@@ -238,12 +245,15 @@ where
     /// woken as a stream is accepted or let go of.
     pub fn behind(&mut self, cx: &Context) -> Option<Behind> {
         let me = &mut *self.inner.lock().unwrap();
-        let behind = if me.actions.recv.is_accept_behind() {
+        let server = me.counts.peer().is_server();
+        let behind = if server && me.actions.recv.is_accept_behind() {
             Behind::Accept
-        } else if me.counts.is_cancelled_behind() {
+        } else if server && me.counts.is_cancelled_behind() {
             Behind::Cancelled
-        } else if me.is_unsent_behind() {
+        } else if server && me.is_unsent_behind() {
             Behind::Unsent
+        } else if let Some(no_longer_full) = me.actions.recv.stopped() {
+            Behind::Stopped(no_longer_full)
         } else {
             me.actions.recv.due.set_users(false);
             return None;
@@ -613,6 +623,32 @@ impl Inner {
             send.forget_reset_by_peer(&mut self.store, &mut self.counts);
         }
         self.counts.is_unsent_behind()
+    }
+
+    pub(super) fn longest_unread(&mut self) -> Option<LongestUnread> {
+        let recv = &self.actions.recv;
+        Some(self.store.find_first(|stream| recv.unread(stream))?.0)
+    }
+
+    pub(super) fn cancel_unread(&mut self, unread: LongestUnread) {
+        let Actions {
+            recv, send, task, ..
+        } = &mut self.actions;
+        let chosen = |stream: &Stream| recv.unread(stream).filter(|&u| u == unread);
+        let Some((_, stream)) = self.store.find_first(chosen) else {
+            return;
+        };
+        self.counts.transition(stream, |counts, stream| {
+            recv.clear_recv_buffer(stream, task);
+            if stream.state.is_closed() {
+                stream.set_reset(Reason::CANCEL, Initiator::User);
+                return;
+            }
+            send.schedule_implicit_reset(stream, Reason::CANCEL, counts, task);
+            recv.enqueue_reset_expiration(stream, counts);
+            stream.notify_recv();
+            stream.notify_send();
+        });
     }
 
     fn new(peer: peer::Dyn, config: Config) -> Arc<Mutex<Self>> {

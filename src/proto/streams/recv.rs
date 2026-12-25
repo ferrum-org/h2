@@ -1,4 +1,4 @@
-use super::budget::Account;
+use super::budget::{Account, LongestUnread};
 use super::supply::Supply;
 use super::*;
 use crate::codec::UserError;
@@ -8,12 +8,13 @@ use crate::proto;
 use bytes::BytesMut;
 use http::{HeaderMap, Request, Response};
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
+use tokio::sync::futures::OwnedNotified;
 
 /// XRAY PATCH (section 31): what a peer may send past the credit it had when
 /// SETTINGS went out before it must have acknowledged them.
@@ -660,8 +661,6 @@ impl Recv {
             self.widened,
             tokio::time::Instant::now,
         );
-        self.check_short();
-
         if self
             .flow
             .unclaimed_capacity(self.window_updates, self.in_flight_data)
@@ -670,16 +669,6 @@ impl Recv {
             if let Some(task) = task.take() {
                 task.wake();
             }
-        }
-    }
-
-    /// XRAY PATCH (section 14): while streams owe the connection credit
-    /// (they got past the limit, and what they hold since is not read),
-    /// see [`FlowControl::check_short`]. With a limit, what the connection
-    /// has in flight is what they owe.
-    fn check_short(&mut self) {
-        if self.account.is_some() && self.in_flight_data > 0 {
-            self.flow.check_short(self.window_updates);
         }
     }
 
@@ -704,6 +693,7 @@ impl Recv {
             self.release_connection_capacity(owed, task);
         }
         self.unread -= capacity as u64;
+        stream.unread_since = self.now_if_past_share();
 
         // Decrement in-flight data
         stream.in_flight_recv_data -= capacity;
@@ -712,7 +702,7 @@ impl Recv {
         // TODO: proper error handling
         let capacity = match self.account.as_ref() {
             Some(account) if stream.state.is_recv_streaming() => {
-                let held = stream.in_flight_recv_data - stream.conn_owed;
+                let held = stream.in_flight_recv_data;
                 if !self.grows_when_starved() {
                     (stream.loan).weigh(self.start_window(), account, capacity);
                 }
@@ -751,7 +741,7 @@ impl Recv {
                 task.wake();
             }
         }
-        if self.note_initial_window() {
+        if self.may_go_on() || self.note_initial_window() {
             if let Some(task) = task.take() {
                 task.wake();
             }
@@ -925,6 +915,35 @@ impl Recv {
             self.due.initial_window.store(true, Relaxed);
         }
         due
+    }
+
+    pub fn stopped(&self) -> Option<OwnedNotified> {
+        let account = self.account.as_ref().filter(|account| account.is_over())?;
+        let no_longer_full = account.no_longer_full();
+        account.is_over().then_some(no_longer_full)
+    }
+
+    fn now_if_past_share(&self) -> Option<u64> {
+        self.account.as_ref()?.now_if_past_share()
+    }
+
+    fn may_go_on(&mut self) -> bool {
+        if let Some(account) = &mut self.account {
+            account.count_unread(self.unread);
+        }
+        self.due.users() && !self.account.as_ref().is_some_and(Account::is_over)
+    }
+
+    pub fn unread(&self, stream: &Stream) -> Option<LongestUnread> {
+        if stream.pending_recv.is_empty() || stream.is_pending_accept {
+            return None;
+        }
+        let held = Some(stream.in_flight_recv_data).filter(|&held| held > 0)?;
+        let past_share = self.account.as_ref()?.past_share_since()?;
+        Some(LongestUnread {
+            since: stream.unread_since.unwrap_or(past_share),
+            held: Reverse(held),
+        })
     }
 
     /// The SETTINGS frame to send, if any. Nothing is due again until what is
@@ -1230,15 +1249,24 @@ impl Recv {
 
         self.grow_if_starved(stream);
 
+        if stream.in_flight_recv_data == 0 {
+            stream.unread_since = self.now_if_past_share();
+        }
+
         // Track the data as in-flight
         stream.in_flight_recv_data += sz;
         self.unread += sz as u64;
         self.note_initial_window();
-        let owed = match &self.account {
+        let owed = match &mut self.account {
             Some(account) => {
-                let held = stream.in_flight_recv_data - stream.conn_owed;
                 stream.loan.arrived(account);
-                stream.loan.receive(account, held)
+                let held = stream.in_flight_recv_data;
+                stream.loan.receive(account, held);
+                account.count_unread(self.unread);
+                if account.is_over() {
+                    self.due.set_users(true);
+                }
+                0
             }
             None if self.connection_window_on_receive => 0,
             None => sz,
@@ -1248,7 +1276,6 @@ impl Recv {
         }
         if owed > 0 {
             stream.conn_owed += owed;
-            self.check_short();
         }
         stream.settle();
 
@@ -1487,7 +1514,7 @@ impl Recv {
             }
         }
         stream.settle();
-        if self.note_initial_window() {
+        if self.may_go_on() || self.note_initial_window() {
             if let Some(task) = task.take() {
                 task.wake();
             }

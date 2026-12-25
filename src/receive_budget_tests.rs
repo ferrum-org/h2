@@ -17,6 +17,8 @@ use tokio::time::Instant;
 const ROUND_TRIP: Duration = Duration::from_millis(50);
 const START: usize = 64 * KIB;
 const MAX: usize = 16 * MIB;
+const OVER: usize = (256 + 64 + 16) * KIB;
+const SECOND: Duration = Duration::from_secs(1);
 
 type Sender = client::SendRequest<Bytes>;
 type Accepted = (http::Request<RecvStream>, server::SendResponse<Bytes>);
@@ -645,12 +647,12 @@ async fn a_spent_budget_holds_the_connection_until_the_reads() {
     serve(server, 64 * MIB);
     let budget = ReceiveBudget::new(8 * MIB);
     let sender = dial(client, Some(&budget)).await;
-    let mut bodies = Vec::new();
-    for _ in 0..8 {
-        bodies.push(open(&sender).await);
-    }
-    let held: usize = unread(&mut bodies).await.iter().sum();
-    assert!(held <= 8 * MIB + 15 * MIB + 8 * START, "{held}");
+    let mut bodies = vec![open(&sender).await, open(&sender).await];
+    tokio::time::sleep(2 * SECOND).await;
+    let held: usize = (bodies.iter_mut())
+        .map(|body| body.flow_control().used_capacity())
+        .sum();
+    assert!((8 * MIB..=8 * MIB + OVER).contains(&held), "{held}");
     let mut readers = tokio::task::JoinSet::new();
     for mut body in bodies {
         readers.spawn(async move { read(&mut body, 64 * MIB).await });
@@ -659,6 +661,308 @@ async fn a_spent_budget_holds_the_connection_until_the_reads() {
     drop(sender);
     tokio::time::sleep(SETTLED).await;
     assert_eq!(budget.free(), 8 * MIB);
+}
+
+async fn fallen_silent(
+    sender: &Sender,
+    streams: &mut mpsc::UnboundedReceiver<Accepted>,
+    count: usize,
+) -> Vec<(client::ResponseFuture, SendStream<Bytes>, Accepted)> {
+    let mut silent = Vec::new();
+    for _ in 0..count {
+        let (response, mut send) = post(sender).await;
+        let mut accepted = next(streams).await;
+        let grow = Bytes::from(vec![0; 32 * MIB]);
+        let writer = async {
+            assert!(write(&mut send, grow).await);
+        };
+        tokio::join!(writer, read(accepted.0.body_mut(), 32 * MIB));
+        let waits = tokio::time::timeout(Duration::from_millis(1), accepted.0.body_mut().data());
+        assert!(waits.await.is_err());
+        silent.push((response, send, accepted));
+    }
+    silent
+}
+
+#[tokio::test(start_paused = true)]
+async fn uploads_that_fell_silent_take_nothing_from_a_new_one() {
+    for (connections, each) in [(1, 8), (1, 40), (20, 10)] {
+        let budget = ReceiveBudget::new(192 * MIB);
+        let mut held = Vec::new();
+        let mut alone = Duration::ZERO;
+        for _ in 0..connections {
+            let (client, server) = link(2 * ROUND_TRIP);
+            let mut streams = listen(server, &budget);
+            let sender = dial(client, None).await;
+            if held.is_empty() {
+                alone = upload_beside(&sender, &mut streams).await;
+            }
+            let silent = fallen_silent(&sender, &mut streams, each).await;
+            held.push((sender, streams, silent));
+        }
+        tokio::time::sleep(2 * SECOND).await;
+        let (client, server) = link(2 * ROUND_TRIP);
+        let mut new = listen(server, &budget);
+        let newcomer = dial(client, None).await;
+        let stranger = upload_beside(&newcomer, &mut new).await;
+        assert!(stranger < alone * 11 / 10, "{alone:?} {stranger:?}");
+        let (sender, streams, _) = &mut held[0];
+        let beside = upload_beside(sender, streams).await;
+        assert!(beside < alone * 11 / 10, "{alone:?} {beside:?}");
+        drop((newcomer, held));
+        tokio::time::sleep(SETTLED).await;
+        assert_eq!(budget.free(), 192 * MIB);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn whole_responses_nobody_reads_end_with_an_error_and_not_early() {
+    let (client, server) = link(ROUND_TRIP);
+    tokio::spawn(async move {
+        let mut connection = server::handshake(server).await.unwrap();
+        while let Some(Ok((_, mut respond))) = connection.accept().await {
+            let send = respond.send_response(http::Response::new(()), false);
+            tokio::spawn(send_all(send.unwrap(), 4 * MIB, true));
+        }
+    });
+    let budget = ReceiveBudget::new(16 * MIB);
+    let sender = dial(client, Some(&budget)).await;
+    let mut whole = Vec::new();
+    for _ in 0..6 {
+        whole.push(open(&sender).await);
+        tokio::time::sleep(SECOND).await;
+    }
+    tokio::time::sleep(20 * SECOND).await;
+    read(&mut open(&sender).await, 4 * MIB).await;
+    let mut cancelled = 0;
+    for body in &mut whole {
+        let mut got = 0;
+        loop {
+            match body.data().await {
+                Some(Ok(data)) => {
+                    got += data.len();
+                    body.flow_control().release_capacity(data.len()).unwrap();
+                }
+                Some(Err(error)) => {
+                    assert_eq!(error.reason(), Some(crate::Reason::CANCEL));
+                    cancelled += 1;
+                    break;
+                }
+                None => {
+                    assert_eq!(got, 4 * MIB);
+                    break;
+                }
+            }
+        }
+    }
+    assert!((1..6).contains(&cancelled), "{cancelled}");
+}
+
+async fn download(sender: &Sender, size: usize) -> RecvStream {
+    let mut sender = sender.clone().ready().await.unwrap();
+    let request = http::Request::builder()
+        .uri(format!("https://localhost/{size}"))
+        .body(())
+        .unwrap();
+    let (response, _) = sender.send_request(request, true).unwrap();
+    response.await.unwrap().into_body()
+}
+
+async fn answering_sizes(budget: &Arc<ReceiveBudget>) -> Sender {
+    let (client, server) = link(ROUND_TRIP);
+    tokio::spawn(async move {
+        let mut connection = server::handshake(server).await.unwrap();
+        while let Some(Ok((request, mut respond))) = connection.accept().await {
+            let size = request.uri().path()[1..].parse().unwrap();
+            let send = respond.send_response(http::Response::new(()), false);
+            tokio::spawn(send_all(send.unwrap(), size, true));
+        }
+    });
+    dial(client, Some(budget)).await
+}
+
+async fn is_whole(body: &mut RecvStream, size: usize) -> bool {
+    let mut got = 0;
+    while let Some(data) = body.data().await {
+        match data {
+            Ok(data) => {
+                got += data.len();
+                body.flow_control().release_capacity(data.len()).unwrap();
+            }
+            Err(error) => {
+                assert_eq!(error.reason(), Some(crate::Reason::CANCEL));
+                return false;
+            }
+        }
+    }
+    assert_eq!(got, size);
+    true
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_one_unread_for_longest_is_cancelled_whatever_its_connection_and_no_other() {
+    for oldest in [0, 1] {
+        let budget = ReceiveBudget::new(12 * MIB);
+        let ways = [
+            answering_sizes(&budget).await,
+            answering_sizes(&budget).await,
+        ];
+        let mut slow = download(&ways[oldest], 2 * MIB).await;
+        let slowly = tokio::spawn(async move {
+            for _ in 0..30 {
+                tokio::time::sleep(SECOND).await;
+                read(&mut slow, 1).await;
+            }
+            read(&mut slow, MIB).await;
+        });
+        let mut paused = Vec::new();
+        for (n, size) in [2 * MIB, 4 * MIB, 3 * MIB, 3 * MIB].into_iter().enumerate() {
+            tokio::time::sleep(3 * SECOND).await;
+            paused.push((download(&ways[(oldest + n) % 2], size).await, size));
+        }
+        tokio::time::sleep(9 * SECOND).await;
+        assert!(budget.free() < MIB, "{}", budget.free());
+        slowly.await.unwrap();
+        let mut whole = Vec::new();
+        for (body, size) in &mut paused {
+            whole.push(is_whole(body, *size).await);
+        }
+        assert_eq!(whole, [false, true, true, true], "{oldest}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn of_those_unread_for_as_long_the_largest_is_cancelled() {
+    let budget = ReceiveBudget::new(8 * MIB);
+    let ways = [
+        answering_sizes(&budget).await,
+        answering_sizes(&budget).await,
+    ];
+    let mut paused = Vec::new();
+    for (n, size) in [2 * MIB, 4 * MIB, 3 * MIB].into_iter().enumerate() {
+        paused.push((download(&ways[n % 2], size).await, size));
+    }
+    tokio::time::sleep(40 * SECOND).await;
+    let mut whole = Vec::new();
+    for (body, size) in &mut paused {
+        whole.push(is_whole(body, *size).await);
+    }
+    assert_eq!(whole, [true, false, true]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_is_cancelled_while_the_budget_has_room() {
+    let budget = ReceiveBudget::new(16 * MIB);
+    let way = answering_sizes(&budget).await;
+    let mut paused = Vec::new();
+    for _ in 0..3 {
+        paused.push(download(&way, 4 * MIB).await);
+    }
+    tokio::time::sleep(600 * SECOND).await;
+    for body in &mut paused {
+        assert!(is_whole(body, 4 * MIB).await);
+    }
+}
+
+async fn dial_pinging(io: DuplexStream) -> (Sender, crate::PingPong) {
+    let (sender, mut connection) = client::handshake(io).await.unwrap();
+    let ping = connection.ping_pong().unwrap();
+    tokio::spawn(connection);
+    (sender, ping)
+}
+
+#[tokio::test(start_paused = true)]
+async fn uploads_that_speak_again_all_at_once_hold_no_more_than_the_budget() {
+    const CONNECTIONS: usize = 16;
+    const SIZE: usize = 32 * MIB;
+    let budget = ReceiveBudget::new(SIZE);
+    let mut held = Vec::new();
+    for _ in 0..CONNECTIONS {
+        let (client, server) = link(ROUND_TRIP);
+        let mut streams = listen(server, &budget);
+        let (sender, ping) = dial_pinging(client).await;
+        let silent = fallen_silent(&sender, &mut streams, 6).await;
+        tokio::time::sleep(2 * SECOND).await;
+        held.push((sender, ping, streams, silent));
+    }
+    let (mut bodies, mut kept, mut connections) = (Vec::new(), Vec::new(), Vec::new());
+    for (sender, ping, streams, silent) in held {
+        for (response, send, (request, respond)) in silent {
+            tokio::spawn(send_all(send, 16 * MIB, false));
+            bodies.push(request.into_body());
+            kept.push((response, respond));
+        }
+        connections.push((sender, ping, streams));
+    }
+    tokio::time::sleep(2 * SECOND).await;
+    let used = |body: &mut RecvStream| body.flow_control().used_capacity();
+    let held: usize = bodies.iter_mut().map(used).sum();
+    assert!(held >= SIZE, "{held}");
+    assert!(held <= SIZE + CONNECTIONS * OVER, "{held}");
+    let mut live = tokio::task::JoinSet::new();
+    for (sender, mut ping, mut streams) in connections {
+        live.spawn(async move {
+            let start = Instant::now();
+            ping.ping(crate::Ping::opaque()).await.unwrap();
+            let answered = start.elapsed();
+            (answered, upload_beside(&sender, &mut streams).await)
+        });
+    }
+    let took = live.join_all().await;
+    let at_start = ROUND_TRIP * (32 * MIB / START) as u32;
+    let alive =
+        |&(answered, took): &(Duration, Duration)| answered < 15 * SECOND && took < at_start;
+    assert!(took.iter().all(alive), "{took:?}");
+    let held: usize = unread(&mut bodies).await.iter().sum();
+    assert!(held <= SIZE + CONNECTIONS * OVER, "{held}");
+    let mut cancelled = 0;
+    for body in &mut bodies {
+        while let Ok(Some(data)) = tokio::time::timeout(SECOND, body.data()).await {
+            match data {
+                Ok(data) => body.flow_control().release_capacity(data.len()).unwrap(),
+                Err(error) => {
+                    assert_eq!(error.reason(), Some(crate::Reason::CANCEL));
+                    cancelled += 1;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(cancelled > 0);
+    drop((bodies, kept));
+    tokio::time::sleep(SETTLED).await;
+    assert_eq!(budget.free(), SIZE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_download_beside_stopped_ones_keeps_its_speed() {
+    let mut alone = Duration::ZERO;
+    for stopped in [0, 1, 2, 4, 8, 16] {
+        let (client, server) = link(2 * ROUND_TRIP);
+        serve(server, 256 * MIB);
+        let budget = ReceiveBudget::new(384 * MIB);
+        let (sender, mut connection) = client::Builder::new()
+            .receive_budget(&budget)
+            .handshake::<_, Bytes>(client)
+            .await
+            .unwrap();
+        connection.grow_receive_windows(MAX as u32);
+        tokio::spawn(connection);
+        let mut bodies = Vec::new();
+        for _ in 0..stopped {
+            let mut body = open(&sender).await;
+            read(&mut body, 24 * MIB).await;
+            bodies.push(body);
+        }
+        tokio::time::sleep(SETTLED).await;
+        let start = Instant::now();
+        read(&mut open(&sender).await, 128 * MIB).await;
+        let took = start.elapsed();
+        if stopped == 0 {
+            alone = took;
+        }
+        assert!(took < alone * 11 / 10, "{stopped}: {alone:?} {took:?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1309,6 +1613,7 @@ struct Upload {
 async fn play(seed: u64, start: u32, max_frame: usize) -> (bool, bool) {
     let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let total = [4 * MIB, 32 * MIB, 192 * MIB][dice.roll(3)];
+    let may_cancel = total == 4 * MIB;
     let budget = ReceiveBudget::new(total);
     let (client, io) = tokio::io::duplex(256 * MIB);
     let conn_window = [(1u32 << 31) - 1, MIB as u32][dice.roll(2)];
@@ -1379,7 +1684,13 @@ async fn play(seed: u64, start: u32, max_frame: usize) -> (bool, bool) {
                             .release_capacity(d.len())
                             .unwrap();
                     }
-                    std::task::Poll::Ready(Some(Err(e))) => panic!("seed {seed}: body {id}: {e}"),
+                    std::task::Poll::Ready(Some(Err(e))) => {
+                        let cancelled = may_cancel && e.reason() == Some(crate::Reason::CANCEL);
+                        assert!(cancelled, "seed {seed}: body {id}: {e}");
+                        ss.iter_mut().find(|s| s.id == id).unwrap().dead = true;
+                        end = true;
+                        break;
+                    }
                     std::task::Poll::Ready(None) => {
                         end = true;
                         break;
@@ -1482,7 +1793,13 @@ async fn play(seed: u64, start: u32, max_frame: usize) -> (bool, bool) {
                 }
                 3 => {
                     let s = ss.iter_mut().find(|s| s.id == id).unwrap();
-                    assert!(s.dead, "seed {seed}: stream {id} reset {}", word(9));
+                    let cancelled = may_cancel && word(9) == 8;
+                    assert!(
+                        s.dead || cancelled,
+                        "seed {seed}: stream {id} reset {}",
+                        word(9)
+                    );
+                    s.dead = true;
                 }
                 7 => panic!("seed {seed}: GOAWAY {}", word(13)),
                 _ => {}

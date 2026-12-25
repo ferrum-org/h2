@@ -101,6 +101,7 @@ pub(super) struct Stream {
     pub in_flight_recv_data: WindowSize,
 
     pub loan: Loan,
+    pub unread_since: Option<u64>,
 
     pub supply: Supply,
 
@@ -220,6 +221,7 @@ impl Stream {
             recv_flow,
             in_flight_recv_data: 0,
             loan: Loan::default(),
+            unread_since: None,
             supply: Supply::default(),
             conn_owed: 0,
             taken_back: 0,
@@ -445,7 +447,7 @@ impl Stream {
 
     pub(super) fn settle(&mut self) {
         if !self.is_recv || !self.state.is_recv_streaming() {
-            self.loan.close(self.in_flight_recv_data - self.conn_owed);
+            self.loan.close(self.in_flight_recv_data);
         }
     }
 
