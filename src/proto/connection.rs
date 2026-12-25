@@ -866,6 +866,12 @@ where
     }
 
     // Graceful shutdown only makes sense for server peers.
+    pub(crate) fn send_new_streams_elsewhere(&mut self) {
+        if !self.inner.go_away.is_going_away() {
+            self.inner.as_dyn().go_away(StreamId::MAX, Reason::NO_ERROR);
+        }
+    }
+
     pub fn go_away_gracefully(&mut self) {
         if self.inner.go_away.is_going_away() {
             // No reason to start a new one.

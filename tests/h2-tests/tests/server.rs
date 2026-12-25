@@ -786,6 +786,45 @@ async fn abrupt_shutdown() {
 }
 
 #[tokio::test]
+async fn new_streams_sent_elsewhere_are_served_if_they_come_anyway() {
+    h2_support::trace_init!();
+    let (io, mut client) = mock::new();
+
+    let client = async move {
+        let settings = client.assert_server_handshake().await;
+        assert_default_settings!(settings);
+        for stream in [1, 3, 5] {
+            client
+                .send_frame(
+                    frames::headers(stream)
+                        .request("GET", "https://example.com/")
+                        .eos(),
+                )
+                .await;
+            if stream == 1 {
+                client.recv_frame(frames::go_away(2147483647)).await;
+            }
+            client
+                .recv_frame(frames::headers(stream).response(200).eos())
+                .await;
+        }
+    };
+
+    let srv = async move {
+        let mut srv = server::handshake(io).await.expect("handshake");
+        for _ in 0..3 {
+            let (_, mut stream) = srv.next().await.unwrap().unwrap();
+            srv.send_new_streams_elsewhere();
+            let rsp = http::Response::builder().status(200).body(()).unwrap();
+            stream.send_response(rsp, true).unwrap();
+        }
+        assert!(srv.next().await.is_none(), "unexpected request");
+    };
+
+    join(client, srv).await;
+}
+
+#[tokio::test]
 async fn graceful_shutdown() {
     h2_support::trace_init!();
     let (io, mut client) = mock::new();

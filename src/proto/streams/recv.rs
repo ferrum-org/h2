@@ -55,6 +55,8 @@ pub(super) struct Recv {
 
     held_to: Option<WindowSize>,
 
+    lowered_by_unread: bool,
+
     announced: Option<WindowSize>,
 
     unacknowledged: Option<u64>,
@@ -214,6 +216,7 @@ impl Recv {
             full_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             stalled_past: 0,
             held_to: None,
+            lowered_by_unread: false,
             announced: None,
             unacknowledged: Some(u64::from(DEFAULT_INITIAL_WINDOW_SIZE) + UNACKNOWLEDGED),
             flow,
@@ -826,16 +829,18 @@ impl Recv {
         if now >= full && !self.unread_past_own() {
             return None;
         }
-        let account = self.account.as_ref()?;
-        let part = match self.stalled_past {
-            0 => u64::MAX,
-            most => account.part(most),
-        };
+        let part = self.part();
         if self.unread > part {
             (LOWERED_WINDOW < now).then_some(LOWERED_WINDOW)
         } else {
-            (now < full && self.unread < part / 4).then_some(full)
+            let raises = !self.lowered_by_unread || self.unread < part / 4;
+            (now < full && raises).then_some(full)
         }
+    }
+
+    fn part(&self) -> u64 {
+        let account = self.account.as_ref().filter(|_| self.stalled_past > 0);
+        account.map_or(u64::MAX, |account| account.part(self.stalled_past))
     }
 
     fn unread_past_own(&self) -> bool {
@@ -856,6 +861,7 @@ impl Recv {
     pub fn take_initial_window(&mut self) -> Option<WindowSize> {
         self.due.initial_window.store(false, Relaxed);
         let window = self.due_initial_window()?;
+        self.lowered_by_unread = self.unread > self.part();
         self.announced = Some(window);
         self.unacknowledged = Some(u64::from(self.flow.window_size()) + UNACKNOWLEDGED);
         Some(window)

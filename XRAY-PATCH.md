@@ -781,7 +781,12 @@ does the same, so it must tell its probes apart and drop a lost one.
 - `server::Connection::hold_new_streams(window)` lowers it at once and below
   16 KiB, for a server that knows an upload is stuck though its pieces come over
   many connections, none of which holds much. The full value comes back when
-  the server lets go and the connection holds less than a quarter of its part.
+  the server lets go, unless the connection's own part holds it down.
+- `server::Connection::send_new_streams_elsewhere()` sends GOAWAY with the last
+  stream id 2^31-1 and nothing after it, for the other tunnels of such a
+  connection. The second GOAWAY of `graceful_shutdown` names the last stream
+  the server saw; one a client opened between the two is dropped, and Go's
+  transport does not send a proxied body again.
 - While the window is lowered, DATA past a stream's window is taken up to what
   was lowered (`FlowControl::takes`): x/net takes a frame out of its window
   before it writes it, and may acknowledge the SETTINGS in between.
