@@ -114,7 +114,7 @@ impl Counts {
     }
 
     pub fn has_streams(&self) -> bool {
-        self.num_send_streams != 0 || self.num_recv_streams != 0 || self.num_unsent_closed != 0
+        self.num_send_streams != 0 || self.num_recv_streams != 0
     }
 
     /// Returns true if we can issue another local reset due to protocol error.
@@ -339,6 +339,7 @@ impl Drop for Counts {
 
         if !thread::panicking() {
             debug_assert!(!self.has_streams());
+            debug_assert_eq!(self.num_unsent_closed, 0);
         }
     }
 }

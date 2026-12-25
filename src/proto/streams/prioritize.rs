@@ -715,6 +715,18 @@ impl Prioritize {
         }
     }
 
+    pub fn forget_reset_by_peer(&mut self, store: &mut Store, counts: &mut Counts) {
+        let mut waiting = mem::replace(&mut self.pending_send, store::Queue::new());
+        while let Some(mut stream) = waiting.pop(store) {
+            if stream.is_closed() && !stream.state.is_scheduled_reset() {
+                let is_pending_reset = stream.is_pending_reset_expiration();
+                counts.transition_after(stream, is_pending_reset);
+            } else {
+                self.pending_send.push(&mut stream);
+            }
+        }
+    }
+
     pub fn clear_pending_send(&mut self, store: &mut Store, counts: &mut Counts) {
         while let Some(mut stream) = self.pending_send.pop(store) {
             let is_pending_reset = stream.is_pending_reset_expiration();
@@ -774,6 +786,7 @@ impl Prioritize {
                             self.clear_queue(buffer, &mut stream);
                             self.reclaim_all_capacity(&mut stream, counts);
                             self.pending_send.push(&mut stream);
+                            counts.transition_after(stream, is_pending_reset);
                             continue;
                         }
                     }

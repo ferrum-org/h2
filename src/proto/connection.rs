@@ -453,6 +453,9 @@ where
 
             // XRAY PATCH (section 33)
             if P::r#dyn().is_server() {
+                if self.inner.streams.is_unsent_behind() {
+                    ready!(self.inner.streams.poll_complete(cx, &mut self.codec))?;
+                }
                 ready!(self.inner.poll_users(cx));
             }
 

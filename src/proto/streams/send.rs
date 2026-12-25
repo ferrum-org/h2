@@ -644,6 +644,10 @@ impl Send {
         Ok(())
     }
 
+    pub fn forget_reset_by_peer(&mut self, store: &mut Store, counts: &mut Counts) {
+        self.prioritize.forget_reset_by_peer(store, counts);
+    }
+
     pub fn clear_queues(&mut self, store: &mut Store, counts: &mut Counts) {
         self.prioritize.clear_pending_capacity(store, counts);
         self.prioritize.clear_pending_send(store, counts);
