@@ -738,7 +738,8 @@ does the same, so it must tell its probes apart and drop a lost one.
   use is taken from the budget's free bytes. So connections that hold much
   grow less than one that holds nothing. A stream past its part, or whose window took over 1 s to read,
   gives growth back: what is read goes to the budget instead of the peer,
-  down to the initial window. A stream that stopped being read keeps its
+  down to the initial window. The clock is read once per 64 KiB read, so a
+  reader slower than 64 KiB/s gives back later. A stream that stopped being read keeps its
   growth until it ends.
 - Connection credit goes back as DATA comes, as in section 14, while the
   budget has room for what the streams hold unread; one
