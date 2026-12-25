@@ -10,7 +10,8 @@ const CONNECTIONS: usize = 16;
 const OWN: usize = 1 << 20;
 const READ_WITHIN: Duration = Duration::from_secs(1);
 const FREELY: WindowSize = 1 << 20;
-const WAITED_PART: u32 = 4;
+const WAITED_PART: u32 = 2;
+const BEHIND_PART: u32 = 8;
 const STREAM_PART: usize = 4;
 
 /// XRAY PATCH (section 31): memory for the DATA streams hold past their first
@@ -282,6 +283,9 @@ impl Loan {
         }
         if slow {
             self.earned = self.earned.min(self.growth / 2);
+        } else if window > FREELY && self.waited * BEHIND_PART < took {
+            let window = (window / 2).max(FREELY);
+            self.earned = self.earned.min(window.saturating_sub(start));
         } else if window < FREELY || self.waited * WAITED_PART > took {
             let window = window.saturating_mul(2).min(account.max);
             self.earned = self.earned.max(window.saturating_sub(start));
