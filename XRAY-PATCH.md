@@ -742,11 +742,13 @@ does the same, so it must tell its probes apart and drop a lost one.
   read again as soon as there is room. All connections together hold at most
   the budget and 336 KiB each.
 - PING and WINDOW_UPDATE wait behind the DATA not read, and x/net gives a
-  connection up after 15 s without an answer. So a stream nobody has read for
-  3 s of that (`STOPPED_WAIT`) is reset with CANCEL, the one that holds most
-  first, until the connection is read again. Its reader gets the error at once,
-  not what was left: no body ends early as if whole. One that is read is never
-  reset.
+  connection up after 15 s without an answer. So once the budget has been full
+  for 10 to 11 s, streams nobody has read for as long are reset with CANCEL
+  until it is not, one at a time: first the one unread for longest among all
+  the connections that hold more than 256 KiB, then, within the same second,
+  the largest (`ReceiveBudget::cancel_longest_unread`). The reader gets the
+  error at once, not what was left: no body ends early as if whole. One that is read,
+  however slowly, is never reset, and none is while the budget has room.
 - Connection credit goes back as DATA comes (section 14).
 - DATA behind 64 KiB of unread is copied into a buffer of its size unless it
   fills the one it was read into (section 35): any other keeps bytes nobody

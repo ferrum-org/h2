@@ -757,6 +757,112 @@ async fn whole_responses_nobody_reads_end_with_an_error_and_not_early() {
     assert!((1..6).contains(&cancelled), "{cancelled}");
 }
 
+async fn download(sender: &Sender, size: usize) -> RecvStream {
+    let mut sender = sender.clone().ready().await.unwrap();
+    let request = http::Request::builder()
+        .uri(format!("https://localhost/{size}"))
+        .body(())
+        .unwrap();
+    let (response, _) = sender.send_request(request, true).unwrap();
+    response.await.unwrap().into_body()
+}
+
+async fn answering_sizes(budget: &Arc<ReceiveBudget>) -> Sender {
+    let (client, server) = link(ROUND_TRIP);
+    tokio::spawn(async move {
+        let mut connection = server::handshake(server).await.unwrap();
+        while let Some(Ok((request, mut respond))) = connection.accept().await {
+            let size = request.uri().path()[1..].parse().unwrap();
+            let send = respond.send_response(http::Response::new(()), false);
+            tokio::spawn(send_all(send.unwrap(), size, true));
+        }
+    });
+    dial(client, Some(budget)).await
+}
+
+async fn is_whole(body: &mut RecvStream, size: usize) -> bool {
+    let mut got = 0;
+    while let Some(data) = body.data().await {
+        match data {
+            Ok(data) => {
+                got += data.len();
+                body.flow_control().release_capacity(data.len()).unwrap();
+            }
+            Err(error) => {
+                assert_eq!(error.reason(), Some(crate::Reason::CANCEL));
+                return false;
+            }
+        }
+    }
+    assert_eq!(got, size);
+    true
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_one_unread_for_longest_is_cancelled_whatever_its_connection_and_no_other() {
+    for oldest in [0, 1] {
+        let budget = ReceiveBudget::new(12 * MIB);
+        let ways = [
+            answering_sizes(&budget).await,
+            answering_sizes(&budget).await,
+        ];
+        let mut slow = download(&ways[oldest], 2 * MIB).await;
+        let slowly = tokio::spawn(async move {
+            for _ in 0..30 {
+                tokio::time::sleep(SECOND).await;
+                read(&mut slow, 1).await;
+            }
+            read(&mut slow, MIB).await;
+        });
+        let mut paused = Vec::new();
+        for (n, size) in [2 * MIB, 4 * MIB, 3 * MIB, 3 * MIB].into_iter().enumerate() {
+            tokio::time::sleep(3 * SECOND).await;
+            paused.push((download(&ways[(oldest + n) % 2], size).await, size));
+        }
+        tokio::time::sleep(9 * SECOND).await;
+        assert!(budget.free() < MIB, "{}", budget.free());
+        slowly.await.unwrap();
+        let mut whole = Vec::new();
+        for (body, size) in &mut paused {
+            whole.push(is_whole(body, *size).await);
+        }
+        assert_eq!(whole, [false, true, true, true], "{oldest}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn of_those_unread_for_as_long_the_largest_is_cancelled() {
+    let budget = ReceiveBudget::new(8 * MIB);
+    let ways = [
+        answering_sizes(&budget).await,
+        answering_sizes(&budget).await,
+    ];
+    let mut paused = Vec::new();
+    for (n, size) in [2 * MIB, 4 * MIB, 3 * MIB].into_iter().enumerate() {
+        paused.push((download(&ways[n % 2], size).await, size));
+    }
+    tokio::time::sleep(40 * SECOND).await;
+    let mut whole = Vec::new();
+    for (body, size) in &mut paused {
+        whole.push(is_whole(body, *size).await);
+    }
+    assert_eq!(whole, [true, false, true]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_is_cancelled_while_the_budget_has_room() {
+    let budget = ReceiveBudget::new(16 * MIB);
+    let way = answering_sizes(&budget).await;
+    let mut paused = Vec::new();
+    for _ in 0..3 {
+        paused.push(download(&way, 4 * MIB).await);
+    }
+    tokio::time::sleep(600 * SECOND).await;
+    for body in &mut paused {
+        assert!(is_whole(body, 4 * MIB).await);
+    }
+}
+
 async fn dial_pinging(io: DuplexStream) -> (Sender, crate::PingPong) {
     let (sender, mut connection) = client::handshake(io).await.unwrap();
     let ping = connection.ping_pong().unwrap();

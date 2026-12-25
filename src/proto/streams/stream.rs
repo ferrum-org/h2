@@ -101,7 +101,7 @@ pub(super) struct Stream {
     pub in_flight_recv_data: WindowSize,
 
     pub loan: Loan,
-    pub read_in: u32,
+    pub unread_since: Option<u64>,
 
     pub supply: Supply,
 
@@ -221,7 +221,7 @@ impl Stream {
             recv_flow,
             in_flight_recv_data: 0,
             loan: Loan::default(),
-            read_in: 0,
+            unread_since: None,
             supply: Supply::default(),
             conn_owed: 0,
             taken_back: 0,

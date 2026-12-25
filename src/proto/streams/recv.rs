@@ -1,4 +1,4 @@
-use super::budget::Account;
+use super::budget::{Account, LongestUnread};
 use super::supply::Supply;
 use super::*;
 use crate::codec::UserError;
@@ -8,7 +8,7 @@ use crate::proto;
 use bytes::BytesMut;
 use http::{HeaderMap, Request, Response};
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
@@ -120,7 +120,6 @@ pub(super) struct Recv {
     pub(super) window_growth: Option<(&'static AtomicUsize, WindowSize)>,
 
     pub(super) account: Option<Account>,
-    stop_round: u32,
 
     /// XRAY PATCH (section 23): [`crate::BrowserReceive::stream_boost`].
     stream_boost: WindowSize,
@@ -237,7 +236,6 @@ impl Recv {
             unread: 0,
             window_growth: None,
             account: config.receive_budget.clone().map(Account::new),
-            stop_round: 0,
             stream_boost: config.stream_boost,
             supply: Supply::default(),
             widened: 0,
@@ -686,7 +684,7 @@ impl Recv {
             self.release_connection_capacity(owed, task);
         }
         self.unread -= capacity as u64;
-        stream.read_in = self.stop_round;
+        stream.unread_since = self.now_if_past_share();
 
         // Decrement in-flight data
         stream.in_flight_recv_data -= capacity;
@@ -900,6 +898,10 @@ impl Recv {
         account.is_over().then_some(no_longer_full)
     }
 
+    fn now_if_past_share(&self) -> Option<u64> {
+        self.account.as_ref()?.now_if_past_share()
+    }
+
     fn may_go_on(&mut self) -> bool {
         if let Some(account) = &mut self.account {
             account.count_unread(self.unread);
@@ -907,16 +909,16 @@ impl Recv {
         self.due.users() && !self.account.as_ref().is_some_and(Account::is_over)
     }
 
-    pub fn start_stop_round(&mut self) {
-        self.stop_round = self.stop_round.wrapping_add(1);
-    }
-
-    pub fn left_unread(&self, stream: &Stream) -> WindowSize {
-        let read = stream.read_in == self.stop_round || stream.pending_recv.is_empty();
-        if read || stream.is_pending_accept {
-            return 0;
+    pub fn unread(&self, stream: &Stream) -> Option<LongestUnread> {
+        if stream.pending_recv.is_empty() || stream.is_pending_accept {
+            return None;
         }
-        stream.in_flight_recv_data
+        let held = Some(stream.in_flight_recv_data).filter(|&held| held > 0)?;
+        let past_share = self.account.as_ref()?.past_share_since()?;
+        Some(LongestUnread {
+            since: stream.unread_since.unwrap_or(past_share),
+            held: Reverse(held),
+        })
     }
 
     fn lowered_window(&self) -> WindowSize {
@@ -1227,6 +1229,10 @@ impl Recv {
             .map_err(proto::Error::library_go_away)?;
 
         self.grow_if_starved(stream);
+
+        if stream.in_flight_recv_data == 0 {
+            stream.unread_since = self.now_if_past_share();
+        }
 
         // Track the data as in-flight
         stream.in_flight_recv_data += sz;

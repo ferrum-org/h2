@@ -138,14 +138,17 @@ impl Store {
         }
     }
 
-    pub fn find_most(&mut self, held: impl Fn(&Stream) -> WindowSize) -> Option<Ptr<'_>> {
+    pub fn find_first<T: Ord>(
+        &mut self,
+        order: impl Fn(&Stream) -> Option<T>,
+    ) -> Option<(T, Ptr<'_>)> {
         let streams = self.slab.iter().map(|(index, stream)| {
             let index = SlabIndex(index as u32);
             let stream_id = stream.id;
-            (held(stream), Key { index, stream_id })
+            Some((order(stream)?, Key { index, stream_id }))
         });
-        let (_, key) = streams.filter(|&(held, _)| held > 0).max_by_key(|s| s.0)?;
-        Some(self.resolve(key))
+        let first = streams.flatten().min_by(|a, b| a.0.cmp(&b.0));
+        first.map(|(order, key)| (order, self.resolve(key)))
     }
 
     #[allow(clippy::blocks_in_conditions)]

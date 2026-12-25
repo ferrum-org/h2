@@ -1190,7 +1190,7 @@ impl Builder {
     /// XRAY PATCH (section 31): connection credit goes back as DATA arrives,
     /// so a stream whose reader stopped does not hold the others. Once what is
     /// unread fills `budget`, a connection that holds more than its share is
-    /// not read, and streams nobody reads for 3 s of that are reset. Off by
+    /// not read, and streams nobody reads for 10 s are reset, one by one. Off by
     /// default.
     pub fn receive_budget(&mut self, budget: &std::sync::Arc<crate::ReceiveBudget>) -> &mut Self {
         self.receive_budget = Some(budget.clone());

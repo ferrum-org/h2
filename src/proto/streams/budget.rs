@@ -1,6 +1,9 @@
+use super::streams::Inner;
 use super::*;
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{futures::OwnedNotified, Notify};
 use tokio::time::Instant;
 
@@ -15,6 +18,7 @@ const STREAM_PART: usize = 4;
 const NOT_FOR_GROWTH: usize = 8;
 const SHARE: usize = 256 << 10;
 const COUNTED_EVERY: usize = 64 << 10;
+const STOPPED_SECONDS: u64 = 11;
 
 #[derive(Debug)]
 struct Pool {
@@ -63,7 +67,15 @@ pub struct ReceiveBudget {
     silent: Mutex<Silent>,
     start: Instant,
     freed: Notify,
+    holders: Mutex<BTreeMap<usize, Weak<Mutex<Inner>>>>,
+    full_since: Mutex<Option<u64>>,
     no_longer_full: Arc<Notify>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct LongestUnread {
+    pub(super) since: u64,
+    pub(super) held: Reverse<WindowSize>,
 }
 
 #[derive(Debug, Default)]
@@ -82,6 +94,8 @@ impl ReceiveBudget {
             silent: Default::default(),
             start: Instant::now(),
             freed: Notify::new(),
+            holders: Default::default(),
+            full_since: Default::default(),
             no_longer_full: Default::default(),
         })
     }
@@ -104,6 +118,44 @@ impl ReceiveBudget {
         if self.unread.give(bytes) {
             self.no_longer_full.notify_waiters();
         }
+    }
+
+    fn second(&self) -> u64 {
+        self.start.elapsed().as_secs() + 1
+    }
+
+    /// Resets the stream nobody has read for longest, or says when to ask
+    /// again.
+    pub(crate) fn cancel_longest_unread(&self) -> Option<Duration> {
+        let mut full_since = self.full_since.lock().unwrap();
+        if !self.unread.is_full() {
+            return None;
+        }
+        let now = self.second();
+        let since = full_since.filter(|&since| now < since + 2 * STOPPED_SECONDS);
+        let since = *full_since.insert(since.unwrap_or(now));
+        let wait = |since: u64| Duration::from_secs(since + STOPPED_SECONDS - now);
+        if now < since + STOPPED_SECONDS {
+            return Some(wait(since));
+        }
+        let holders: Vec<_> = (self.holders.lock().unwrap().values())
+            .filter_map(Weak::upgrade)
+            .collect();
+        let longest = holders.iter().filter_map(|holder| {
+            let unread = holder.lock().ok()?.longest_unread()?;
+            Some((unread, holder))
+        });
+        let Some((unread, holder)) = longest.min_by_key(|longest| longest.0) else {
+            return Some(Duration::from_secs(STOPPED_SECONDS));
+        };
+        if now < unread.since + STOPPED_SECONDS {
+            return Some(wait(unread.since));
+        }
+        if let Ok(mut holder) = holder.lock() {
+            holder.cancel_unread(unread);
+        }
+        *full_since = Some(now - STOPPED_SECONDS);
+        None
     }
 
     fn fall_silent(&self, bytes: usize) -> u64 {
@@ -253,6 +305,7 @@ pub(super) struct Account {
     budget: Arc<ReceiveBudget>,
     own: Arc<AtomicUsize>,
     unread: usize,
+    past_share_since: u64,
     max: WindowSize,
     network_wait: Arc<NetworkWait>,
 }
@@ -263,6 +316,7 @@ impl Account {
             budget,
             own: Default::default(),
             unread: 0,
+            past_share_since: 0,
             max: 0,
             network_wait: Default::default(),
         }
@@ -290,6 +344,9 @@ impl Account {
         let unread = unread as usize;
         if unread >= self.unread + COUNTED_EVERY {
             self.budget.unread.add(unread - self.unread);
+            if self.unread <= SHARE && unread > SHARE {
+                self.past_share_since = self.budget.second();
+            }
         } else if unread + COUNTED_EVERY <= self.unread {
             self.budget.give_unread(self.unread - unread);
         } else {
@@ -306,6 +363,23 @@ impl Account {
         self.budget.no_longer_full.clone().notified_owned()
     }
 
+    pub(super) fn hold_for(&self, connection: &Arc<Mutex<Inner>>) {
+        let mut holders = self.budget.holders.lock().unwrap();
+        holders.insert(self.id(), Arc::downgrade(connection));
+    }
+
+    pub(super) fn now_if_past_share(&self) -> Option<u64> {
+        (self.unread > SHARE).then(|| self.budget.second())
+    }
+
+    pub(super) fn past_share_since(&self) -> Option<u64> {
+        (self.unread > SHARE).then_some(self.past_share_since)
+    }
+
+    fn id(&self) -> usize {
+        Arc::as_ptr(&self.own) as usize
+    }
+
     pub(super) fn part(&self, most: WindowSize) -> u64 {
         let part = (self.budget.free() + self.unread) / CONNECTIONS;
         part.max(OWN).min(most as usize) as u64
@@ -318,6 +392,7 @@ impl Account {
 
 impl Drop for Account {
     fn drop(&mut self) {
+        self.budget.holders.lock().unwrap().remove(&self.id());
         self.budget.give_unread(self.unread);
     }
 }

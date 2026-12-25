@@ -1,3 +1,4 @@
+use super::budget::LongestUnread;
 use super::recv::RecvHeaderBlockError;
 use super::store::{self, Entry, Resolve, Store};
 use super::{
@@ -109,7 +110,7 @@ pub(crate) struct OpaqueStreamRef {
 ///
 /// TODO: better name
 #[derive(Debug)]
-struct Inner {
+pub(super) struct Inner {
     /// Tracks send & recv stream concurrency.
     counts: Counts,
 
@@ -158,8 +159,12 @@ where
     pub fn new(config: Config) -> Self {
         let peer = P::r#dyn();
 
+        let inner = Inner::new(peer, config);
+        if let Some(account) = &inner.lock().unwrap().actions.recv.account {
+            account.hold_for(&inner);
+        }
         Streams {
-            inner: Inner::new(peer, config),
+            inner,
             send_buffer: Arc::new(SendBuffer::new()),
             _p: ::std::marker::PhantomData,
         }
@@ -250,29 +255,6 @@ where
         };
         me.actions.task = Some(cx.waker().clone());
         Some(behind)
-    }
-
-    pub fn start_stop_round(&mut self) {
-        self.inner.lock().unwrap().actions.recv.start_stop_round();
-    }
-
-    pub fn cancel_unread(&mut self) -> bool {
-        let me = &mut *self.inner.lock().unwrap();
-        let recv = &mut me.actions.recv;
-        let Some(mut stream) = me.store.find_most(|stream| recv.left_unread(stream)) else {
-            return false;
-        };
-        let send_buffer = &mut *self.send_buffer.inner.lock().unwrap();
-        recv.clear_recv_buffer(&mut stream, &mut None);
-        let _res = (me.actions).send_reset(
-            stream,
-            Reason::CANCEL,
-            Initiator::User,
-            &mut me.counts,
-            send_buffer,
-        );
-        debug_assert!(_res.is_ok());
-        true
     }
 
     /// XRAY PATCH (section 33).
@@ -636,6 +618,32 @@ impl Inner {
             send.forget_reset_by_peer(&mut self.store, &mut self.counts);
         }
         self.counts.is_unsent_behind()
+    }
+
+    pub(super) fn longest_unread(&mut self) -> Option<LongestUnread> {
+        let recv = &self.actions.recv;
+        Some(self.store.find_first(|stream| recv.unread(stream))?.0)
+    }
+
+    pub(super) fn cancel_unread(&mut self, unread: LongestUnread) {
+        let Actions {
+            recv, send, task, ..
+        } = &mut self.actions;
+        let chosen = |stream: &Stream| recv.unread(stream).filter(|&u| u == unread);
+        let Some((_, stream)) = self.store.find_first(chosen) else {
+            return;
+        };
+        self.counts.transition(stream, |counts, stream| {
+            recv.clear_recv_buffer(stream, task);
+            if stream.state.is_closed() {
+                stream.set_reset(Reason::CANCEL, Initiator::User);
+                return;
+            }
+            send.schedule_implicit_reset(stream, Reason::CANCEL, counts, task);
+            recv.enqueue_reset_expiration(stream, counts);
+            stream.notify_recv();
+            stream.notify_send();
+        });
     }
 
     fn new(peer: peer::Dyn, config: Config) -> Arc<Mutex<Self>> {

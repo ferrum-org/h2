@@ -52,6 +52,7 @@ where
 
     /// XRAY PATCH (section 33).
     cancelled_wait: Option<Pin<Box<tokio::time::Sleep>>>,
+    receive_budget: Option<std::sync::Arc<crate::ReceiveBudget>>,
     stopped_wait: Option<Pin<Box<tokio::time::Sleep>>>,
     no_longer_full: Option<Pin<Box<OwnedNotified>>>,
 
@@ -180,6 +181,7 @@ where
                 go_away: GoAway::new(),
                 pending_refusal: None,
                 cancelled_wait: None,
+                receive_budget: config.receive_budget.clone(),
                 stopped_wait: None,
                 no_longer_full: None,
                 nginx,
@@ -786,27 +788,20 @@ where
         }
     }
 
-    fn poll_stopped(&mut self, cx: &mut Context, no_longer_full: OwnedNotified) -> Poll<()> {
+    fn wait_stopped(&mut self, cx: &mut Context, no_longer_full: OwnedNotified) {
         let no_longer_full = self.no_longer_full.insert(Box::pin(no_longer_full));
-        if no_longer_full.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(());
+        let mut look_again = no_longer_full.as_mut().poll(cx).is_ready();
+        let budget = self.receive_budget.as_ref();
+        match budget.and_then(|budget| budget.cancel_longest_unread()) {
+            Some(wait) => {
+                let wait = self.stopped_wait.insert(Box::pin(tokio::time::sleep(wait)));
+                look_again |= wait.as_mut().poll(cx).is_ready();
+            }
+            None => look_again = true,
         }
-        let now = tokio::time::Instant::now();
-        self.stopped_wait
-            .take_if(|wait| now >= wait.deadline() + super::STOPPED_WAIT);
-        let streams = &mut self.streams;
-        let wait = self.stopped_wait.get_or_insert_with(|| {
-            streams.start_stop_round();
-            Box::pin(tokio::time::sleep(super::STOPPED_WAIT))
-        });
-        ready!(wait.as_mut().poll(cx));
-        if self.streams.cancel_unread() {
-            wait.as_mut().reset(now);
-        } else {
-            self.stopped_wait = None;
+        if look_again {
+            cx.waker().wake_by_ref();
         }
-        cx.waker().wake_by_ref();
-        Poll::Pending
     }
 
     fn may_announce_initial_window(&self) -> bool {
@@ -839,11 +834,13 @@ where
             }
             Some(streams::Behind::Unsent) => ready!(self.streams.poll_complete(cx, codec))?,
             Some(streams::Behind::Stopped(no_longer_full)) => {
-                ready!(self.poll_stopped(cx, no_longer_full));
+                self.wait_stopped(cx, no_longer_full);
+                return Poll::Pending;
             }
             None => {}
         }
         self.cancelled_wait = None;
+        self.stopped_wait = None;
         Poll::Ready(Ok(()))
     }
 }
