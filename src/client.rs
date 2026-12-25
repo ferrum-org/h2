@@ -1454,13 +1454,26 @@ where
     /// XRAY PATCH (§18): grow stream receive windows above the initial
     /// window, up to `max_window`, only with credit taken from `pool` (bytes,
     /// shared by every connection given it). A stream whose reader keeps up
-    /// borrows; one that lags or is dropped returns its growth. Calling it
-    /// again changes `max_window` for later growth.
-    pub fn set_stream_window_growth(&mut self, pool: &'static AtomicUsize, max_window: u32) {
-        assert!(max_window <= proto::MAX_WINDOW_SIZE);
-        self.inner
-            .streams()
-            .set_stream_window_growth(pool, max_window);
+    /// borrows; one that lags or is dropped returns its growth. The
+    /// connection's window goes to `max_connection` with the first that grows.
+    pub fn set_stream_window_growth(
+        &mut self,
+        pool: &'static AtomicUsize,
+        max_window: u32,
+        max_connection: u32,
+    ) {
+        assert!(max_window.max(max_connection) <= proto::MAX_WINDOW_SIZE);
+        self.inner.streams().set_window_growth(proto::Growth {
+            pool,
+            stream: max_window,
+            connection: max_connection,
+        });
+    }
+
+    /// XRAY PATCH: the reason and the debug data of the GOAWAY the peer sent.
+    pub fn received_go_away(&self) -> Option<(Reason, &Bytes)> {
+        let goaway = self.inner.received_go_away()?;
+        Some((goaway.reason(), goaway.debug_data()))
     }
 
     /// Set a new `INITIAL_WINDOW_SIZE` setting (in octets) for stream-level

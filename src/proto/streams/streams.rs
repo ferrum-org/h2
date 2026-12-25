@@ -16,7 +16,6 @@ use http::{HeaderMap, Request, Response};
 use std::task::{Context, Poll, Waker};
 use tokio::io::AsyncWrite;
 
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::{fmt, io};
 
@@ -184,8 +183,8 @@ where
     }
 
     /// XRAY PATCH (§18).
-    pub fn set_stream_window_growth(&self, pool: &'static AtomicUsize, max_window: WindowSize) {
-        self.inner.lock().unwrap().actions.recv.window_growth = Some((pool, max_window));
+    pub fn set_window_growth(&self, growth: super::recv::Growth) {
+        self.inner.lock().unwrap().actions.recv.window_growth = Some(growth);
     }
 
     pub fn grow_receive_windows(&self, max: WindowSize) {
@@ -1827,7 +1826,7 @@ impl OpaqueStreamRef {
         me.actions
             .recv
             .release_capacity(capacity, &mut stream, &mut me.actions.task)?;
-        let growth = stream.loan.growth();
+        let growth = stream.loan.growth() + stream.recv_growth;
         me.widen_connection(capacity, growth);
         Ok(())
     }

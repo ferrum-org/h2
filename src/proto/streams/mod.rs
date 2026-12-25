@@ -15,7 +15,7 @@ mod supply;
 pub(crate) use self::budget::NetworkWait;
 pub use self::budget::{ReceiveAccount, ReceiveBudget};
 pub(crate) use self::prioritize::Prioritized;
-pub(crate) use self::recv::{Due, Open};
+pub(crate) use self::recv::{Due, Growth, Open};
 pub(crate) use self::send::PollReset;
 pub(crate) use self::streams::{
     Behind, DynStreams, OpaqueStreamRef, RecvOutcome, StreamRef, Streams,

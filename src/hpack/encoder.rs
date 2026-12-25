@@ -38,6 +38,7 @@ pub struct Encoder {
     pub(crate) pseudo_header_order: crate::frame::PseudoHeaderOrder,
     /// XRAY PATCH (section 25): the largest table, whatever the peer allows.
     max_allowed_size: usize,
+    nginx: bool,
 }
 
 impl Encoder {
@@ -47,6 +48,7 @@ impl Encoder {
             size: 0,
             max_size: max_size.min(DEFAULT_MAX_ALLOWED_SIZE),
             max_allowed_size: DEFAULT_MAX_ALLOWED_SIZE,
+            nginx: false,
             min_size: None,
             size_update: false,
             scratch: BytesMut::new(),
@@ -69,8 +71,10 @@ impl Encoder {
         self.scratch = scratch;
     }
 
-    /// XRAY PATCH (section 25): no dynamic table, as nginx's responses.
-    pub(crate) fn without_table(&mut self) {
+    /// XRAY PATCH (section 25): no dynamic table and the literals nginx's
+    /// responses have.
+    pub(crate) fn as_nginx(&mut self) {
+        self.nginx = true;
         (self.max_size, self.max_allowed_size) = (0, 0);
         self.evict(0);
     }
@@ -138,6 +142,18 @@ impl Encoder {
         };
         if exact {
             encode_int(index, 7, 0x80, dst);
+            return;
+        }
+        if self.nginx {
+            match index {
+                0 | 20 | 24 | 34 => {
+                    dst.put_u8(0);
+                    encode_str(header.name().as_slice(), dst);
+                }
+                8..=14 => dst.put_u8(0x48),
+                _ => encode_int(index, 6, 0x40, dst),
+            }
+            encode_str(header.value_slice(), dst);
             return;
         }
         let indexing = !sensitive && header.len() <= self.max_size;

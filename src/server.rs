@@ -637,7 +637,7 @@ where
 
     /// Observe peer non-ACK PINGs after preceding frames updated stream state.
     #[cfg(feature = "unstable")]
-    pub fn set_ping_observer(&mut self, observer: impl Fn(usize) + Send + 'static) {
+    pub fn set_ping_observer(&mut self, observer: impl FnMut(usize, bool) + Send + 'static) {
         self.connection.set_ping_observer(Box::new(observer));
     }
 

@@ -27,6 +27,7 @@ pub struct FramedWrite<T, B> {
     inner: T,
     final_flush_done: bool,
     unflushed_data: bool,
+    answered: bool,
 
     encoder: Encoder<B>,
 }
@@ -166,6 +167,7 @@ where
             inner,
             final_flush_done: false,
             unflushed_data: false,
+            answered: false,
             encoder: Encoder {
                 hpack: hpack::Encoder::default(),
                 buf: Cursor::new(BytesMut::with_capacity(DEFAULT_BUFFER_CAPACITY)),
@@ -217,6 +219,7 @@ where
     /// accepted.
     pub fn buffer(&mut self, item: Frame<B>) -> Result<(), UserError> {
         self.unflushed_data |= matches!(item, Frame::Data(_));
+        self.answered |= matches!(item, Frame::Data(_) | Frame::Headers(_));
         self.encoder.buffer(item)
     }
 
@@ -310,6 +313,11 @@ where
         self.unflushed_data = false;
 
         Poll::Ready(Ok(()))
+    }
+
+    #[cfg(feature = "unstable")]
+    pub(crate) fn take_answered(&mut self) -> bool {
+        std::mem::take(&mut self.answered)
     }
 
     pub(crate) fn has_unflushed_data(&self) -> bool {
@@ -474,8 +482,8 @@ impl<T, B> FramedWrite<T, B> {
         self.encoder.hpack.update_max_size(val);
     }
 
-    pub(crate) fn without_header_table(&mut self) {
-        self.encoder.hpack.without_table();
+    pub(crate) fn as_nginx(&mut self) {
+        self.encoder.hpack.as_nginx();
     }
 
     /// XRAY PATCH: the request pseudo-header order.

@@ -102,7 +102,7 @@ impl<T, B> Codec<T, B> {
     /// XRAY PATCH (section 25).
     pub(crate) fn set_nginx(&mut self, nginx: crate::server::Nginx) {
         self.inner.set_nginx(nginx);
-        self.framed_write().without_header_table();
+        self.framed_write().as_nginx();
     }
 
     /// Set the decoder header table size size.
@@ -170,6 +170,11 @@ where
     /// Flush buffered data to the wire
     pub fn flush(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
         self.framed_write().flush(cx)
+    }
+
+    #[cfg(feature = "unstable")]
+    pub(crate) fn take_answered(&mut self) -> bool {
+        self.framed_write().take_answered()
     }
 
     pub(crate) fn has_unflushed_data(&self) -> bool {

@@ -11,12 +11,16 @@ use std::sync::Mutex;
 use std::task::{Context, Poll};
 use tokio::io::AsyncWrite;
 
+/// Told of a PING the peer sent: the streams open, and whether HEADERS or
+/// DATA went out since the last one.
+pub(crate) type PingObserver = Box<dyn FnMut(usize, bool) + Send>;
+
 /// Acknowledges ping requests from the remote.
 pub(crate) struct PingPong {
     pending_ping: Option<PendingPing>,
     pending_pong: Option<PingPayload>,
     user_pings: Option<UserPingsRx>,
-    pub(crate) incoming_observer: Option<Box<dyn Fn(usize) + Send>>,
+    pub(crate) incoming_observer: Option<PingObserver>,
 }
 
 #[derive(Debug)]

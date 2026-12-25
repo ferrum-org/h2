@@ -55,7 +55,13 @@ pub struct Frames {
     max_payload: usize,
     frame: Option<usize>,
     arena: bool,
+    /// XRAY PATCH (section 25): DATA over [`WHOLE`] comes in pieces.
+    pieces: bool,
+    rest: Option<([u8; frame::HEADER_LEN], usize)>,
 }
+
+const WHOLE: usize = 1 << 20;
+const PIECE: usize = 16 << 10;
 
 #[derive(Debug)]
 struct FrameTooLarge;
@@ -74,6 +80,8 @@ impl Default for Frames {
             max_payload: DEFAULT_MAX_FRAME_SIZE as usize,
             frame: None,
             arena: false,
+            pieces: false,
+            rest: None,
         }
     }
 }
@@ -89,6 +97,30 @@ impl Frames {
             *buffer = own;
         }
     }
+
+    fn next_piece(
+        &mut self,
+        mut head: [u8; frame::HEADER_LEN],
+        left: usize,
+        buffer: &mut BytesMut,
+    ) -> Option<BytesMut> {
+        const END_STREAM: u8 = 0x1;
+        let size = left.min(PIECE);
+        self.rest = Some((head, left));
+        if buffer.len() < size {
+            self.make_room(buffer, size);
+            return None;
+        }
+        self.rest = Some((head, left - size)).filter(|(_, left)| *left > 0);
+        head[..3].copy_from_slice(&(size as u32).to_be_bytes()[1..]);
+        if self.rest.is_some() {
+            head[4] &= !END_STREAM;
+        }
+        let mut piece = BytesMut::with_capacity(frame::HEADER_LEN + size);
+        piece.extend_from_slice(&head);
+        piece.extend_from_slice(&buffer.split_to(size));
+        Some(piece)
+    }
 }
 
 impl Decoder for Frames {
@@ -96,12 +128,26 @@ impl Decoder for Frames {
     type Error = io::Error;
 
     fn decode(&mut self, buffer: &mut BytesMut) -> io::Result<Option<BytesMut>> {
+        const PADDED: u8 = 0x8;
+        if let Some((head, left)) = self.rest {
+            return Ok(self.next_piece(head, left, buffer));
+        }
         let frame = match (self.frame, &buffer[..]) {
             (Some(frame), _) => frame,
             (None, &[a, b, c, ..]) => {
                 let payload = u32::from_be_bytes([0, a, b, c]) as usize;
                 if payload > self.max_payload {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, FrameTooLarge));
+                }
+                if self.pieces && payload > WHOLE {
+                    let Some(&head) = buffer.first_chunk() else {
+                        return Ok(None);
+                    };
+                    if head[3] != Kind::Data as u8 || head[4] & PADDED != 0 {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, FrameTooLarge));
+                    }
+                    buffer.advance(frame::HEADER_LEN);
+                    return Ok(self.next_piece(head, payload, buffer));
                 }
                 let frame = frame::HEADER_LEN + payload;
                 self.make_room(buffer, frame);
@@ -347,6 +393,7 @@ impl<T> FramedRead<T> {
     /// XRAY PATCH (section 25).
     pub(crate) fn set_nginx(&mut self, nginx: crate::server::Nginx) {
         self.decoder.hpack.nginx = Some(nginx);
+        self.inner.decoder_mut().pieces = true;
     }
 }
 
@@ -1034,5 +1081,42 @@ mod window_update_tests {
         expect(&mut reader, 1, 0x7fff_fff0).await;
         expect(&mut reader, 1, 0x1f).await;
         pending(&mut reader).await;
+    }
+
+    #[test]
+    fn data_over_a_mebibyte_comes_in_pieces() {
+        let size = WHOLE + PIECE + 5;
+        let mut frames = Frames {
+            max_payload: 1 << 24,
+            pieces: true,
+            ..Frames::default()
+        };
+        let mut buffer = BytesMut::new();
+        let mut taken = Vec::new();
+        let head = [&(size as u32).to_be_bytes()[1..], &[0, 1, 0, 0, 0, 3]].concat();
+        let wire = [&head[..], &vec![7; size][..], b"next"].concat();
+        for part in wire.chunks(10_000) {
+            buffer.extend_from_slice(part);
+            while buffer.len() > 4 {
+                let Some(piece) = frames.decode(&mut buffer).unwrap() else {
+                    break;
+                };
+                taken.push((piece.len() - 9, piece[4], piece[8]));
+            }
+            assert!(buffer.len() < PIECE + 10_000);
+        }
+        assert_eq!(taken.pop(), Some((5, 1, 3)));
+        assert_eq!(taken.len(), size / PIECE);
+        assert!(taken.iter().all(|piece| *piece == (PIECE, 0, 3)));
+        assert_eq!(&buffer[..], b"next");
+
+        let mut headers = head;
+        headers[3] = 1;
+        let mut frames = Frames {
+            max_payload: 1 << 24,
+            pieces: true,
+            ..Frames::default()
+        };
+        assert!(frames.decode(&mut BytesMut::from(&headers[..])).is_err());
     }
 }

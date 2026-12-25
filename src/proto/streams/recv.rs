@@ -43,6 +43,14 @@ impl Due {
     }
 }
 
+/// XRAY PATCH (section 18): what windows grow to with credit of `pool`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Growth {
+    pub pool: &'static AtomicUsize,
+    pub stream: WindowSize,
+    pub connection: WindowSize,
+}
+
 #[derive(Debug)]
 pub(super) struct Recv {
     pub(super) due: Arc<Due>,
@@ -114,9 +122,9 @@ pub(super) struct Recv {
     /// XRAY PATCH (§14): what the streams hold unread.
     unread: u64,
 
-    /// XRAY PATCH (§18): the shared pool of window growth and the window a
-    /// stream may grow to. `None`: windows stay at the initial size.
-    pub(super) window_growth: Option<(&'static AtomicUsize, WindowSize)>,
+    /// XRAY PATCH (§18): the shared pool of window growth and the windows
+    /// it may give. `None`: windows stay at the initial size.
+    pub(super) window_growth: Option<Growth>,
 
     pub(super) account: Option<Account>,
 
@@ -786,7 +794,10 @@ impl Recv {
     /// maximum window; one that still has more than half its window unread
     /// (a slow or parked reader) hands that much of its growth back instead.
     fn resize_window(&self, released: WindowSize, stream: &mut Stream) -> WindowSize {
-        let Some((pool, max_window)) = self.window_growth else {
+        let Some(Growth {
+            pool, stream: max, ..
+        }) = self.window_growth
+        else {
             return released;
         };
         if !stream.state.is_recv_streaming() {
@@ -798,7 +809,7 @@ impl Recv {
             pool.fetch_add(back as usize, Relaxed);
             return released - back;
         }
-        let room = max_window.saturating_sub(self.init_window_sz + stream.recv_growth);
+        let room = max.saturating_sub(self.init_window_sz + stream.recv_growth);
         let want = released.min(room) as usize;
         let got = pool
             .try_update(Relaxed, Relaxed, |free| Some(free - free.min(want)))
@@ -881,7 +892,10 @@ impl Recv {
         read: WindowSize,
         growth: WindowSize,
     ) -> Option<WindowSize> {
-        let max = self.account.as_ref().map(Account::connection_max)?;
+        let max = match (&self.account, self.window_growth) {
+            (Some(account), _) => account.connection_max(),
+            (None, growth) => growth?.connection,
+        };
         let window = self.full_connection_window();
         if window >= max || self.is_browser() {
             return None;
@@ -1521,7 +1535,7 @@ impl Recv {
             }
         }
         // XRAY PATCH (§18): the receiver is gone; later DATA is discarded.
-        if let Some((pool, _)) = self.window_growth {
+        if let Some(Growth { pool, .. }) = self.window_growth {
             pool.fetch_add(std::mem::take(&mut stream.recv_growth) as usize, Relaxed);
         }
         // Release flow control capacity. Cases:

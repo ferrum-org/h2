@@ -236,7 +236,7 @@ where
     }
 
     #[cfg(feature = "unstable")]
-    pub fn set_ping_observer(&mut self, observer: Box<dyn Fn(usize) + Send>) {
+    pub fn set_ping_observer(&mut self, observer: super::ping_pong::PingObserver) {
         self.inner.ping_pong.incoming_observer = Some(observer);
     }
 
@@ -305,7 +305,6 @@ where
         let (debug_data, theirs) = self
             .inner
             .error
-            .take()
             .as_ref()
             .map_or((Bytes::new(), Reason::NO_ERROR), |frame| {
                 (frame.debug_data().clone(), frame.reason())
@@ -346,6 +345,10 @@ where
         // If we poll() and realize that there are no streams or references
         // then we can close the connection by transitioning to GOAWAY
         self.inner.streams.has_streams_or_other_references()
+    }
+
+    pub(crate) fn received_go_away(&self) -> Option<&frame::GoAway> {
+        self.inner.error.as_ref()
     }
 
     pub(crate) fn take_user_pings(&mut self) -> Option<UserPings> {
@@ -462,7 +465,24 @@ where
 
             let frame = Pin::new(&mut self.codec).poll_next(cx)?;
             self.inner.count_network_wait(frame.is_pending());
-            match self.inner.as_dyn().recv_frame(ready!(frame))? {
+            let frame = ready!(frame);
+            #[cfg(feature = "unstable")]
+            if matches!(&frame, Some(frame::Frame::Ping(ping)) if !ping.is_ack()) {
+                let active = self.inner.as_dyn().streams.num_protocol_active_streams();
+                if let Some(observer) = &mut self.inner.ping_pong.incoming_observer {
+                    observer(active, self.codec.take_answered());
+                }
+            }
+            if !self.inner.settings.has_received_initial()
+                && P::r#dyn().is_server()
+                && self.inner.nginx.is_none()
+                && !matches!(&frame, Some(frame::Frame::Settings(first)) if !first.is_ack())
+                && frame.is_some()
+            {
+                proto_err!(conn: "the first frame is not SETTINGS");
+                return Poll::Ready(Err(Error::library_go_away(Reason::PROTOCOL_ERROR)));
+            }
+            match self.inner.as_dyn().recv_frame(frame)? {
                 ReceivedFrame::Settings(frame) => {
                     self.inner.settings.recv_settings(
                         frame,
@@ -728,12 +748,6 @@ where
             }
             Some(Ping(frame)) => {
                 tracing::trace!(?frame, "recv PING");
-                #[cfg(feature = "unstable")]
-                if !frame.is_ack() {
-                    if let Some(observer) = &self.ping_pong.incoming_observer {
-                        observer(self.streams.num_protocol_active_streams());
-                    }
-                }
                 let status = self.ping_pong.recv_ping(frame);
                 if status.is_shutdown() {
                     assert!(

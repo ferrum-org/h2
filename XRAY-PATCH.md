@@ -45,10 +45,18 @@ does the same, so it must tell its probes apart and drop a lost one.
   cancel/send race cannot lose a wakeup. `PingPong` gets a hand-written
   `Debug` because it now holds the observer closure.
 - `proto/ping_pong.rs`, `proto/connection.rs`, `server.rs`
-  (`set_ping_observer`, `unstable`): calls an observer with the
-  protocol-active stream count for each received non-ACK PING, after the
-  preceding frames updated stream state. The listener uses it for grpc-go's
+  (`set_ping_observer`, `unstable`): calls an observer for each received
+  non-ACK PING, after the preceding frames updated stream state, with the
+  protocol-active stream count and whether HEADERS or DATA were sent since
+  the last PING. The listener uses it for grpc-go's
   `too_many_pings` policy (2 h with no streams, 5 min with streams).
+
+- `client.rs` (`Connection::received_go_away`): the reason and debug data of
+  the GOAWAY the peer sent, readable while the open streams still drain: the
+  gRPC client slows its keepalive on `too_many_pings`.
+- `proto/connection.rs`: a server's first frame must be SETTINGS, else
+  GOAWAY (PROTOCOL_ERROR), as RFC 9113 3.4 asks. Not with `as_nginx`: nginx
+  does not insist.
 
 ## 2. Protocol-active stream counts
 
@@ -393,7 +401,7 @@ does the same, so it must tell its probes apart and drop a lost one.
 ## 18. Stream window growth from a shared pool (gRPC client on iOS)
 
 - `client.rs` (`Connection::set_stream_window_growth`),
-  `proto/streams/streams.rs` (`set_stream_window_growth`),
+  `proto/streams/streams.rs` (`set_window_growth`),
   `proto/streams/stream.rs` (`recv_growth`),
   `proto/streams/recv.rs` (`window_growth`, `resize_window` called from
   `release_capacity`, the return in `clear_recv_buffer`).
@@ -575,7 +583,14 @@ does the same, so it must tell its probes apart and drop a lost one.
   follows the 400.
 - `answer_malformed` hands over a request whose `content-length` is not 0
   without a body, too.
-- Responses use no dynamic table whatever table the peer allows.
+- Responses use no dynamic table whatever table the peer allows, and the
+  literals nginx writes (`hpack/encoder.rs`): with incremental indexing for a
+  name of the static table, `:status` always named by index 8, without
+  indexing and with the name spelled out for a name of its own and
+  `access-control-allow-origin`, `cache-control` and `etag`.
+- `codec/framed_read.rs`: a DATA frame over 1 MiB (nginx allows 16 MiB)
+  comes as DATA frames of 16 KiB, never held whole. Any other frame of that
+  size, padded DATA included, is FRAME_SIZE_ERROR.
 - `Connection::admit(max_streams)` lifts the request limit and sets how many
   streams the peer may open, whatever SETTINGS said.
 - Tests: `xray-transport-factory` `nginx_answers`.
