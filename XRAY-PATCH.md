@@ -736,6 +736,14 @@ does the same, so it must tell its probes apart and drop a lost one.
   down to the initial window. The clock is read once per 64 KiB read, so a
   reader slower than 64 KiB/s gives back later. A stream that stopped being read keeps its
   growth until it ends.
+- A connection's window goes to the limit of `grow_receive_windows` once a
+  stream has grown, or once its streams together read as much as the
+  connection's window within 1 s (`Pace`). A stream's own growth is not
+  enough: streams that share 64 KiB a round trip each read their window in
+  as many round trips as there are streams, so 6 downloads at 200 ms, or 16
+  at 100 ms, took over 1 s, none grew, and all of them stayed at 2.6 Mbit/s
+  together. The clock is read once per window read, and no more once the
+  connection is wide.
 - Connection credit goes back as DATA comes, as in section 14, while the
   budget has room for what the streams hold unread; one
   connection's unread bytes may take three quarters of what is free, less a

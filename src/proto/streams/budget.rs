@@ -224,6 +224,26 @@ impl Account {
 }
 
 #[derive(Debug, Default)]
+pub(super) struct Pace {
+    read: WindowSize,
+    since: Option<Instant>,
+}
+
+impl Pace {
+    pub(super) fn keeps_up(&mut self, read: WindowSize, window: WindowSize) -> bool {
+        let since = *self.since.get_or_insert_with(Instant::now);
+        self.read = self.read.saturating_add(read);
+        if self.read < window {
+            return false;
+        }
+        let now = Instant::now();
+        self.read = 0;
+        self.since = Some(now);
+        now - since < READ_WITHIN
+    }
+}
+
+#[derive(Debug, Default)]
 pub(super) struct Loan {
     account: Option<Account>,
     counted: WindowSize,

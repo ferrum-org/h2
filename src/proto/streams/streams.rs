@@ -594,8 +594,8 @@ impl<B> DynStreams<'_, B> {
 }
 
 impl Inner {
-    fn widen_connection(&mut self, growth: WindowSize) {
-        let Some(size) = self.actions.recv.wider_connection_window(growth) else {
+    fn widen_connection(&mut self, read: WindowSize, growth: WindowSize) {
+        let Some(size) = self.actions.recv.wider_connection_window(read, growth) else {
             return;
         };
         let _res = (self.actions.recv).set_target_connection_window(size, &mut self.actions.task);
@@ -1788,7 +1788,7 @@ impl OpaqueStreamRef {
             .recv
             .release_capacity(capacity, &mut stream, &mut me.actions.task)?;
         let growth = stream.loan.growth();
-        me.widen_connection(growth);
+        me.widen_connection(capacity, growth);
         Ok(())
     }
 
@@ -1803,7 +1803,7 @@ impl OpaqueStreamRef {
         let mut stream = me.store.resolve(self.key);
         (me.actions.recv).inherit_window(window, &mut stream, &mut me.actions.task);
         let growth = stream.loan.growth();
-        me.widen_connection(growth);
+        me.widen_connection(0, growth);
     }
 
     /// Clear the receive queue and set the status to no longer receive data frames.

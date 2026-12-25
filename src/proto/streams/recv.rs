@@ -1,4 +1,4 @@
-use super::budget::Account;
+use super::budget::{Account, Pace};
 use super::supply::Supply;
 use super::*;
 use crate::codec::UserError;
@@ -125,6 +125,8 @@ pub(super) struct Recv {
 
     supply: Supply,
 
+    pace: Pace,
+
     widened: WindowSize,
 
     /// XRAY PATCH (section 24): [`crate::server::Builder::answer_malformed`].
@@ -237,6 +239,7 @@ impl Recv {
             account: config.receive_budget.clone().map(Account::new),
             stream_boost: config.stream_boost,
             supply: Supply::default(),
+            pace: Pace::default(),
             widened: 0,
             answer_malformed: config.answer_malformed,
         }
@@ -846,10 +849,17 @@ impl Recv {
         available.saturating_add(self.in_flight_data)
     }
 
-    pub fn wider_connection_window(&self, growth: WindowSize) -> Option<WindowSize> {
+    pub fn wider_connection_window(
+        &mut self,
+        read: WindowSize,
+        growth: WindowSize,
+    ) -> Option<WindowSize> {
         let max = self.account.as_ref().map(Account::max)?;
-        let grows = growth > 0 && !self.is_browser();
-        (grows && self.full_connection_window() < max).then_some(max)
+        let window = self.full_connection_window();
+        if window >= max || self.is_browser() {
+            return None;
+        }
+        (growth > 0 || self.pace.keeps_up(read, window)).then_some(max)
     }
 
     fn widen_connection(&mut self) {
