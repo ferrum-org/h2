@@ -637,6 +637,15 @@ where
         self.connection.go_away_gracefully();
     }
 
+    /// XRAY PATCH (section 31): the first GOAWAY of a graceful shutdown alone.
+    /// The peer opens its next streams on another connection; those it opened
+    /// before it knew are served, where `graceful_shutdown` drops the ones past
+    /// its second GOAWAY, which a proxy cannot send again. The peer closes the
+    /// connection after its last stream.
+    pub fn send_new_streams_elsewhere(&mut self) {
+        self.connection.send_new_streams_elsewhere();
+    }
+
     /// XRAY PATCH (section 25): the peer is no stranger. Lifts the limits on
     /// requests [`Builder::as_nginx`] set and takes `max_streams` at once.
     pub fn admit(&mut self, max_streams: usize) {
