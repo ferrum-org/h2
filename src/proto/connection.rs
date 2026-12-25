@@ -205,6 +205,10 @@ where
         self.inner.streams.stalled_past(unread);
     }
 
+    pub(crate) fn hold_new_streams(&self, window: Option<WindowSize>) {
+        self.inner.streams.hold_new_streams(window);
+    }
+
     pub(crate) fn connection_window_update_sent(&mut self, incr: WindowSize) -> Result<(), Reason> {
         self.inner.streams.connection_window_update_sent(incr)
     }

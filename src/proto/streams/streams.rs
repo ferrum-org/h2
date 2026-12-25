@@ -199,11 +199,16 @@ where
         me.actions.recv.stalled_past(unread);
     }
 
+    pub fn hold_new_streams(&self, window: Option<WindowSize>) {
+        let mut me = self.inner.lock().unwrap();
+        me.actions.recv.hold_new_streams(window);
+    }
+
     pub fn send_initial_window(&self) -> Option<WindowSize> {
         let mut me = self.inner.lock().unwrap();
         let window = me.actions.recv.due_initial_window();
-        if window.is_some() {
-            me.actions.recv.initial_window_sent();
+        if let Some(window) = window {
+            me.actions.recv.initial_window_sent(window);
         }
         window
     }

@@ -30,6 +30,10 @@ pub(super) struct Recv {
 
     stalled_past: WindowSize,
 
+    held_to: Option<WindowSize>,
+
+    announced: Option<WindowSize>,
+
     unacknowledged: Option<u64>,
 
     /// Connection level flow control governing received data
@@ -185,6 +189,8 @@ impl Recv {
             init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             full_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             stalled_past: 0,
+            held_to: None,
+            announced: None,
             unacknowledged: Some(u64::from(DEFAULT_INITIAL_WINDOW_SIZE) + UNACKNOWLEDGED),
             flow,
             in_flight_data: 0 as WindowSize,
@@ -781,25 +787,28 @@ impl Recv {
         self.stalled_past = unread;
     }
 
+    pub fn hold_new_streams(&mut self, window: Option<WindowSize>) {
+        self.held_to = window;
+    }
+
     /// XRAY PATCH (section 31): the INITIAL_WINDOW_SIZE to announce: a small one
     /// for new streams while the connection holds more than `stalled_past`
-    /// unread, the full one again once it holds less than a quarter of that.
+    /// unread, the full one again once it holds less than a quarter of that;
+    /// a smaller one yet while the server asks for it.
     pub fn due_initial_window(&self) -> Option<WindowSize> {
         let account = self.account.as_ref().filter(|_| self.stalled_past > 0)?;
         let part = account.part(self.stalled_past);
-        let (full, lowered) = (self.full_init_window_sz, self.lowered_window());
-        if self.init_window_sz < full {
-            (self.unread < part / 4).then_some(full)
-        } else {
-            (self.unread > part && lowered < full).then_some(lowered)
+        let (full, now) = (self.full_init_window_sz, self.init_window_sz);
+        let stalled = (self.unread > part).then_some(LOWERED_WINDOW);
+        let lowered = self.held_to.map(|window| window.min(LOWERED_WINDOW));
+        match lowered.or(stalled) {
+            Some(lowered) => (lowered < now).then_some(lowered),
+            None => (now < full && self.unread < part / 4).then_some(full),
         }
     }
 
-    fn lowered_window(&self) -> WindowSize {
-        LOWERED_WINDOW.min(self.full_init_window_sz)
-    }
-
-    pub fn initial_window_sent(&mut self) {
+    pub fn initial_window_sent(&mut self, window: WindowSize) {
+        self.announced = Some(window);
         self.unacknowledged = Some(u64::from(self.flow.window_size()) + UNACKNOWLEDGED);
     }
 
@@ -914,9 +923,7 @@ impl Recv {
         if let Some(target) = settings.initial_window_size() {
             let old_sz = self.init_window_sz;
             self.init_window_sz = target;
-            let (full, lowered) = (self.full_init_window_sz, self.lowered_window());
-            let held = self.stalled_past > 0
-                && [(full, lowered), (lowered, full)].contains(&(old_sz, target));
+            let held = self.announced.take() == Some(target);
             if !held {
                 self.full_init_window_sz = target;
             }
