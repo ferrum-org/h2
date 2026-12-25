@@ -461,10 +461,7 @@ where
 
             // XRAY PATCH (section 33)
             if P::r#dyn().is_server() {
-                if self.inner.streams.is_unsent_behind() {
-                    ready!(self.inner.streams.poll_complete(cx, &mut self.codec))?;
-                }
-                ready!(self.inner.poll_users(cx));
+                ready!(self.inner.poll_users(cx, &mut self.codec))?;
             }
 
             let frame = Pin::new(&mut self.codec).poll_next(cx)?;
@@ -795,10 +792,18 @@ where
     }
 
     /// XRAY PATCH (section 33): whoever accepts, or holds a stream the peer
-    /// has reset, goes first; the latter for a while only.
-    fn poll_users(&mut self, cx: &mut Context) -> Poll<()> {
+    /// has reset, goes first; the latter for a while only. So does what waits
+    /// to be written for closed streams (section 37).
+    fn poll_users<T>(
+        &mut self,
+        cx: &mut Context,
+        codec: &mut Codec<T, Prioritized<B>>,
+    ) -> Poll<io::Result<()>>
+    where
+        T: AsyncWrite + Unpin,
+    {
         if !self.due.users() {
-            return Poll::Ready(());
+            return Poll::Ready(Ok(()));
         }
         match self.streams.behind(cx) {
             Some(streams::Behind::Accept) => return Poll::Pending,
@@ -811,10 +816,11 @@ where
                     .poll(cx));
                 self.streams.forgive_cancelled();
             }
+            Some(streams::Behind::Unsent) => ready!(self.streams.poll_complete(cx, codec))?,
             None => {}
         }
         self.cancelled_wait = None;
-        Poll::Ready(())
+        Poll::Ready(Ok(()))
     }
 }
 

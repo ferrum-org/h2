@@ -3,6 +3,8 @@ use crate::Reason;
 
 #[derive(Debug)]
 pub(super) struct Counts {
+    pub(super) due: std::sync::Arc<Due>,
+
     /// Acting as a client or server. This allows us to track which values to
     /// inc / dec.
     peer: peer::Dyn,
@@ -54,6 +56,7 @@ impl Counts {
     /// Create a new `Counts` using the provided configuration values.
     pub fn new(peer: peer::Dyn, config: &Config) -> Self {
         Counts {
+            due: Default::default(),
             peer,
             max_send_streams: config.initial_max_send_streams,
             num_send_streams: 0,
@@ -207,6 +210,7 @@ impl Counts {
         if held && stream.cancelled_in.is_none() && !self.peer.is_local_init(stream.id) {
             stream.cancelled_in = Some(self.cancelled_round);
             self.num_held_cancelled += 1;
+            self.due.set_users(true);
         }
     }
 
@@ -289,6 +293,9 @@ impl Counts {
                 stream.is_unsent_closed = stream.is_pending_send;
                 if stream.is_pending_send {
                     self.num_unsent_closed += 1;
+                    if self.is_unsent_behind() {
+                        self.due.set_users(true);
+                    }
                 } else {
                     self.num_unsent_closed -= 1;
                 }

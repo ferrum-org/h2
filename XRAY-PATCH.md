@@ -657,7 +657,7 @@ does the same, so it must tell its probes apart and drop a lost one.
 
 - `proto/streams/counts.rs` (`transition_after`, `is_unsent_behind`),
   `proto/streams/prioritize.rs` (`forget_reset_by_peer`), `proto/connection.rs`
-  (`poll2`), `proto/streams/stream.rs` (`is_unsent_closed`).
+  (`poll_users`, with the waits of section 33), `proto/streams/stream.rs` (`is_unsent_closed`).
 - What: a request whose user let go of it counts against
   `max_concurrent_streams` no more once nothing but its RST_STREAM is left to
   send. Upstream counts it until that frame is written, though past 50 such
@@ -675,9 +675,9 @@ does the same, so it must tell its probes apart and drop a lost one.
   writing them needs room in the socket and no frame from the peer.
 - No connection ends for this. A peer that reads slowly, or whose network is
   gone for some seconds, reaches 800 by cancelling a few hundred requests a
-  second. Nor does the server just stop reading at 800: a peer that reads
-  nothing until all it has to say is written would wait for the server, and
-  the server for it.
+  second. A peer that reads nothing until all it has to say is written is not
+  stuck by requests it cancels itself: those are forgotten. It is by 800 that
+  the server resets: the server reads on only once the peer reads.
 - nginx differs: it queues no RST_STREAM for a stream the client reset and ends
   a connection at 10000 queued control frames.
 - One of them takes 528 bytes of the store. With the 128 live streams 800 fit

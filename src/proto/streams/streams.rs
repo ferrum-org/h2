@@ -72,6 +72,7 @@ pub(crate) struct DynStreams<'a, B> {
 pub(crate) enum Behind {
     Accept,
     Cancelled,
+    Unsent,
 }
 
 /// Outcome of receiving a frame that can open a stream.
@@ -233,26 +234,19 @@ where
     /// XRAY PATCH (section 33): whom the connection waits for. The task is
     /// woken as a stream is accepted or let go of.
     pub fn behind(&mut self, cx: &Context) -> Option<Behind> {
-        let mut me = self.inner.lock().unwrap();
+        let me = &mut *self.inner.lock().unwrap();
         let behind = if me.actions.recv.is_accept_behind() {
             Behind::Accept
         } else if me.counts.is_cancelled_behind() {
             Behind::Cancelled
+        } else if me.is_unsent_behind() {
+            Behind::Unsent
         } else {
             me.actions.recv.due.set_users(false);
             return None;
         };
         me.actions.task = Some(cx.waker().clone());
         Some(behind)
-    }
-
-    pub fn is_unsent_behind(&self) -> bool {
-        let me = &mut *self.inner.lock().unwrap();
-        if me.counts.is_unsent_behind() {
-            let send = &mut me.actions.send;
-            send.forget_reset_by_peer(&mut me.store, &mut me.counts);
-        }
-        me.counts.is_unsent_behind()
     }
 
     /// XRAY PATCH (section 33).
@@ -610,11 +604,23 @@ impl Inner {
         debug_assert!(_res.is_ok());
     }
 
+    /// XRAY PATCH (section 37).
+    fn is_unsent_behind(&mut self) -> bool {
+        if self.counts.is_unsent_behind() {
+            let send = &mut self.actions.send;
+            send.forget_reset_by_peer(&mut self.store, &mut self.counts);
+        }
+        self.counts.is_unsent_behind()
+    }
+
     fn new(peer: peer::Dyn, config: Config) -> Arc<Mutex<Self>> {
+        let counts = Counts::new(peer, &config);
+        let mut recv = Recv::new(peer, &config);
+        recv.due = counts.due.clone();
         Arc::new(Mutex::new(Inner {
-            counts: Counts::new(peer, &config),
+            counts,
             actions: Actions {
-                recv: Recv::new(peer, &config),
+                recv,
                 send: Send::new(&config),
                 task: None,
                 conn_error: None,
@@ -822,7 +828,6 @@ impl Inner {
                 let reason = Reason::STREAM_CLOSED;
                 actions.reset(reason, Initiator::Library, &mut send_buffer, stream, counts);
                 counts.hold_cancelled(stream);
-                actions.recv.due.set_users(true);
             }
 
             // Any stream error after receiving a DATA frame means
@@ -885,7 +890,6 @@ impl Inner {
         self.counts.transition(stream, |counts, stream| {
             actions.recv.recv_reset(frame, stream);
             counts.hold_cancelled(stream);
-            actions.recv.due.set_users(true);
             actions.send.handle_error(send_buffer, stream, counts);
             assert!(stream.state.is_closed());
             Ok(())
