@@ -246,6 +246,13 @@ impl Recv {
 
         self.next_stream_id = id.next_id();
 
+        if counts.is_unsent_behind() {
+            return Err(Error::Io(
+                io::ErrorKind::ConnectionAborted,
+                Some("too many closed streams wait for the peer to read".into()),
+            ));
+        }
+
         if !counts.can_inc_num_recv_streams() {
             return Ok(None);
         }
