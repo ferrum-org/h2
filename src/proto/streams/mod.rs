@@ -13,7 +13,7 @@ mod stream;
 mod streams;
 
 pub(crate) use self::budget::NetworkWait;
-pub use self::budget::ReceiveBudget;
+pub use self::budget::{ReceiveAccount, ReceiveBudget};
 pub(crate) use self::prioritize::Prioritized;
 pub(crate) use self::recv::Open;
 pub(crate) use self::send::PollReset;

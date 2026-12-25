@@ -287,7 +287,7 @@ pub use crate::share::{FlowControl, Ping, PingPong, Pong, RecvStream, SendStream
 
 #[cfg(feature = "unstable")]
 pub use codec::{Codec, SendError, UserError};
-pub use proto::ReceiveBudget;
+pub use proto::{ReceiveAccount, ReceiveBudget};
 
 use std::future::Future;
 use std::pin::Pin;
