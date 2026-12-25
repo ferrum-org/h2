@@ -797,11 +797,13 @@ does the same, so it must tell its probes apart and drop a lost one.
   `reset_tunnels_end_alone`, `tunnels_that_leave_end_no_neighbour` and
   `h2_abuse_is_refused` (workspace).
 
-## 34. The receive budget for connections that are not HTTP/2's
+## 36. The receive budget for connections that are not HTTP/2's
 
 `proto/streams/budget.rs`: `ReceiveAccount` gives a `quinn` connection the same
 `ReceiveBudget` and the same shares as section 31's `Account`: ferrum's HTTP/3
-connections and its HTTP/2 ones take from one budget.
+connections and its HTTP/2 ones take from one budget. `ReceiveAccount::room`
+waits until bytes it refused can be had: a connection that is out of credit
+because of them gets no data, so nothing else would make it ask again.
 
 ## Build manifest
 
@@ -812,11 +814,3 @@ The upstream `clear_recv_buffer_caps_capacity_before_overflow` unit test now
 unlinks/removes its synthetic stream after its assertions, so it also passes
 with `unstable` (which enables the store's leak assertion). No runtime
 cleanup assertion is weakened.
-
-## 36. The receive budget for connections that are not HTTP/2's
-
-`proto/streams/budget.rs`: `ReceiveAccount` gives a `quinn` connection the same
-`ReceiveBudget` and the same shares as section 31's `Account`: ferrum's HTTP/3
-connections and its HTTP/2 ones take from one budget. `ReceiveAccount::room`
-waits until bytes it refused can be had: a connection that is out of credit
-because of them gets no data, so nothing else would make it ask again.

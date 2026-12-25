@@ -33,7 +33,7 @@ impl ReceiveBudget {
     }
 }
 
-/// XRAY PATCH (section 34): the use of a [`ReceiveBudget`] by a connection that
+/// XRAY PATCH (section 36): the use of a [`ReceiveBudget`] by a connection that
 /// is not HTTP/2's, under the same rules.
 #[derive(Debug)]
 pub struct ReceiveAccount {
