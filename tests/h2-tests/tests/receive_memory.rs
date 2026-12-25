@@ -37,6 +37,7 @@ fn frame(kind: u8, flags: u8, stream: u8, payload: &[u8]) -> Vec<u8> {
 async fn unread_data_holds_little_more_than_the_budget_counts() {
     const BUDGET: usize = 64 << 20;
     const UNREAD: usize = 8 << 20;
+    const ENTRY: usize = 512;
     let updates = frame(8, 0, 0, &[0, 0, 0, 1]).repeat(57_000 / 13);
     for (size, before, after) in [
         (8_192, false, true),
@@ -45,6 +46,8 @@ async fn unread_data_holds_little_more_than_the_budget_counts() {
         (9_000, true, true),
         (8_192, false, false),
         (16_384, false, false),
+        (1_000, false, true),
+        (1_000, false, false),
     ] {
         let budget = h2::ReceiveBudget::new(BUDGET);
         let (io, mut peer) = tokio::io::duplex(1 << 20);
@@ -85,6 +88,7 @@ async fn unread_data_holds_little_more_than_the_budget_counts() {
         let counted = free - budget.free();
         let what = format!("{} bytes: {} held, {} counted", size, held, counted);
         assert!(counted > UNREAD * 9 / 10, "{}", what);
-        assert!(held * 10 <= counted * 12, "{}", what);
+        let entries = UNREAD / size * ENTRY;
+        assert!(held <= counted / 10 * 11 + entries, "{}", what);
     }
 }
