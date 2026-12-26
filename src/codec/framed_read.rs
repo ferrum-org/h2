@@ -63,6 +63,9 @@ pub struct Frames {
 const WHOLE: usize = 1 << 20;
 const PIECE: usize = 16 << 10;
 
+/// XRAY PATCH (section 25): nginx takes more than 8 MiB of empty ones.
+const NGINX_CONTINUATIONS: usize = 1 << 20;
+
 #[derive(Debug)]
 struct FrameTooLarge;
 
@@ -177,6 +180,10 @@ struct FrameDecoder {
     max_continuation_frames: usize,
 
     partial: Option<Partial>,
+
+    /// XRAY PATCH (section 25): the last stream opened, if frames for a later
+    /// one are nothing, as to nginx.
+    opened: Option<frame::StreamId>,
 }
 
 /// Partially loaded headers frame
@@ -234,6 +241,9 @@ impl<T> FramedRead<T> {
             let Ok(next) = frame::WindowUpdate::load(frame::Head::parse(buf), &buf[9..LEN]) else {
                 break;
             };
+            if self.decoder.is_idle(next.stream_id()) {
+                break;
+            }
             let total = if next.stream_id() == first.stream_id() {
                 &mut *first
             } else if let Some(other) = &mut self.window_update {
@@ -393,6 +403,7 @@ impl<T> FramedRead<T> {
     /// XRAY PATCH (section 25).
     pub(crate) fn set_nginx(&mut self, nginx: crate::server::Nginx) {
         self.decoder.hpack.nginx = Some(nginx);
+        self.decoder.opened = Some(frame::StreamId::ZERO);
         self.inner.decoder_mut().pieces = true;
     }
 }
@@ -417,6 +428,7 @@ impl FrameDecoder {
                 max_frame_size,
             ),
             partial: None,
+            opened: None,
         }
     }
 
@@ -445,6 +457,10 @@ impl FrameDecoder {
         }
     }
 
+    fn is_idle(&self, stream: frame::StreamId) -> bool {
+        self.opened.is_some_and(|opened| stream > opened)
+    }
+
     fn decode(&mut self, bytes: BytesMut) -> Result<Option<Frame>, Error> {
         decode_frame(self, bytes)
     }
@@ -468,6 +484,17 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
     }
 
     let kind = head.kind();
+
+    if decoder.is_idle(head.stream_id()) {
+        match kind {
+            Kind::Headers => decoder.opened = Some(head.stream_id()),
+            Kind::Data => return Ok(None),
+            Kind::Reset | Kind::WindowUpdate if bytes.len() == frame::HEADER_LEN + 4 => {
+                return Ok(None)
+            }
+            _ => {}
+        }
+    }
 
     tracing::trace!(frame.kind = ?kind);
 
@@ -562,7 +589,10 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
 
             res.map_err(|e| {
                 proto_err!(conn: "failed to load WINDOW_UPDATE frame; err={:?}", e);
-                Error::library_go_away(Reason::PROTOCOL_ERROR)
+                Error::library_go_away(match e {
+                    frame::Error::BadFrameSize => Reason::FRAME_SIZE_ERROR,
+                    _ => Reason::PROTOCOL_ERROR,
+                })
             })?
             .into()
         }
@@ -643,11 +673,12 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
                 partial.continuation_frames_count = 0;
             } else {
                 let cnt = partial.continuation_frames_count + 1;
-                if decoder.hpack.nginx.is_none() && cnt > decoder.max_continuation_frames {
-                    tracing::debug!(
-                        "too_many_continuations, max = {}",
-                        decoder.max_continuation_frames
-                    );
+                let max = match decoder.hpack.nginx {
+                    Some(_) => NGINX_CONTINUATIONS,
+                    None => decoder.max_continuation_frames,
+                };
+                if cnt > max {
+                    tracing::debug!("too_many_continuations, max = {}", max);
                     return Err(Error::library_go_away_data(
                         Reason::ENHANCE_YOUR_CALM,
                         "too_many_continuations",

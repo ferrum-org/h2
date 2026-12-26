@@ -58,6 +58,9 @@ does the same, so it must tell its probes apart and drop a lost one.
   GOAWAY (PROTOCOL_ERROR), as RFC 9113 3.4 asks. Not with `as_nginx`: nginx
   does not insist.
 
+- `codec/framed_read.rs`: a WINDOW_UPDATE of a wrong length is
+  FRAME_SIZE_ERROR (RFC 9113 6.9), not PROTOCOL_ERROR.
+
 ## 2. Protocol-active stream counts
 
 - `proto/streams/counts.rs`, `proto/streams/streams.rs`,
@@ -590,7 +593,10 @@ does the same, so it must tell its probes apart and drop a lost one.
   `access-control-allow-origin`, `cache-control` and `etag`.
 - `codec/framed_read.rs`: a DATA frame over 1 MiB (nginx allows 16 MiB)
   comes as DATA frames of 16 KiB, never held whole. Any other frame of that
-  size, padded DATA included, is FRAME_SIZE_ERROR.
+  size, padded DATA included, is FRAME_SIZE_ERROR. A header block may come in
+  2^20 CONTINUATIONs, then ENHANCE_YOUR_CALM: only empty ones get that far.
+  DATA, RST_STREAM and WINDOW_UPDATE for a stream not opened yet are skipped,
+  whatever their increment.
 - `Connection::admit(max_streams)` lifts the request limit and sets how many
   streams the peer may open, whatever SETTINGS said.
 - Tests: `xray-transport-factory` `nginx_answers`.
@@ -765,7 +771,8 @@ does the same, so it must tell its probes apart and drop a lost one.
   as DATA comes, whatever is left. One that pauses and goes on within a second
   of the budget's clock stays counted as silent since then, so the lock all
   connections share is taken twice a second for a stream, not twice a pause
-  (5% of the instructions of 64 paced uploads). A window once given cannot be taken back,
+  (5% of the instructions of 64 paced uploads). A window that shrinks gives its
+  bytes back an eighth of it at a time, for the same lock. A window once given cannot be taken back,
   and 200 silent tunnels had 188 MiB of 192 charged with nothing held: a new
   one got 5 Mbit/s of 377. Charged for unread bytes alone, streams that echo
   each other were promised more than fits, the connection stopped, and the
@@ -903,10 +910,12 @@ does the same, so it must tell its probes apart and drop a lost one.
   it.
 - The client's `max_pending_accept_reset_streams` does nothing, as a client
   accepts no streams; hyper calls it.
-- Tests: `cancelled_streams_still_held_make_the_connection_wait` (this crate),
+- Tests: `cancelled_streams_still_held_make_the_connection_wait` and
+  `streams_cancelled_a_few_at_a_time_make_the_connection_wait` (this crate) are
+  the only ones that hold `HELD_CANCELLED_MAX`;
   `reset_streams_dont_grow_memory_continuously` (h2-tests),
-  `reset_tunnels_end_alone`, `tunnels_that_leave_end_no_neighbour` and
-  `h2_abuse_is_refused` (workspace).
+  `reset_tunnels_end_alone` and `tunnels_that_leave_end_no_neighbour`
+  (workspace).
 
 ## 34. A full send buffer opens a quarter at a time
 

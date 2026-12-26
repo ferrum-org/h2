@@ -13,6 +13,8 @@ pub(super) const OWN: usize = 1 << 20;
 const READ_WITHIN: Duration = Duration::from_secs(1);
 const TIMED_EVERY: WindowSize = 64 << 10;
 const FREELY: WindowSize = 1 << 20;
+/// A shrinking window's bytes go back an eighth of it at a time.
+const GIVEN_BACK_PART: usize = 8;
 const WAITED_PART: u32 = 4;
 const STREAM_PART: usize = 4;
 const NOT_FOR_GROWTH: usize = 8;
@@ -606,14 +608,18 @@ impl Loan {
         read: WindowSize,
         held: WindowSize,
     ) -> WindowSize {
-        let counted = self.own + self.shared;
-        if self.earned == self.growth && counted == self.growth.max(held) as usize {
-            return read;
+        if self.earned <= self.growth {
+            let back = read.min(self.growth - self.earned);
+            let spare = self.own + self.shared - self.growth.max(held) as usize + back as usize;
+            if spare <= self.growth as usize / GIVEN_BACK_PART {
+                self.growth -= back;
+                return read - back;
+            }
         }
         let silent = self.speak();
         let credit = self.resize(account, read);
         self.settle(held);
-        if silent {
+        if silent && self.is_dry {
             self.fall_silent();
         }
         credit

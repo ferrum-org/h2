@@ -39,6 +39,8 @@ pub struct Encoder {
     /// XRAY PATCH (section 25): the largest table, whatever the peer allows.
     max_allowed_size: usize,
     nginx: bool,
+    /// The last `content-type`, `date` and `server`, and each as written.
+    repeated: [(Vec<u8>, Vec<u8>); 3],
 }
 
 impl Encoder {
@@ -49,6 +51,7 @@ impl Encoder {
             max_size: max_size.min(DEFAULT_MAX_ALLOWED_SIZE),
             max_allowed_size: DEFAULT_MAX_ALLOWED_SIZE,
             nginx: false,
+            repeated: Default::default(),
             min_size: None,
             size_update: false,
             scratch: BytesMut::new(),
@@ -153,7 +156,17 @@ impl Encoder {
                 8..=14 => dst.put_u8(0x48),
                 _ => encode_int(index, 6, 0x40, dst),
             }
-            encode_str(header.value_slice(), dst);
+            let value = header.value_slice();
+            let repeated = [31, 33, 54].iter().position(|own| *own == index);
+            let Some((last, coded)) = repeated.map(|at| &mut self.repeated[at]) else {
+                return encode_str(value, dst);
+            };
+            if last.as_slice() != value {
+                let mut code = BytesMut::new();
+                encode_str(value, &mut code);
+                (*last, *coded) = (value.to_vec(), code.to_vec());
+            }
+            dst.put_slice(coded);
             return;
         }
         let indexing = !sensitive && header.len() <= self.max_size;
