@@ -583,8 +583,10 @@ impl Loan {
         read: WindowSize,
         held: WindowSize,
     ) -> WindowSize {
-        if self.earned <= self.growth {
-            let back = read.min(self.growth - self.earned);
+        let is_due = self.read == self.timed;
+        let waits = || !is_due && self.most_growth(account) >= self.growth;
+        if self.earned <= self.growth || waits() {
+            let back = read.min(self.growth.saturating_sub(self.earned));
             let spare = self.own + self.shared - self.growth.max(held) as usize + back as usize;
             if spare <= self.growth as usize / GIVEN_BACK_PART {
                 self.growth -= back;
