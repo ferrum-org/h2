@@ -757,6 +757,7 @@ does the same, so it must tell its probes apart and drop a lost one.
   being read keeps its growth until it ends.
 - A stream that earned more than its part asks for it once per 64 KiB read, not
   with every credit; what it is past its part goes back with every read.
+  Test: `a_stream_past_its_part_asks_for_more_once_per_64_kib`.
 - A connection's window goes to the limit of `grow_receive_windows` once a
   stream has grown, or once its streams together read as much as the
   connection's window within 1 s (`Pace`). A stream's own growth is not
@@ -1024,3 +1025,4 @@ there.
 - Why: a server that waits for a slow client tells one that still takes the
   answer from one that stopped. It used to cut its writes into frames and count
   their drops: four `send_data` and four counted buffers for each 64 KiB.
+- Test: `a_sender_is_told_what_has_not_left_yet`.

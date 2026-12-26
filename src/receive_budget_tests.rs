@@ -315,6 +315,43 @@ async fn one_stream_grows_by_a_quarter_of_the_budget() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_stream_past_its_part_asks_for_more_once_per_64_kib() {
+    const READS: usize = 128;
+    let budget = ReceiveBudget::new(64 * MIB);
+    let mut elsewhere = Vec::new();
+    while budget.free() > 0 {
+        let account = crate::ReceiveAccount::new(&budget);
+        elsewhere.push((account.take_growth(4 * MIB), account));
+    }
+    let (client, server) = link(ROUND_TRIP);
+    let mut streams = listen(server, &budget);
+    let sender = dial(client, None).await;
+    let _responses = uploads(&sender, 1, 64 * MIB).await;
+    let (request, _respond) = next(&mut streams).await;
+    let mut body = request.into_body();
+    read(&mut body, 16 * MIB).await;
+    let window = |body: &mut RecvStream| {
+        let flow = body.flow_control();
+        flow.available_capacity() + flow.used_capacity() as isize
+    };
+    for (taken, account) in elsewhere.drain(..4) {
+        account.give(taken);
+    }
+    let (taken, account) = &elsewhere[0];
+    let (mut before, mut grew) = (window(&mut body), 0);
+    for _ in 0..READS {
+        account.give(taken / READS);
+        let data = body.data().await.unwrap().unwrap();
+        body.flow_control().release_capacity(data.len()).unwrap();
+        let now = window(&mut body);
+        grew += usize::from(now > before);
+        before = now;
+    }
+    let often = READS * 16 * KIB / (64 * KIB);
+    assert!((often / 4..=often).contains(&grew), "grew {grew} times");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_reader_that_never_waited_gets_no_more_than_1_mib() {
     let (client, server) = tokio::io::duplex(MIB);
     let budget = ReceiveBudget::new(256 * MIB);

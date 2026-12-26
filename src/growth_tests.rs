@@ -197,3 +197,27 @@ async fn downloads_that_share_a_small_connection_window_outgrow_it_on_a_far_path
     }
     assert!(slow.is_empty(), "{slow:?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_sender_is_told_what_has_not_left_yet() {
+    let (client, server) = link(Duration::from_millis(50));
+    let (told, mut senders) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut connection = server::handshake(server).await.unwrap();
+        while let Some(Ok((_, mut respond))) = connection.accept().await {
+            let send = respond.send_response(http::Response::new(()), false);
+            let _ = told.send(send.unwrap());
+        }
+    });
+    let sender = connect(client, 64 * KIB, MIB, false).await;
+    let mut body = open(&sender).await;
+    let mut send: SendStream<Bytes> = senders.recv().await.unwrap();
+    assert_eq!(send.unsent(), 0);
+    send.send_data(Bytes::from(vec![0; 100 * KIB]), false)
+        .unwrap();
+    assert_eq!(send.unsent(), 100 * KIB);
+    tokio::time::sleep(SETTLED).await;
+    assert_eq!(send.unsent(), 36 * KIB);
+    read(&mut body, 100 * KIB).await;
+    assert_eq!(send.unsent(), 0);
+}
