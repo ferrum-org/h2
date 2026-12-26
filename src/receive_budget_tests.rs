@@ -2214,3 +2214,74 @@ async fn windows_are_raised_once_the_unread_streams_are_let_go_of() {
         assert_eq!(raw.initial, MIB as i64, "reset: {reset}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn streams_that_froze_after_short_pauses_stay_counted() {
+    for count in [12, 40] {
+        let (client, server) = link(ROUND_TRIP);
+        let budget = ReceiveBudget::new(192 * MIB);
+        let mut streams = listen(server, &budget);
+        let sender = dial(client, None).await;
+        let _responses = uploads(&sender, count, 256 * MIB).await;
+        let mut readers = tokio::task::JoinSet::new();
+        for _ in 0..count {
+            let (request, respond) = next(&mut streams).await;
+            let mut body = request.into_body();
+            readers.spawn(async move {
+                read(&mut body, 32 * MIB).await;
+                (body, respond)
+            });
+        }
+        let mut frozen = readers.join_all().await;
+        for _ in 0..3 {
+            tokio::time::sleep(3 * SECOND).await;
+            upload_beside(&sender, &mut streams).await;
+            let bodies = frozen.iter_mut();
+            let held: usize = bodies
+                .map(|(body, _)| body.flow_control().used_capacity())
+                .sum();
+            let counted = 192 * MIB - budget.free();
+            assert!(held > 64 * MIB, "{count}: {held}");
+            assert!(counted >= held, "{count}: {counted} of {held}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn waves_of_uploads_that_freeze_cost_none_of_them_its_stream() {
+    let budget = ReceiveBudget::new(192 * MIB);
+    let (mut frozen, mut kept) = (Vec::new(), Vec::new());
+    for _ in 0..40 {
+        let (client, server) = link(ROUND_TRIP);
+        let mut streams = listen(server, &budget);
+        let sender = dial(client, None).await;
+        let responses = uploads(&sender, 8, 256 * MIB).await;
+        let mut readers = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let (request, respond) = next(&mut streams).await;
+            let mut body = request.into_body();
+            readers.spawn(async move {
+                let reading = async {
+                    while let Some(data) = body.data().await {
+                        let len = data.unwrap().len();
+                        body.flow_control().release_capacity(len).unwrap();
+                    }
+                };
+                let _ = tokio::time::timeout(2 * SECOND, reading).await;
+                (body, respond)
+            });
+        }
+        frozen.extend(readers.join_all().await);
+        kept.push((sender, responses, streams));
+        tokio::time::sleep(SECOND * 3 / 2).await;
+    }
+    let bodies = frozen.iter_mut();
+    let held: usize = bodies
+        .map(|(body, _)| body.flow_control().used_capacity())
+        .sum();
+    assert!(held < 200 * MIB, "{held}");
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    for response in kept.iter_mut().flat_map(|(_, responses, _)| responses) {
+        assert!(std::future::Future::poll(std::pin::Pin::new(response), &mut cx).is_pending());
+    }
+}

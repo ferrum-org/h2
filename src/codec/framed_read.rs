@@ -57,6 +57,8 @@ pub struct Frames {
     arena: bool,
     /// XRAY PATCH (section 25): DATA over [`WHOLE`] comes in pieces.
     pieces: bool,
+    /// Left to throw away of an unknown frame over [`WHOLE`].
+    unknown: usize,
     rest: Option<([u8; frame::HEADER_LEN], usize)>,
 }
 
@@ -84,6 +86,7 @@ impl Default for Frames {
             frame: None,
             arena: false,
             pieces: false,
+            unknown: 0,
             rest: None,
         }
     }
@@ -132,6 +135,15 @@ impl Decoder for Frames {
 
     fn decode(&mut self, buffer: &mut BytesMut) -> io::Result<Option<BytesMut>> {
         const PADDED: u8 = 0x8;
+        if self.unknown > 0 {
+            let skipped = self.unknown.min(buffer.len());
+            buffer.advance(skipped);
+            self.unknown -= skipped;
+            if self.unknown > 0 {
+                self.make_room(buffer, PIECE);
+                return Ok(None);
+            }
+        }
         if let Some((head, left)) = self.rest {
             return Ok(self.next_piece(head, left, buffer));
         }
@@ -146,6 +158,10 @@ impl Decoder for Frames {
                     let Some(&head) = buffer.first_chunk() else {
                         return Ok(None);
                     };
+                    if frame::Head::parse(&head).kind() == Kind::Unknown {
+                        self.unknown = frame::HEADER_LEN + payload;
+                        return self.decode(buffer);
+                    }
                     if head[3] != Kind::Data as u8 || head[4] & PADDED != 0 {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, FrameTooLarge));
                     }
@@ -457,6 +473,15 @@ impl FrameDecoder {
         }
     }
 
+    fn reason(error: &frame::Error) -> Reason {
+        match error {
+            frame::Error::BadFrameSize
+            | frame::Error::InvalidPayloadLength
+            | frame::Error::InvalidPayloadAckSettings => Reason::FRAME_SIZE_ERROR,
+            _ => Reason::PROTOCOL_ERROR,
+        }
+    }
+
     fn is_idle(&self, stream: frame::StreamId) -> bool {
         self.opened.is_some_and(|opened| stream > opened)
     }
@@ -570,7 +595,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
                     .any(|setting| setting[..2] == [0, 4] && setting[2] > 0x7f);
                 Error::library_go_away(match decoder.hpack.nginx {
                     Some(_) if window => Reason::FLOW_CONTROL_ERROR,
-                    _ => Reason::PROTOCOL_ERROR,
+                    _ => FrameDecoder::reason(&e),
                 })
             })?
             .into()
@@ -580,7 +605,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
 
             res.map_err(|e| {
                 proto_err!(conn: "failed to load PING frame; err={:?}", e);
-                Error::library_go_away(Reason::PROTOCOL_ERROR)
+                Error::library_go_away(FrameDecoder::reason(&e))
             })?
             .into()
         }
@@ -589,10 +614,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
 
             res.map_err(|e| {
                 proto_err!(conn: "failed to load WINDOW_UPDATE frame; err={:?}", e);
-                Error::library_go_away(match e {
-                    frame::Error::BadFrameSize => Reason::FRAME_SIZE_ERROR,
-                    _ => Reason::PROTOCOL_ERROR,
-                })
+                Error::library_go_away(FrameDecoder::reason(&e))
             })?
             .into()
         }
@@ -615,7 +637,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
             let res = frame::Reset::load(head, &bytes[frame::HEADER_LEN..]);
             res.map_err(|e| {
                 proto_err!(conn: "failed to load RESET frame; err={:?}", e);
-                Error::library_go_away(Reason::PROTOCOL_ERROR)
+                Error::library_go_away(FrameDecoder::reason(&e))
             })?
             .into()
         }
@@ -623,7 +645,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
             let res = frame::GoAway::load(head, &bytes[frame::HEADER_LEN..]);
             res.map_err(|e| {
                 proto_err!(conn: "failed to load GO_AWAY frame; err={:?}", e);
-                Error::library_go_away(Reason::PROTOCOL_ERROR)
+                Error::library_go_away(FrameDecoder::reason(&e))
             })?
             .into()
         }
@@ -647,7 +669,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
                 }
                 Err(e) => {
                     proto_err!(conn: "failed to load PRIORITY frame; err={:?};", e);
-                    return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+                    return Err(Error::library_go_away(FrameDecoder::reason(&e)));
                 }
             }
         }
@@ -1112,6 +1134,45 @@ mod window_update_tests {
         expect(&mut reader, 1, 0x7fff_fff0).await;
         expect(&mut reader, 1, 0x1f).await;
         pending(&mut reader).await;
+    }
+
+    #[test]
+    fn an_unknown_frame_over_a_mebibyte_is_thrown_away_as_it_comes() {
+        let size = WHOLE + PIECE + 5;
+        let mut frames = Frames {
+            max_payload: 1 << 24,
+            pieces: true,
+            ..Frames::default()
+        };
+        let head = [&(size as u32).to_be_bytes()[1..], &[99, 1, 0, 0, 0, 3]].concat();
+        let ping = frame(6, 0, 0, &[7; 8]);
+        let wire = [&head[..], &vec![7; size][..], &ping[..]].concat();
+        let mut buffer = BytesMut::new();
+        let mut taken = Vec::new();
+        for part in wire.chunks(10_000) {
+            buffer.extend_from_slice(part);
+            taken.extend(frames.decode(&mut buffer).unwrap());
+            assert!(buffer.len() < 10_000);
+        }
+        assert_eq!(taken, [ping]);
+    }
+
+    #[tokio::test]
+    async fn a_frame_of_a_wrong_length_is_a_frame_size_error() {
+        for (kind, flags, stream, len) in [
+            (2, 0, 1, 2),
+            (3, 0, 1, 2),
+            (4, 0, 0, 5),
+            (4, 1, 0, 6),
+            (6, 0, 0, 3),
+            (7, 0, 0, 3),
+            (8, 0, 0, 3),
+        ] {
+            let mut reader = reader(frame(kind, flags, stream, &vec![0; len]));
+            let error = next(&mut reader).await.unwrap_err();
+            let expected = Error::library_go_away(Reason::FRAME_SIZE_ERROR);
+            assert_eq!(format!("{error:?}"), format!("{expected:?}"), "{kind}");
+        }
     }
 
     #[test]
