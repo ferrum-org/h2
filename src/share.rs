@@ -295,6 +295,11 @@ impl<B: Buf> SendStream<B> {
         self.inner.capacity() as usize
     }
 
+    /// The bytes given to `send_data` that have not left in a frame yet.
+    pub fn unsent(&self) -> usize {
+        self.inner.unsent()
+    }
+
     /// Requests to be notified when the stream's capacity increases.
     ///
     /// Before calling this, capacity should be requested with

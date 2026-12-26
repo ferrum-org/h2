@@ -1014,3 +1014,11 @@ there.
   never grew.
 - Tests: `a_browsers_credit_is_its_own_where_the_link_holds_the_download`,
   `a_browsers_download_fills_a_long_path_and_a_stopped_one_holds_no_more_for_it`.
+
+## 39. What a stream has not sent yet
+
+- `SendStream::unsent`: the bytes given to `send_data` that no DATA frame has
+  taken yet.
+- Why: a server that waits for a slow client tells one that still takes the
+  answer from one that stopped. It used to cut its writes into frames and count
+  their drops: four `send_data` and four counted buffers for each 64 KiB.
