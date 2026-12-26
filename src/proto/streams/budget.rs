@@ -229,17 +229,24 @@ impl ReceiveBudget {
         None
     }
 
-    fn fall_silent(&self, bytes: usize) -> u64 {
+    fn second_at(&self, now: Instant) -> u64 {
+        now.duration_since(self.start).as_secs()
+    }
+
+    fn fall_silent(&self, bytes: usize) -> Counted {
         let mut silent = self.silent.lock().unwrap();
         self.forget_silent(&mut silent);
         silent.this_second += bytes;
-        silent.second
+        Counted {
+            second: silent.second,
+            bytes,
+        }
     }
 
-    fn speak(&self, silent_since: u64, bytes: usize) {
+    fn speak(&self, Counted { second, bytes }: Counted) {
         let mut silent = self.silent.lock().unwrap();
         self.forget_silent(&mut silent);
-        match silent.second - silent_since {
+        match silent.second - second {
             0 => silent.this_second -= bytes,
             1 => silent.last_second -= bytes,
             _ => self.pool.add(bytes),
@@ -512,7 +519,8 @@ pub(super) struct Loan {
     own: usize,
     shared: usize,
     promised: usize,
-    silent_since: Option<u64>,
+    silent: Option<Counted>,
+    is_dry: bool,
     growth: WindowSize,
     earned: WindowSize,
     read: WindowSize,
@@ -526,6 +534,14 @@ pub(super) struct Loan {
 struct Lender {
     budget: Arc<ReceiveBudget>,
     own: Arc<AtomicUsize>,
+}
+
+/// What of a loan [`ReceiveBudget::silent`] has, and since when. A stream
+/// that speaks again within that second stays there: most pause for less.
+#[derive(Clone, Copy, Debug)]
+struct Counted {
+    second: u64,
+    bytes: usize,
 }
 
 /// The reader has read all there was.
@@ -545,20 +561,34 @@ impl Loan {
     }
 
     pub(super) fn ran_dry(&mut self, account: &Account) {
-        self.fall_silent();
-        if self.dry.is_none() && account.network_wait.is_counted() {
+        let is_timed = self.dry.is_none() && account.network_wait.is_counted();
+        let was_dry = std::mem::replace(&mut self.is_dry, true);
+        let falls_silent = self.shared > 0 && !(was_dry && self.silent.is_some());
+        if !is_timed && !falls_silent {
+            return;
+        }
+        let now = Instant::now();
+        if falls_silent && !self.is_counted(now) {
+            self.speak();
+            self.fall_silent();
+        }
+        if is_timed {
             self.dry = Some(Dry {
-                since: Instant::now(),
+                since: now,
                 network_wait: account.network_wait.total(),
             });
         }
     }
 
     pub(super) fn arrived(&mut self, account: &Account) {
-        self.speak();
+        if !std::mem::take(&mut self.is_dry) || self.silent.is_none() && self.dry.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        self.speak_at(now);
         if let Some(dry) = self.dry.take() {
             let network = account.network_wait.total() - dry.network_wait;
-            self.waited += network.min(dry.since.elapsed());
+            self.waited += network.min(now.duration_since(dry.since));
         }
     }
 
@@ -576,6 +606,10 @@ impl Loan {
         read: WindowSize,
         held: WindowSize,
     ) -> WindowSize {
+        let counted = self.own + self.shared;
+        if self.earned == self.growth && counted == self.growth.max(held) as usize {
+            return read;
+        }
         let silent = self.speak();
         let credit = self.resize(account, read);
         self.settle(held);
@@ -616,6 +650,7 @@ impl Loan {
         }
         self.timed = self.read;
         let now = Instant::now();
+        self.speak_at(now);
         let since = *self.since.get_or_insert(now);
         let took = now.duration_since(since);
         let slow = took >= READ_WITHIN;
@@ -704,18 +739,31 @@ impl Loan {
 
     fn fall_silent(&mut self) {
         if let Some(lender) = &self.lender {
-            if self.shared > 0 && self.silent_since.is_none() {
-                self.silent_since = Some(lender.budget.fall_silent(self.shared));
+            if self.shared > 0 && self.silent.is_none() {
+                self.silent = Some(lender.budget.fall_silent(self.shared));
             }
         }
     }
 
-    fn speak(&mut self) -> bool {
-        let since = self.silent_since.take();
-        if let (Some(lender), Some(since)) = (&self.lender, since) {
-            lender.budget.speak(since, self.shared);
+    fn is_counted(&self, now: Instant) -> bool {
+        let (Some(lender), Some(silent)) = (&self.lender, self.silent) else {
+            return false;
+        };
+        silent.bytes == self.shared && silent.second == lender.budget.second_at(now)
+    }
+
+    fn speak_at(&mut self, now: Instant) {
+        if !self.is_counted(now) {
+            self.speak();
         }
-        since.is_some()
+    }
+
+    fn speak(&mut self) -> bool {
+        let silent = self.silent.take();
+        if let (Some(lender), Some(silent)) = (&self.lender, silent) {
+            lender.budget.speak(silent);
+        }
+        silent.is_some()
     }
 }
 

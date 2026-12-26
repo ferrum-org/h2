@@ -762,7 +762,10 @@ does the same, so it must tell its probes apart and drop a lost one.
   credit it was given and the data that came for it are not counted twice.
 - A stream whose reader has read all there was is not charged once 1 to 2 s
   have passed without DATA (`ReceiveBudget::fall_silent`), and is charged again
-  as DATA comes, whatever is left. A window once given cannot be taken back,
+  as DATA comes, whatever is left. One that pauses and goes on within a second
+  of the budget's clock stays counted as silent since then, so the lock all
+  connections share is taken twice a second for a stream, not twice a pause
+  (5% of the instructions of 64 paced uploads). A window once given cannot be taken back,
   and 200 silent tunnels had 188 MiB of 192 charged with nothing held: a new
   one got 5 Mbit/s of 377. Charged for unread bytes alone, streams that echo
   each other were promised more than fits, the connection stopped, and the
