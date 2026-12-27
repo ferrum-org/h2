@@ -28,6 +28,12 @@ const CHROME_SMALL_UPDATE_WAIT: std::time::Duration = std::time::Duration::from_
 /// `kEmergencyWindowThreshold`.
 const FIREFOX_MINIMUM_TO_ACK: i32 = 4 << 20;
 const FIREFOX_EMERGENCY_WINDOW: i32 = 96 << 10;
+/// The part of its 12 MiB windows that is, for windows smaller than those.
+const FIREFOX_ACK_PART: i64 = 3;
+
+fn firefox_minimum_to_ack(window: i64) -> i64 {
+    (window / FIREFOX_ACK_PART).min(FIREFOX_MINIMUM_TO_ACK.into())
+}
 
 #[test]
 #[allow(clippy::assertions_on_constants)]
@@ -87,8 +93,8 @@ impl FlowControl {
     /// now, as a read releases it.
     /// Chromium: once more than half of the full window (available plus
     /// `in_flight`) is unclaimed, or any of it 5 s after the last
-    /// WINDOW_UPDATE. Firefox: once 4 MiB are, or the window the peer has
-    /// left is at most 96 KiB. Credit due stays so until it goes.
+    /// WINDOW_UPDATE. Firefox: once 4 MiB are, or a third of a full window
+    /// under its own 12 MiB, or the window the peer has left is at most 96 KiB. Credit due stays so until it goes.
     pub fn check_due(
         &mut self,
         refresh: Refresh,
@@ -100,16 +106,16 @@ impl FlowControl {
         if unclaimed <= 0 {
             return;
         }
+        let full = self.available.0 as i64 + in_flight as i64 - growth as i64;
         let due = match refresh {
             Refresh::Chrome => {
-                let full = self.available.0 as i64 + in_flight as i64 - growth as i64;
                 unclaimed > full / 2
                     || self.last_credit.is_some_and(|at| {
                         now().saturating_duration_since(at) >= CHROME_SMALL_UPDATE_WAIT
                     })
             }
             Refresh::Firefox => {
-                unclaimed >= FIREFOX_MINIMUM_TO_ACK as i64
+                unclaimed >= firefox_minimum_to_ack(full)
                     || self.window_size.0 <= FIREFOX_EMERGENCY_WINDOW
             }
             Refresh::Half | Refresh::Eager => false,
@@ -136,7 +142,7 @@ impl FlowControl {
     pub fn held_back(refresh: Refresh, window: WindowSize) -> WindowSize {
         match refresh {
             Refresh::Chrome => window / 2,
-            Refresh::Firefox => FIREFOX_MINIMUM_TO_ACK as WindowSize,
+            Refresh::Firefox => firefox_minimum_to_ack(window.into()) as WindowSize,
             Refresh::Half | Refresh::Eager => 0,
         }
     }
@@ -454,6 +460,10 @@ mod browser_tests {
         assert_eq!(due(roomy, Refresh::Firefox, 0, now), None);
         let nearly = flow(256 << 10, 160 << 10, 1000, now);
         assert_eq!(due(nearly, Refresh::Firefox, 0, now), Some(1000));
+        // A window it never has: a third of it.
+        let small = |read| flow(3 << 20, read, read, now);
+        assert_eq!(due(small((1 << 20) - 1), Refresh::Firefox, 0, now), None);
+        assert_eq!(due(small(1 << 20), Refresh::Firefox, 0, now), Some(1 << 20));
         // No time rule.
         let later = now + Duration::from_secs(60);
         assert_eq!(due(short, Refresh::Firefox, 0, later), None);

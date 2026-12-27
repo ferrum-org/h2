@@ -68,6 +68,7 @@ impl Pool {
 /// the connections given it.
 #[derive(Debug)]
 pub struct ReceiveBudget {
+    stream_part: usize,
     pool: Pool,
     unread: Pool,
     promised: Pool,
@@ -145,7 +146,14 @@ impl ReceiveBudget {
 
     /// The same, but once full it resets streams unread for `unread_for`, not 30 s.
     pub fn with_unread_for(size: usize, unread_for: Duration) -> Arc<Self> {
+        Self::with_stream_part(size, unread_for, STREAM_PART)
+    }
+
+    /// The same, and a stream may take one part of `stream_part` of what is left, not
+    /// a quarter: a small budget has few streams that need more than the others.
+    pub fn with_stream_part(size: usize, unread_for: Duration, stream_part: usize) -> Arc<Self> {
         Arc::new(ReceiveBudget {
+            stream_part,
             pool: Pool::new(size),
             unread: Pool::new(size),
             promised: Pool::new(size),
@@ -293,7 +301,7 @@ impl ReceiveAccount {
     /// How far a window that has grown by `growth` may be grown in all.
     pub fn growth(&self, growth: usize) -> usize {
         let room = self.budget.free() + 2 * growth;
-        let shared = room.saturating_sub(self.used.load(SeqCst)) / STREAM_PART;
+        let shared = room.saturating_sub(self.used.load(SeqCst)) / self.budget.stream_part;
         shared.max(growth + self.own_left())
     }
 
@@ -412,7 +420,7 @@ impl Account {
     }
 
     pub(super) fn connection_max(&self) -> WindowSize {
-        let promised = self.budget.promised.free() / STREAM_PART;
+        let promised = self.budget.promised.free() / self.budget.stream_part;
         (OWN + promised).min(self.max as usize) as WindowSize
     }
 
@@ -687,8 +695,9 @@ impl Loan {
     }
 
     fn most_growth(&self, account: &Account) -> WindowSize {
-        let part = (account.budget.free_for_growth() + self.shared) / STREAM_PART;
-        let promised = (account.budget.promised.free() + self.promised) / STREAM_PART;
+        let part = (account.budget.free_for_growth() + self.shared) / account.budget.stream_part;
+        let promised =
+            (account.budget.promised.free() + self.promised) / account.budget.stream_part;
         let part = part.min(OWN + promised);
         let most = part.max(self.growth as usize + account.own_left());
         most.min(self.earned as usize) as WindowSize
