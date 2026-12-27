@@ -1137,6 +1137,22 @@ async fn a_budget_told_to_wait_120_s_cancels_nothing_sooner() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_unread_stream_makes_room_for_data_held_elsewhere() {
+    let budget = ReceiveBudget::with_unread_for(6 * MIB, SECOND);
+    let way = answering_sizes(&budget).await;
+    for (elsewhere, whole) in [(0, true), (4 * MIB, false)] {
+        let mut paused = download(&way, 5 * MIB).await;
+        tokio::time::sleep(5 * SECOND).await;
+        let account = crate::ReceiveAccount::new(&budget);
+        account.add_unread(elsewhere);
+        tokio::time::sleep(5 * SECOND).await;
+        assert_eq!(is_whole(&mut paused, 5 * MIB).await, whole, "{elsewhere}");
+        account.give(elsewhere);
+        assert!(budget.unread() < MIB);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn nothing_is_cancelled_while_the_budget_has_room() {
     let budget = ReceiveBudget::new(16 * MIB);
     let way = answering_sizes(&budget).await;

@@ -996,7 +996,10 @@ takes for growth is in the sum of promised windows, not in what is unread: 419
 MiB of windows without a byte of data made HTTP/2 streams give theirs back and
 be reset. `give` does not say which of the two it returns, and takes it from
 the unread bytes first, so those are never counted for longer than they are
-there.
+there. `add_unread` counts data that is held whether there is room or not (what
+waits to be posted, a QUIC connection's own window): the budget goes past its
+size, and unread HTTP/2 streams make room for it.
+Test: `an_unread_stream_makes_room_for_data_held_elsewhere`.
 
 ## 38. A browser's window grows once its server is out of credit
 

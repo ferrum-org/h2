@@ -332,6 +332,18 @@ impl ReceiveAccount {
         taken
     }
 
+    /// Counts `bytes` of data that is held anyway, past the budget too. Streams
+    /// nobody reads are reset for it.
+    pub fn add_unread(&self, bytes: usize) {
+        self.used.fetch_add(bytes, SeqCst);
+        self.unread.fetch_add(bytes, SeqCst);
+        self.budget.pool.add(bytes);
+        self.budget.unread.add(bytes);
+        if self.budget.unread.is_full() {
+            self.budget.watch();
+        }
+    }
+
     /// The bytes taken for unread data.
     pub fn unread(&self) -> usize {
         self.unread.load(SeqCst)
