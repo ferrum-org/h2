@@ -511,7 +511,9 @@ does the same, so it must tell its probes apart and drop a lost one.
     to a connection nothing is read from. A stream whose end came gets
     no credit.
   - Firefox credits once 4 MiB are unclaimed or the window the peer has
-    left is 96 KiB or less, and writes a stream's WINDOW_UPDATE before the
+    left is 96 KiB or less (its windows are 12 MiB; of a smaller one, which it
+    never has, a third stands for the 4 MiB, else the peer would run out of
+    it every time), and writes a stream's WINDOW_UPDATE before the
     connection's, in one flush. Its SETTINGS give every stream its push
     allowance (128 KiB); each stream it opens is raised to its pull
     allowance (12 MiB) by a WINDOW_UPDATE that follows its HEADERS in
@@ -749,6 +751,8 @@ does the same, so it must tell its probes apart and drop a lost one.
   window at 8 MiB on a path of 50 ms and at a fraction of the path once its
   round trip had grown. Growth goes as WINDOW_UPDATEs of that stream,
   so no other stream gets it and no SETTINGS change.
+- `with_stream_part`: another part than the quarter below, for a small budget (an
+  iOS extension's 16 MiB: a half, else one download gets 4 MiB of window).
 - One stream may grow by a quarter of the budget's free bytes, an eighth of the
   budget left out of them. A stream past its part, or whose window took over
   1 s to read, gives growth back: what is read goes to the budget instead of
