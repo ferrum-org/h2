@@ -850,6 +850,9 @@ does the same, so it must tell its probes apart and drop a lost one.
   SETTINGS_TIMEOUT. Neither nginx nor x/net checks this. No timer.
 - Tests: `receive_budget_tests` (a link with a delay, in virtual time).
 
+`ReceiveBudget::unread` and `ReceiveAccount::unread` tell how much of a budget unread data
+takes, for a process that counts it together with what HTTP/3 holds.
+
 ## 32. Late DATA and HEADERS end no connection
 
 - `proto/streams/streams.rs` (`recv_headers`, `recv_data`, `Actions::reset`),

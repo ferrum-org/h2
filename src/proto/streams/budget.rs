@@ -172,6 +172,11 @@ impl ReceiveBudget {
         self.pool.free()
     }
 
+    /// The bytes streams hold unread.
+    pub fn unread(&self) -> usize {
+        self.unread.used.load(SeqCst)
+    }
+
     fn free_for_growth(&self) -> usize {
         self.free().saturating_sub(self.pool.size / NOT_FOR_GROWTH)
     }
@@ -325,6 +330,11 @@ impl ReceiveAccount {
             self.refused.notify_one();
         }
         taken
+    }
+
+    /// The bytes taken for unread data.
+    pub fn unread(&self) -> usize {
+        self.unread.load(SeqCst)
     }
 
     /// Waits until unread data was refused bytes and the budget has some again.
