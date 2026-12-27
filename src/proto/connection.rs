@@ -710,7 +710,7 @@ where
                 if let Some(nginx) = self.nginx {
                     nginx.fatal |= opened && frame.is_fatal();
                 }
-                let outcome = self.streams.recv_headers(frame)?;
+                let outcome = self.streams.recv_headers(*frame)?;
                 if let streams::RecvOutcome::Refused(id) = outcome {
                     return Ok(ReceivedFrame::Refused(id));
                 }
@@ -728,7 +728,7 @@ where
             }
             Some(PushPromise(frame)) => {
                 tracing::trace!(?frame, "recv PUSH_PROMISE");
-                let outcome = self.streams.recv_push_promise(frame)?;
+                let outcome = self.streams.recv_push_promise(*frame)?;
                 if let streams::RecvOutcome::Refused(id) = outcome {
                     return Ok(ReceivedFrame::Refused(id));
                 }
