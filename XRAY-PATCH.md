@@ -1026,3 +1026,12 @@ there.
   answer from one that stopped. It used to cut its writes into frames and count
   their drops: four `send_data` and four counted buffers for each 64 KiB.
 - Test: `a_sender_is_told_what_has_not_left_yet`.
+
+## 40. A queued frame is as small as its DATA
+
+- `Frame::Headers` and `Frame::PushPromise` hold their frame in a `Box`
+  (`frame/mod.rs`, `frame/headers.rs`).
+- Why: a frame was as large as a header block, over 250 bytes, and every DATA
+  frame was copied at that size into the send queue, out of it, back into it
+  with what the peer's frame size left over, and into the codec. It is 64 bytes
+  now. One more allocation per header block.
