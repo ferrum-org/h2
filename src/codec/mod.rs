@@ -105,6 +105,10 @@ impl<T, B> Codec<T, B> {
         self.framed_write().as_nginx();
     }
 
+    pub(crate) fn opened(&self) -> Option<crate::frame::StreamId> {
+        self.inner.opened()
+    }
+
     /// Set the decoder header table size size.
     pub fn set_recv_header_table_size(&mut self, val: usize) {
         self.inner.set_header_table_size(val)

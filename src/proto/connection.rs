@@ -389,12 +389,6 @@ where
                         Poll::Pending if self.inner.may_announce_initial_window() => continue,
                         // The connection is not ready to make progress
                         Poll::Pending => {
-                            let fatal = self.inner.nginx.as_ref().is_some_and(|n| n.fatal);
-                            if fatal && !self.inner.streams.has_streams() {
-                                self.inner.as_dyn().go_away_now(Reason::PROTOCOL_ERROR);
-                                continue;
-                            }
-
                             if (self.inner.error.is_some()
                                 || self.inner.go_away.should_close_on_idle())
                                 && !self.inner.streams.has_streams()
@@ -409,6 +403,9 @@ where
 
                     if matches!(result, Err(Error::Io(..))) && !P::r#dyn().is_server() {
                         self.recv_rest(cx);
+                    }
+                    if let (Err(_), Some(nginx)) = (&result, &mut self.inner.nginx) {
+                        nginx.opened = self.codec.opened();
                     }
                     self.inner.as_dyn().handle_poll2_result(result)?
                 }
@@ -425,6 +422,10 @@ where
                 }
             }
         }
+    }
+
+    pub fn poll_write(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
+        self.inner.streams.poll_complete(cx, &mut self.codec)
     }
 
     fn poll2(&mut self, cx: &mut Context) -> Poll<Result<(), Error>> {
@@ -461,6 +462,9 @@ where
             // XRAY PATCH (section 33)
             if P::r#dyn().is_server() {
                 ready!(self.inner.poll_users(cx, &mut self.codec))?;
+            }
+            if self.inner.nginx.as_ref().is_some_and(|nginx| nginx.fatal) {
+                return Poll::Ready(Err(Error::library_go_away(Reason::PROTOCOL_ERROR)));
             }
 
             let frame = Pin::new(&mut self.codec).poll_next(cx)?;
@@ -526,6 +530,7 @@ struct NginxLimits {
     requests: usize,
     refusals: usize,
     fatal: bool,
+    opened: Option<StreamId>,
 }
 
 impl NginxLimits {
@@ -534,6 +539,7 @@ impl NginxLimits {
             requests: nginx.max_requests,
             refusals: 129,
             fatal: false,
+            opened: None,
         }
     }
 }
@@ -590,9 +596,9 @@ where
         self.go_away.go_away_now(frame);
     }
 
-    fn go_away_now_data(&mut self, e: Reason, data: Bytes) {
-        let last_processed_id = self.streams.last_processed_id();
-        let frame = frame::GoAway::with_debug_data(last_processed_id, e, data);
+    fn go_away_now_data(&mut self, last: Option<StreamId>, e: Reason, data: Bytes) {
+        let last = last.unwrap_or_else(|| self.streams.last_processed_id());
+        let frame = frame::GoAway::with_debug_data(last, e, data);
         self.go_away.go_away_now(frame);
     }
 
@@ -697,7 +703,8 @@ where
 
         // Reset all active streams
         self.streams.handle_error(e);
-        self.go_away_now_data(reason, debug_data);
+        let opened = self.nginx.as_ref().and_then(|nginx| nginx.opened);
+        self.go_away_now_data(opened, reason, debug_data);
     }
 
     fn recv_frame(&mut self, frame: Option<Frame>) -> Result<ReceivedFrame, Error> {

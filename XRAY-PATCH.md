@@ -599,10 +599,33 @@ does the same, so it must tell its probes apart and drop a lost one.
   size, padded DATA included, is FRAME_SIZE_ERROR. A header block may come in
   2^20 CONTINUATIONs, then ENHANCE_YOUR_CALM: only empty ones get that far.
   An unknown frame over 1 MiB is thrown away as it comes.
-  DATA, RST_STREAM and WINDOW_UPDATE for a stream not opened yet are skipped,
-  whatever their increment.
+  DATA, RST_STREAM and WINDOW_UPDATE for a stream not opened yet, or one only
+  a server may open, are skipped, but an increment of 0 ends the connection on any stream (PROTOCOL_ERROR).
+  So do a PUSH_PROMISE and HEADERS on an even stream, whatever their block. A
+  broken block on a stream opened before is PROTOCOL_ERROR, too. A PRIORITY or
+  PING of a wrong size is FRAME_SIZE_ERROR on any stream.
+  A SETTINGS ACK nobody asked for is skipped; one with other flags set, too,
+  is SETTINGS like any other. ENABLE_CONNECT_PROTOCOL is an unknown setting. A
+  client's GOAWAY is skipped.
+  A field of an unfinished header block is not begun with less than 4 bytes
+  left of the frame: it waits for the CONTINUATION.
+  DATA with more padding than it has bytes ends the connection first, on any
+  stream (PROTOCOL_ERROR; without a padding length, FRAME_SIZE_ERROR).
 - `Connection::admit(max_streams)` lifts the request limit and sets how many
   streams the peer may open, whatever SETTINGS said.
+- nginx answers a request before it looks at the next frame. So nothing is
+  read while a request waits for `poll_accept` (`as_nginx` sets
+  `max_pending_accept_reset_streams` to 0, section 33), and
+  `Connection::poll_write` writes what is ready without reading: a server
+  calls it once it has queued a page. Whatever came right behind the request
+  (DATA for a stream now closed, a broken frame) used to reset the page, or
+  end the connection without it.
+- The GOAWAY of a connection error names the last stream the peer opened, the
+  one with the broken header block included (`FramedRead::opened`), not the
+  last one accepted. A HEADERS frame without a header block is
+  FRAME_SIZE_ERROR and opens nothing.
+- The GOAWAY behind the 400 to an empty literal name comes as the next frame
+  is due, whatever streams are open. It waited for the last of them.
 - Tests: `xray-transport-factory` `nginx_answers`.
 
 ## 27. A stream reset after its connection is forgotten

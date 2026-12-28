@@ -71,6 +71,7 @@ impl Settings {
                     self.local = Local::Synced;
                     Ok(())
                 }
+                Local::ToSend(..) | Local::Synced if codec.opened().is_some() => Ok(()),
                 Local::ToSend(..) | Local::Synced => {
                     // We haven't sent any SETTINGS frames to be ACKed, so
                     // this is very bizarre! Remote is either buggy or malicious.
