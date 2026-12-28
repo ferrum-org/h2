@@ -495,7 +495,8 @@ impl FrameDecoder {
     }
 
     fn is_idle(&self, stream: frame::StreamId) -> bool {
-        self.opened.is_some_and(|opened| stream > opened)
+        self.opened
+            .is_some_and(|opened| stream > opened || stream.is_server_initiated())
     }
 
     fn decode(&mut self, bytes: BytesMut) -> Result<Option<Frame>, Error> {
