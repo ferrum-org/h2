@@ -547,7 +547,10 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
     if decoder.is_idle(head.stream_id()) {
         match kind {
             Kind::Data => return Ok(None),
-            Kind::Reset | Kind::WindowUpdate if bytes.len() == frame::HEADER_LEN + 4 => {
+            Kind::Reset if bytes.len() == frame::HEADER_LEN + 4 => return Ok(None),
+            Kind::WindowUpdate
+                if frame::WindowUpdate::load(head, &bytes[frame::HEADER_LEN..]).is_ok() =>
+            {
                 return Ok(None)
             }
             _ => {}
@@ -685,9 +688,14 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
             })?
             .into()
         }
+        Kind::PushPromise if decoder.hpack.nginx.is_some() => {
+            proto_err!(conn: "PUSH_PROMISE from a client");
+            return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+        }
         Kind::PushPromise => header_block!(PushPromise, head, bytes),
         Kind::Priority => {
-            if head.stream_id() == 0 {
+            let sized = bytes.len() == frame::HEADER_LEN + 5;
+            if head.stream_id() == 0 && (sized || decoder.hpack.nginx.is_none()) {
                 // Invalid stream identifier
                 proto_err!(conn: "invalid stream ID 0");
                 return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
