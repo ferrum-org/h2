@@ -345,7 +345,12 @@ impl Decoder {
         if table_idx == 0 {
             let old_pos = buf.position();
             let name_marker = self.try_decode_string(buf)?;
-            let value_marker = self.try_decode_string(buf)?;
+            // XRAY PATCH (section 25): nginx refuses the name before the value.
+            let refused = self.nginx.is_some() && !self.block.failed && name_marker.len == 0;
+            let value_marker = self.try_decode_string(buf).map_err(|e| match refused {
+                true => DecoderError::EmptyName,
+                false => e,
+            })?;
             buf.set_position(old_pos);
             // Read the name as a literal
             let name = name_marker.consume(buf);
