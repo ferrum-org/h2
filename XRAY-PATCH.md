@@ -601,6 +601,8 @@ does the same, so it must tell its probes apart and drop a lost one.
   An unknown frame over 1 MiB is thrown away as it comes.
   DATA, RST_STREAM and WINDOW_UPDATE for a stream not opened yet are skipped,
   whatever their increment.
+  DATA with more padding than it has bytes ends the connection first, on any
+  stream (PROTOCOL_ERROR; without a padding length, FRAME_SIZE_ERROR).
 - `Connection::admit(max_streams)` lifts the request limit and sets how many
   streams the peer may open, whatever SETTINGS said.
 - nginx answers a request before it looks at the next frame. So nothing is

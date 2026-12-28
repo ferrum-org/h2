@@ -531,6 +531,19 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
         }
     }
 
+    if kind == Kind::Data && head.flag() & 0x8 != 0 && decoder.hpack.nginx.is_some() {
+        let payload = &bytes[frame::HEADER_LEN..];
+        let reason = match payload.first() {
+            None => Some(Reason::FRAME_SIZE_ERROR),
+            Some(&padding) if usize::from(padding) >= payload.len() => Some(Reason::PROTOCOL_ERROR),
+            Some(_) => None,
+        };
+        if let Some(reason) = reason {
+            proto_err!(conn: "DATA with more padding than payload");
+            return Err(Error::library_go_away(reason));
+        }
+    }
+
     if decoder.is_idle(head.stream_id()) {
         match kind {
             Kind::Data => return Ok(None),
