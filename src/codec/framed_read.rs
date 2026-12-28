@@ -422,6 +422,10 @@ impl<T> FramedRead<T> {
         self.decoder.opened = Some(frame::StreamId::ZERO);
         self.inner.decoder_mut().pieces = true;
     }
+
+    pub(crate) fn opened(&self) -> Option<frame::StreamId> {
+        self.decoder.opened
+    }
 }
 
 fn calc_max_continuation_frames(header_max: usize, frame_max: usize) -> usize {
@@ -482,6 +486,14 @@ impl FrameDecoder {
         }
     }
 
+    fn open(&mut self, head: frame::Head) {
+        let stream = head.stream_id();
+        let opens = head.kind() == Kind::Headers && stream.is_client_initiated();
+        if opens && self.is_idle(stream) {
+            self.opened = Some(stream);
+        }
+    }
+
     fn is_idle(&self, stream: frame::StreamId) -> bool {
         self.opened.is_some_and(|opened| stream > opened)
     }
@@ -510,9 +522,17 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
 
     let kind = head.kind();
 
+    if kind == Kind::Headers && decoder.hpack.nginx.is_some() {
+        let padding = usize::from(head.flag() & 0x8 != 0);
+        let priority = 5 * usize::from(head.flag() & 0x20 != 0);
+        if bytes.len() <= frame::HEADER_LEN + padding + priority {
+            proto_err!(conn: "HEADERS without a header block");
+            return Err(Error::library_go_away(Reason::FRAME_SIZE_ERROR));
+        }
+    }
+
     if decoder.is_idle(head.stream_id()) {
         match kind {
-            Kind::Headers => decoder.opened = Some(head.stream_id()),
             Kind::Data => return Ok(None),
             Kind::Reset | Kind::WindowUpdate if bytes.len() == frame::HEADER_LEN + 4 => {
                 return Ok(None)
@@ -530,7 +550,10 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
 
             // Parse the header frame w/o parsing the payload
             let (mut frame, mut payload) = match frame::$frame::load($head, $bytes) {
-                Ok(res) => res,
+                Ok(res) => {
+                    decoder.open($head);
+                    res
+                }
                 Err(frame::Error::InvalidDependencyId) if decoder.hpack.nginx.is_none() => {
                     proto_err!(stream: "invalid HEADERS dependency ID");
                     // A stream cannot depend on itself. An endpoint MUST

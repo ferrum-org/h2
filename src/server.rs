@@ -593,6 +593,11 @@ where
         self.connection.poll(cx).map_err(Into::into)
     }
 
+    /// Writes the frames that are ready and reads nothing.
+    pub fn poll_write(&mut self, cx: &mut Context) -> Poll<std::io::Result<()>> {
+        self.connection.poll_write(cx)
+    }
+
     /// Sets the connection to a GOAWAY state.
     ///
     /// Does not terminate the connection. Must continue being polled to close
@@ -1172,6 +1177,7 @@ impl Builder {
     /// without a dynamic table; and [`Self::answer_malformed`].
     pub fn as_nginx(&mut self, nginx: Nginx) -> &mut Self {
         self.nginx = Some(nginx);
+        self.pending_accept_reset_stream_max = 0;
         self
     }
 

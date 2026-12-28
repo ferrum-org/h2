@@ -603,6 +603,19 @@ does the same, so it must tell its probes apart and drop a lost one.
   whatever their increment.
 - `Connection::admit(max_streams)` lifts the request limit and sets how many
   streams the peer may open, whatever SETTINGS said.
+- nginx answers a request before it looks at the next frame. So nothing is
+  read while a request waits for `poll_accept` (`as_nginx` sets
+  `max_pending_accept_reset_streams` to 0, section 33), and
+  `Connection::poll_write` writes what is ready without reading: a server
+  calls it once it has queued a page. Whatever came right behind the request
+  (DATA for a stream now closed, a broken frame) used to reset the page, or
+  end the connection without it.
+- The GOAWAY of a connection error names the last stream the peer opened, the
+  one with the broken header block included (`FramedRead::opened`), not the
+  last one accepted. A HEADERS frame without a header block is
+  FRAME_SIZE_ERROR and opens nothing.
+- The GOAWAY behind the 400 to an empty literal name comes as the next frame
+  is due, whatever streams are open. It waited for the last of them.
 - Tests: `xray-transport-factory` `nginx_answers`.
 
 ## 27. A stream reset after its connection is forgotten
