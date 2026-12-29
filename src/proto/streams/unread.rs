@@ -291,6 +291,7 @@ impl Read {
 pub(super) struct Reads {
     share: Option<Arc<UnreadShare>>,
     initial: WindowSize,
+    windows: usize,
     recent: VecDeque<WindowSize>,
     step: Option<usize>,
     is_step_new: bool,
@@ -306,6 +307,7 @@ impl Reads {
         Reads {
             share: config.unread_size.map(UnreadShare::new),
             initial: config.remote_init_window_sz,
+            windows: 0,
             recent: VecDeque::new(),
             step: None,
             is_step_new: false,
@@ -317,8 +319,13 @@ impl Reads {
         }
     }
 
+    /// A client with a new window returns credit by another step, for what it
+    /// was sent since.
     pub(super) fn set_initial(&mut self, size: WindowSize) {
         self.initial = size;
+        self.windows += 1;
+        self.recent.clear();
+        self.is_step_new = self.step.take().is_some();
     }
 
     pub(super) fn ran_dry(&mut self) {
@@ -375,7 +382,9 @@ pub(super) struct Unread {
     pub(super) owner: Option<UnreadOwner>,
     held: Option<Held>,
     turn: Turn,
-    bytes: usize,
+    balance: i64,
+    windows: usize,
+    before_window: i64,
     most: usize,
     growth: Option<usize>,
     read: usize,
@@ -399,15 +408,27 @@ struct Tried {
 }
 
 impl Unread {
+    fn bytes(&self) -> usize {
+        self.balance.max(0) as usize
+    }
+
     pub(super) fn sent(&mut self, reads: &Reads, bytes: WindowSize, is_all: bool) {
         if reads.share.is_none() {
             return;
         }
-        self.bytes += bytes as usize;
-        self.most = self.most.max(self.bytes);
+        self.meet_window(reads);
+        self.balance += i64::from(bytes);
+        self.most = self.most.max(self.bytes());
         self.read_since.get_or_insert_with(Instant::now);
         if is_all {
             self.step_back(reads.step());
+        }
+    }
+
+    fn meet_window(&mut self, reads: &Reads) {
+        if self.windows != reads.windows {
+            self.windows = reads.windows;
+            self.before_window = self.balance;
         }
     }
 
@@ -427,19 +448,25 @@ impl Unread {
 
     pub(super) fn step_back(&mut self, step: usize) {
         self.given = None;
-        let bytes = self.bytes;
+        let bytes = self.bytes();
         if let Some(held) = &mut self.held {
             held.set(bytes.saturating_sub(step));
         }
     }
 
-    /// Credit past what was sent only widens the window.
+    /// Credit past what was sent is for what comes: grpc-go gives it for a
+    /// large message at once, and none as it reads that.
     pub(super) fn credited(&mut self, reads: &mut Reads, bytes: WindowSize) {
-        let read = self.bytes.min(bytes as usize);
-        if reads.share.is_none() || read == 0 {
+        let read = self.bytes().min(bytes as usize);
+        if reads.share.is_none() {
             return;
         }
-        self.bytes -= read;
+        self.meet_window(reads);
+        self.balance -= i64::from(bytes);
+        self.before_window -= i64::from(bytes);
+        if read == 0 {
+            return;
+        }
         reads.read.read(&mut self.turn, read);
         if let Some(held) = &mut self.held {
             held.beyond = None;
@@ -447,7 +474,8 @@ impl Unread {
         let now = Instant::now();
         let before = self.credited_at.replace(now);
         let is_soon = before.is_some_and(|at| now - at < READ_WITHIN);
-        if read == bytes as usize && (is_soon || bytes >= reads.initial / 3) {
+        let is_since = self.before_window < 0;
+        if is_since && read == bytes as usize && (is_soon || bytes >= reads.initial / 3) {
             reads.learn_step(bytes);
         }
         self.is_starved |= self.capped_at.is_some_and(|at| at != reads.ran_dry);
@@ -462,9 +490,9 @@ impl Unread {
             reads.path = self.growth() * Arc::strong_count(&reads.given);
             self.is_starved = false;
             self.read = 0;
-            self.most = self.bytes;
+            self.most = self.bytes();
         }
-        if self.bytes == 0 {
+        if self.bytes() == 0 {
             self.read = 0;
             self.read_since = None;
         }
@@ -518,7 +546,7 @@ impl Unread {
                     let gain = more as f64 / (growth + step) as f64;
                     let enough = rate * (1.0 + gain / 4.0);
                     self.tried = Some(Tried { growth, enough });
-                    self.unproven = self.bytes;
+                    self.unproven = self.bytes();
                 }
                 (growth + more).min(MOST_GROWTH)
             }
@@ -546,7 +574,7 @@ impl Unread {
             let owner = self.owner.as_ref().and_then(|owner| owner.get());
             Held::new(owner.unwrap_or(own), 0)
         });
-        let bytes = self.bytes;
+        let bytes = self.bytes();
         let step = reads.step();
         let free = held.share.free_beside(held.bytes);
         let whole = match reads.step {
@@ -577,8 +605,8 @@ impl Unread {
             (Some(_), None) => whole.max(step),
             (Some(_), Some(_)) => step + spare.min(self.growth.unwrap_or(FIRST_GROWTH)),
         };
-        let room = limit.saturating_sub(bytes).min(window as usize) as WindowSize;
-        let bytes = bytes + wanted.min(room) as usize;
+        let room = (limit as i64 - self.balance).clamp(0, i64::from(window)) as WindowSize;
+        let bytes = (self.balance + i64::from(wanted.min(room))).max(0) as usize;
         let hold = match (&self.given, reads.step) {
             (None, _) if is_more => bytes - bytes.min(step) / 2,
             (None, _) => bytes.saturating_sub(step),
@@ -611,7 +639,7 @@ impl Unread {
 
     pub(super) fn meet_new_step(&mut self, reads: &Reads, stream: StreamId) {
         if self.growth.is_none() {
-            let past = self.bytes.saturating_sub(reads.step());
+            let past = self.bytes().saturating_sub(reads.step());
             self.growth = Some(past.max(FIRST_GROWTH));
         }
         if let Some(held) = self.held.as_ref().filter(|_| self.is_waiting) {

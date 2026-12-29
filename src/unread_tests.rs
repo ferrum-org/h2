@@ -218,3 +218,26 @@ async fn downloads_are_as_fast_beside_those_a_client_stopped_reading() {
     }
     assert!(slow.is_empty(), "{slow:#?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_raises_its_window_waits_for_a_larger_step() {
+    let (client, server) = link(FAR);
+    serve(server, 40 * MIB, None);
+    let (sender, mut connection) = client::Builder::new()
+        .initial_window_size(64 * KIB as u32)
+        .initial_connection_window_size(1 << 30)
+        .handshake(client)
+        .await
+        .unwrap();
+    let (raise, raised) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = &mut connection => return,
+            _ = raised => connection.set_initial_window_size(4 * MIB as u32).unwrap(),
+        }
+        let _ = connection.await;
+    });
+    let bodies = read_together(open_all(&sender, 4).await, MIB).await;
+    raise.send(()).unwrap();
+    read_together(bodies, 30 * MIB).await;
+}
