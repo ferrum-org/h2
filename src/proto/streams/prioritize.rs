@@ -1,4 +1,5 @@
 use super::store::Resolve;
+use super::unread::Reads;
 use super::*;
 
 use crate::frame::Reason;
@@ -24,6 +25,8 @@ use std::{
 /// idle stream is opened first.
 #[derive(Debug)]
 pub(super) struct Prioritize {
+    reads: Reads,
+
     /// Queue of streams waiting for socket capacity to send a frame.
     pending_send: store::Queue<stream::NextSend>,
 
@@ -97,6 +100,7 @@ impl Prioritize {
         tracing::trace!("Prioritize::new; flow={:?}", flow);
 
         Prioritize {
+            reads: Reads::new(config),
             pending_send: store::Queue::new(),
             pending_capacity: store::Queue::new(),
             pending_open: store::Queue::new(),
@@ -106,6 +110,10 @@ impl Prioritize {
             max_buffer_size: config.local_max_buffer_size,
             peer_sized_data_frames: config.peer_sized_data_frames,
         }
+    }
+
+    pub(super) fn reads(&mut self) -> &mut Reads {
+        &mut self.reads
     }
 
     pub(crate) fn max_buffer_size(&self) -> usize {
@@ -252,6 +260,9 @@ impl Prioritize {
             Ordering::Less => {
                 // Update the target requested capacity
                 stream.requested_send_capacity = capacity as WindowSize;
+                if capacity == 0 {
+                    stream.unread.step_back(self.reads.step());
+                }
 
                 // Currently available capacity assigned to the stream
                 let available = stream.send_flow.available().as_size();
@@ -290,6 +301,7 @@ impl Prioritize {
     pub fn recv_stream_window_update(
         &mut self,
         inc: WindowSize,
+        is_credit: bool,
         stream: &mut store::Ptr,
     ) -> Result<(), Reason> {
         let span = tracing::trace_span!(
@@ -308,6 +320,9 @@ impl Prioritize {
 
         // Update the stream level flow control.
         stream.send_flow.inc_window(inc)?;
+        if is_credit {
+            stream.unread.credited(&mut self.reads, inc);
+        }
 
         // If the stream is waiting on additional capacity, then this will
         // assign it (if available on the connection) and notify the producer
@@ -427,7 +442,11 @@ impl Prioritize {
 
         // The amount of additional capacity that the stream requests.
         // Don't assign more than the window has available!
+        let id = stream.id;
         let window = stream.send_flow.window_size();
+        let window = stream
+            .unread
+            .window(&mut self.reads, id, window, total_requested);
         let additional = cmp::min(
             total_requested - stream.send_flow.available().as_size(),
             // Can't assign more than what is available
@@ -536,6 +555,27 @@ impl Prioritize {
         };
 
         tracing::trace!("buffer_pending");
+
+        if self.reads.is_step_new() {
+            store.for_each(|mut stream| {
+                let (id, wanted) = (stream.id, stream.requested_send_capacity);
+                stream.unread.meet_new_step(&self.reads, id);
+                let window = stream.send_flow.window_size();
+                let room = stream.unread.window(&mut self.reads, id, window, wanted);
+                let excess = stream.send_flow.available().as_size().saturating_sub(room);
+                if stream.send_flow.claim_capacity(excess).is_ok() {
+                    let _res = self.flow.assign_capacity(excess);
+                    debug_assert!(_res.is_ok());
+                }
+                self.try_assign_capacity(&mut stream);
+            });
+        }
+        while let Some((id, held)) = self.reads.given() {
+            if let Some(mut stream) = store.find_mut(&id) {
+                stream.unread.take_step(&self.reads, held);
+                self.try_assign_capacity(&mut stream);
+            }
+        }
 
         loop {
             if !dst.has_send_capacity() {
@@ -678,6 +718,7 @@ impl Prioritize {
     }
 
     pub fn clear_queue<B>(&mut self, buffer: &mut Buffer<Frame<B>>, stream: &mut store::Ptr) {
+        stream.unread.end(&mut self.reads);
         let span = tracing::trace_span!("clear_queue", ?stream.id);
         let _e = span.enter();
 
@@ -830,6 +871,11 @@ impl Prioritize {
                     // Update the flow control
                     tracing::trace_span!("updating stream flow").in_scope(|| {
                         stream.send_data(len, self.max_buffer_size);
+                        let is_all = stream.buffered_send_data == 0;
+                        stream.unread.sent(&self.reads, len, is_all);
+                        if is_all && stream.state.is_send_closed() {
+                            stream.unread.sent_all();
+                        }
 
                         // Assign the capacity back to the connection that
                         // was just consumed from the stream in the previous

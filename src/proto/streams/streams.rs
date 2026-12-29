@@ -304,6 +304,7 @@ where
                 // flushed will then take and wake this task.
                 if status == BufferStatus::Complete {
                     me.actions.task = Some(cx.waker().clone());
+                    me.actions.send.reads().wake_with(cx.waker());
                 }
 
                 status
@@ -320,7 +321,11 @@ where
 
             let reclaimed = {
                 let mut me = self.inner.lock().unwrap();
-                me.reclaim_written_frame(&self.send_buffer, dst)
+                let reclaimed = me.reclaim_written_frame(&self.send_buffer, dst);
+                if !reclaimed {
+                    me.actions.send.reads().ran_dry();
+                }
+                reclaimed
             };
 
             if !reclaimed {
@@ -961,6 +966,7 @@ impl Inner {
                     .send
                     .recv_stream_window_update(
                         frame.size_increment(),
+                        true,
                         send_buffer,
                         &mut stream,
                         &mut self.counts,
@@ -1659,6 +1665,11 @@ impl<B> StreamRef<B> {
         me.actions
             .send
             .reserve_capacity(capacity, &mut stream, &mut me.counts)
+    }
+
+    pub fn unread_counts_for(&mut self, owner: super::UnreadOwner) {
+        let mut me = self.opaque.inner.lock().unwrap();
+        me.store.resolve(self.opaque.key).unread.owner = Some(owner);
     }
 
     /// Returns the stream's current send capacity.

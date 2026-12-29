@@ -1,0 +1,220 @@
+use crate::growth_tests::{connect, open, read, unread, KIB, MIB, SETTLED};
+use crate::{client, server, RecvStream, SendStream, UnreadOwner, UnreadShare};
+
+use bytes::Bytes;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
+use tokio::sync::{mpsc, Semaphore};
+use tokio::time::Instant;
+
+const SHARE: usize = 24 * MIB;
+const CHUNK: usize = 64 * KIB;
+const FAR: Duration = Duration::from_millis(100);
+
+const MBIT: usize = 300;
+
+fn one_way(mut from: ReadHalf<DuplexStream>, mut to: WriteHalf<DuplexStream>, trip: Duration) {
+    let path = MBIT * 125 * trip.as_millis() as usize;
+    let room = Arc::new(Semaphore::new(path * 5 / 4 + 128 * KIB));
+    let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+    let sent = room.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0; 16 * KIB];
+        let mut free_at = Instant::now();
+        while let Ok(n @ 1..) = from.read(&mut buf).await {
+            sent.acquire_many(n as u32).await.unwrap().forget();
+            free_at = free_at.max(Instant::now()) + Duration::from_nanos((n * 8000 / MBIT) as u64);
+            let _ = tx.send((free_at + trip / 2, buf[..n].to_vec()));
+        }
+    });
+    tokio::spawn(async move {
+        while let Some((at, bytes)) = rx.recv().await {
+            tokio::time::sleep_until(at).await;
+            if to.write_all(&bytes).await.is_err() {
+                return;
+            }
+            let room = room.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(trip / 2).await;
+                room.add_permits(bytes.len());
+            });
+        }
+        let _ = to.shutdown().await;
+    });
+}
+
+fn link(round_trip: Duration) -> (DuplexStream, DuplexStream) {
+    let (client, client_end) = tokio::io::duplex(16 * KIB);
+    let (server, server_end) = tokio::io::duplex(16 * KIB);
+    let (client_read, client_write) = tokio::io::split(client_end);
+    let (server_read, server_write) = tokio::io::split(server_end);
+    one_way(client_read, server_write, round_trip);
+    one_way(server_read, client_write, round_trip);
+    (client, server)
+}
+
+fn serve(io: DuplexStream, size: usize, share: Option<Arc<UnreadShare>>) {
+    tokio::spawn(async move {
+        let mut builder = server::Builder::new();
+        builder.max_concurrent_streams(1000);
+        let handshake = builder.hold_unread(SHARE).handshake(io);
+        let mut connection = handshake.await.unwrap();
+        while let Some(Ok((_, mut respond))) = connection.accept().await {
+            let mut send = (respond.send_response(http::Response::new(()), false)).unwrap();
+            if let Some(share) = &share {
+                let owner = UnreadOwner::default();
+                owner.set(share.clone()).unwrap();
+                send.unread_counts_for(owner);
+            }
+            tokio::spawn(write(send, size));
+        }
+    });
+}
+
+async fn write(mut send: SendStream<Bytes>, size: usize) {
+    for _ in 0..size / CHUNK {
+        send.reserve_capacity(1);
+        send.reserve_capacity(0);
+        if (send.send_data(Bytes::from(vec![0; CHUNK]), false)).is_err() {
+            return;
+        }
+        while send.unsent() > 0 {
+            send.reserve_capacity(1);
+            send.reserve_capacity(0);
+            tokio::time::sleep(Duration::from_micros(200)).await;
+        }
+    }
+    let _ = send.send_data(Bytes::new(), true);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Credit {
+    AsRead,
+    HalfWindow,
+}
+
+async fn a_client(io: DuplexStream, credit: Credit) -> client::SendRequest<Bytes> {
+    match credit {
+        Credit::AsRead => connect(io, 4 * MIB, (1 << 30) + 65_535, true).await,
+        Credit::HalfWindow => connect(io, 6 * MIB, 1 << 30, false).await,
+    }
+}
+
+async fn read_together(bodies: Vec<RecvStream>, size: usize) -> Vec<RecvStream> {
+    let read = bodies.into_iter().map(|mut body| {
+        tokio::spawn(async move {
+            read(&mut body, size).await;
+            body
+        })
+    });
+    let mut bodies = Vec::new();
+    for body in read.collect::<Vec<_>>() {
+        bodies.push(body.await.unwrap());
+    }
+    bodies
+}
+
+async fn open_all(sender: &client::SendRequest<Bytes>, count: usize) -> Vec<RecvStream> {
+    let mut bodies = Vec::new();
+    for _ in 0..count {
+        bodies.push(open(sender).await);
+    }
+    bodies
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_a_go_client_stopped_reading_stays_small() {
+    for (connections, streams) in [(1, 12), (1, 32), (1, 64), (3, 21)] {
+        let share = UnreadShare::new(SHARE);
+        let mut bodies = Vec::new();
+        let mut senders = Vec::new();
+        for _ in 0..connections {
+            let (client, server) = link(FAR);
+            serve(server, 64 * MIB, Some(share.clone()));
+            let sender = a_client(client, Credit::AsRead).await;
+            bodies.extend(open_all(&sender, streams).await);
+            senders.push(sender);
+        }
+        let mut bodies = read_together(bodies, 4 * MIB).await;
+        let unread: usize = unread(&mut bodies).await.iter().sum();
+        assert!(unread < SHARE, "{connections}x{streams}: {unread}");
+        drop(bodies);
+        tokio::time::sleep(SETTLED).await;
+        assert_eq!(share.held(), 0, "{connections}x{streams} {share:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_reads_much_at_once_still_returns_credit_as_it_reads() {
+    let (client, server) = link(FAR);
+    serve(server, 256 * MIB, None);
+    let sender = a_client(client, Credit::AsRead).await;
+    let mut bodies = open_all(&sender, 32).await;
+    for turn in 0..20 {
+        for body in &mut bodies {
+            read(body, 64 * KIB).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100 * (turn % 3))).await;
+    }
+    let mut bodies = read_together(bodies, 4 * MIB).await;
+    let unread: usize = unread(&mut bodies).await.iter().sum();
+    assert!(unread < SHARE, "{unread}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_waits_for_half_its_window_never_stalls() {
+    for (stopped, live) in [(0, 1), (0, 16), (4, 4), (8, 1), (16, 1), (16, 3)] {
+        let (client, server) = link(FAR);
+        serve(server, 40 * MIB, None);
+        let sender = a_client(client, Credit::HalfWindow).await;
+        let mut idle = Vec::new();
+        for n in 0..stopped {
+            let mut body = open(&sender).await;
+            read(&mut body, 8 * MIB + n * 250 * KIB).await;
+            idle.push(body);
+        }
+        let bodies = open_all(&sender, live).await;
+        read_together(bodies, 40 * MIB).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_does_not_fit_waits_until_others_are_read() {
+    let (client, server) = link(FAR);
+    serve(server, 16 * MIB, None);
+    let sender = a_client(client, Credit::HalfWindow).await;
+    let mut bodies = open_all(&sender, 48).await;
+    let unread: usize = unread(&mut bodies).await.iter().sum();
+    assert!(unread < 64 * MIB, "{unread}");
+    read_together(bodies, 16 * MIB).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn downloads_are_as_fast_beside_those_a_client_stopped_reading() {
+    let mut slow = Vec::new();
+    for credit in [Credit::AsRead, Credit::HalfWindow] {
+        for round_trip in [20, 100, 200] {
+            let mut took = Vec::new();
+            for (is_held, stopped) in [(false, 0), (true, 0), (true, 1), (true, 4), (true, 12)] {
+                let (client, server) = link(Duration::from_millis(round_trip));
+                match is_held {
+                    true => serve(server, 256 * MIB, None),
+                    false => crate::growth_tests::serve(server, 256 * MIB),
+                }
+                let sender = a_client(client, credit).await;
+                let bodies = open_all(&sender, stopped).await;
+                let _idle = read_together(bodies, 8 * MIB).await;
+                let mut body = open(&sender).await;
+                let start = Instant::now();
+                read(&mut body, 128 * MIB).await;
+                took.push(start.elapsed().as_millis());
+            }
+            took.pop_if(|_| matches!(credit, Credit::HalfWindow));
+            if took.iter().any(|t| *t > took[0] * 5 / 4) {
+                slow.push((credit, round_trip, took));
+            }
+        }
+    }
+    assert!(slow.is_empty(), "{slow:#?}");
+}

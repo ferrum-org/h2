@@ -1062,3 +1062,41 @@ there.
   frame was copied at that size into the send queue, out of it, back into it
   with what the peer's frame size left over, and into the codec. It is 64 bytes
   now. One more allocation per header block.
+
+## 41. A client keeps little it does not read
+
+- `server::Builder::hold_unread`, `UnreadShare`, `UnreadOwner`,
+  `SendStream::unread_counts_for`, `SendResponse::unread_counts_for`.
+  `proto/streams/unread.rs`, hooks in `prioritize.rs`. Off by default.
+- Why: a window is what a client permits, not what it wants kept (RFC 9113
+  5.2.1, 6.9). Go clients keep every byte an app has not read: 4 MiB a stream
+  with x/net, 6 MiB with Chromium's windows. A dozen stopped downloads ended a
+  client that may have 50 MB (an iOS network extension).
+- What a stream has unread is what was sent less what its WINDOW_UPDATEs gave
+  back. A stream's WINDOW_UPDATE means read for every client looked at; the
+  connection's means read for some and received for others, so it is not used.
+
+  | client | stream credit | connection credit |
+  |---|---|---|
+  | x/net | as read, from 4 KiB | as read, from 4 KiB |
+  | Chromium, Xray-core 26.12 | as read, by half the window | on arrival, by half |
+  | Firefox | as read, small steps | on arrival |
+  | grpc-go | as read, by a quarter | on arrival, by a quarter |
+
+- The step is learned from the credit itself: the least of the last eight that
+  came within a second of the one before, or were a third of the window. A
+  client that waits for a step never returns less, one that read much at once
+  returns more. Until the first of them half the window is assumed.
+- A stream may have a whole step unread, or it would wait for credit that never
+  comes, and growth past it. Growth is tried by doubling, and kept only while
+  the client reads faster for it. All streams that are read share half of the
+  client's share for it. A stream that returned nothing while another was read
+  four times over what it holds was stopped, and gets no more than its step.
+- What does not fit waits for others to be read, 64 KiB each. So that a full
+  share never stops a download for good, one stream at a time goes beyond it; if
+  that one returns nothing for a second (four when a quarter over the share),
+  the next does.
+- The share is one client's on all its connections once its owner is known, and
+  the connection's until then.
+- No frame is sent for it: a peer sees DATA come later, nothing else.
+- Tests: `unread_tests.rs`.
