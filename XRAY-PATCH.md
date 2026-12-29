@@ -1094,7 +1094,8 @@ there.
   client that waits for a step never returns less, one that read much at once
   returns more. Until the first of them half the window is assumed, and again
   once its SETTINGS change it: grpc-go raises it as it measures the path, and
-  credits by the new one.
+  credits by the same part of the new one, a quarter. That is what a client is
+  taken to do until it returns credit again.
 - A stream may have a whole step unread, or it would wait for credit that never
   comes, and growth past it. Growth is tried by doubling, and kept only while
   the client reads faster for it. All streams that are read share half of the

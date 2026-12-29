@@ -397,3 +397,28 @@ async fn downloads_still_read_go_on_when_others_beside_them_stop() {
     let fit = SHARE / (3 * MIB / 2);
     assert!(count > fit, "{count} of 33 were read, {unread} is unread");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_raises_its_window_keeps_no_more_of_what_it_stopped() {
+    let (client, server) = link(FAR);
+    serve(server, 40 * MIB, None);
+    let (sender, mut connection) = client::Builder::new()
+        .initial_window_size(MIB as u32)
+        .initial_connection_window_size(1 << 30)
+        .eager_window_updates(true)
+        .handshake(client)
+        .await
+        .unwrap();
+    let (raise, raised) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = &mut connection => return,
+            _ = raised => connection.set_initial_window_size(4 * MIB as u32).unwrap(),
+        }
+        let _ = connection.await;
+    });
+    let mut bodies = read_together(open_all(&sender, 32).await, 2 * MIB).await;
+    raise.send(()).unwrap();
+    let unread: usize = unread(&mut bodies).await.iter().sum();
+    assert!(unread < SHARE, "{unread}");
+}

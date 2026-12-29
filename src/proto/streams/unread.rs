@@ -320,6 +320,7 @@ pub(super) struct Reads {
     windows: usize,
     recent: VecDeque<WindowSize>,
     step: Option<usize>,
+    guess: Option<usize>,
     is_step_new: bool,
     ran_dry: usize,
     path: usize,
@@ -336,6 +337,7 @@ impl Reads {
             windows: 0,
             recent: VecDeque::new(),
             step: None,
+            guess: None,
             is_step_new: false,
             ran_dry: 0,
             path: 0,
@@ -346,8 +348,13 @@ impl Reads {
     }
 
     /// A client with a new window returns credit by another step, for what it
-    /// was sent since.
+    /// was sent since. Till it is seen it is taken for the same part of the
+    /// window.
     pub(super) fn set_initial(&mut self, size: WindowSize) {
+        let old = self.initial.max(1) as usize;
+        let known = self.step.or(self.guess);
+        let size_now = size as usize;
+        self.guess = known.map(|step| (step * size_now / old).min(size_now / 2));
         self.initial = size;
         self.windows += 1;
         self.recent.clear();
@@ -379,7 +386,7 @@ impl Reads {
 
     pub(super) fn step(&self) -> usize {
         let most = self.share.as_ref().map_or(0, |share| share.size / 2);
-        let guess = (self.initial as usize / 2).min(most);
+        let guess = self.guess.unwrap_or(self.initial as usize / 2).min(most);
         self.step.unwrap_or(guess.max(LEAST))
     }
 
