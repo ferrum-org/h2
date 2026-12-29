@@ -1277,6 +1277,20 @@ async fn a_post_that_goes_on_for_another_gets_the_window_it_earned() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_window_inherited_by_a_new_connections_stream_grows_on() {
+    let (client, server) = link(2 * ROUND_TRIP);
+    let budget = ReceiveBudget::new(192 * MIB);
+    let mut streams = listen(server, &budget);
+    let sender = dial(client, None).await;
+    let _responses = uploads(&sender, 1, 128 * MIB).await;
+    let (request, _respond) = next(&mut streams).await;
+    let mut body = request.into_body();
+    body.flow_control().inherit_window(2 * MIB as u32);
+    read(&mut body, 64 * MIB).await;
+    assert_eq!(body.flow_control().earned_window(), MAX as u32);
+}
+
+#[tokio::test(start_paused = true)]
 async fn uploads_to_a_site_that_paused_go_on_from_where_they_stopped() {
     const POST: usize = MIB;
     for (size, paused_at) in [(8 * MIB, 0), (8 * MIB, 3 * MIB), (256 * MIB, 40 * MIB)] {

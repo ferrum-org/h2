@@ -817,6 +817,9 @@ does the same, so it must tell its probes apart and drop a lost one.
   was granted before still comes: a client holds at most the budget and a
   connection window for each connection, and a server, whose connection window
   is no bound, the windows its streams had grown to.
+- A window of 1 MiB or more that a stream inherits starts the count of the
+  connection's network waits (`Account::count_waits_from`), as one grown to that
+  does: on a new connection it stayed as inherited, 2 MiB at 100 ms 110 Mbit/s.
 - `client::SendRequest::may_run_out_of_credit()`: this connection is one of
   those, and the windows of its streams and of one more are past what is left of
   its own. Once streams nobody reads have spent it, a new one gets no DATA until
