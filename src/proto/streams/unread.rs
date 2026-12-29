@@ -608,8 +608,8 @@ impl Unread {
         let free = held.share.free_beside(held.bytes);
         let read = if step > LEAST { step / 2 } else { 0 };
         let whole = match reads.step {
-            Some(step) => step - read,
-            None => held.share.size / 2,
+            Some(_) => step - read,
+            None => step,
         };
         let is_more = wanted > 0 && bytes + wanted as usize > LEAST;
         if wanted == 0 {
@@ -632,7 +632,8 @@ impl Unread {
         };
         let limit = match (&self.given, reads.step) {
             (None, _) => LEAST,
-            (Some(_), None) => whole.max(step),
+            (Some(_), None) if free >= held.share.size / 2 => step.max(held.share.size / 2),
+            (Some(_), None) => step,
             (Some(_), Some(_)) => step + spare.min(self.growth.unwrap_or(FIRST_GROWTH)),
         };
         let room = (limit as i64 - self.balance).clamp(0, i64::from(window)) as WindowSize;
@@ -640,7 +641,7 @@ impl Unread {
         let hold = match (&self.given, reads.step) {
             (None, _) if is_more => bytes - read.min(bytes / 2),
             (None, _) => bytes.saturating_sub(step),
-            (Some(_), None) => bytes.max(whole),
+            (Some(_), None) => bytes.max(step),
             (Some(_), Some(_)) => bytes.max(step) - read,
         };
         reads.read.set(&mut self.turn, hold);
