@@ -1100,12 +1100,16 @@ there.
   the client reads faster for it. All streams that are read share half of the
   client's share for it. A stream that returned nothing while another was read
   four times over what it holds was stopped, and gets no more than its step.
-- What does not fit waits for others to be read, 64 KiB each. So that a full
-  share never stops a download for good, one stream at a time goes beyond it.
-  One that returned credit for that goes on; if one returns nothing for a
-  second, the next goes, and streams last read before it wait longest. Past an
-  eighth over the share only streams that returned credit or were opened since
-  go, so stopped ones cannot take more by turns.
+- What does not fit waits for others to be read, 64 KiB each. One stream at a
+  time goes beyond a full share. One that returned credit for that goes on; if
+  one returns nothing for a second, the next goes, and streams last read before
+  it wait longest.
+- Past an eighth over the share only streams that returned credit or were opened
+  since go. Streams that wait do not count for that: they may all be read, and
+  each would wait for the others' credit. Those a whole step was sent to and
+  that returned nothing do. So a client that credits by 3 MiB and stopped about
+  16 streams gets no more on others it had open and never returned credit for,
+  until it reads or closes one: nothing it sends tells them from stopped ones.
 - The share is one client's on all its connections once its owner is known, and
   the connection's until then.
 - No frame is sent for it: a peer sees DATA come later, nothing else.

@@ -72,6 +72,31 @@ fn serve(io: DuplexStream, size: usize, share: Option<Arc<UnreadShare>>) {
     });
 }
 
+/// A relay hands on what it has just read, once the last of it is sent.
+fn relay(io: DuplexStream, size: usize, share: Arc<UnreadShare>) {
+    tokio::spawn(async move {
+        let mut builder = server::Builder::new();
+        builder.max_concurrent_streams(1000);
+        let handshake = builder.hold_unread(SHARE).handshake(io);
+        let mut connection = handshake.await.unwrap();
+        while let Some(Ok((_, mut respond))) = connection.accept().await {
+            let mut send = (respond.send_response(http::Response::new(()), false)).unwrap();
+            let owner = UnreadOwner::default();
+            owner.set(share.clone()).unwrap();
+            send.unread_counts_for(owner);
+            tokio::spawn(async move {
+                for _ in 0..size / CHUNK {
+                    let _ = send.send_data(Bytes::from(vec![0; CHUNK]), false);
+                    while send.unsent() > 0 {
+                        tokio::time::sleep(Duration::from_micros(200)).await;
+                    }
+                    tokio::time::sleep(Duration::from_micros(200)).await;
+                }
+            });
+        }
+    });
+}
+
 async fn write(mut send: SendStream<Bytes>, size: usize) {
     for _ in 0..size / CHUNK {
         send.reserve_capacity(1);
@@ -337,4 +362,38 @@ async fn goes_on_as(credit: crate::BrowserCredit, window: usize, boost: usize) {
     for read in reads.collect::<Vec<_>>() {
         assert!(read.await.unwrap() < Duration::from_millis(500));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn downloads_still_read_go_on_when_others_beside_them_stop() {
+    let share = UnreadShare::new(SHARE);
+    let (stopped, mut stops) = mpsc::unbounded_channel();
+    let mut senders = Vec::new();
+    for _ in 0..3 {
+        let (client, server) = link(FAR);
+        relay(server, 64 * MIB, share.clone());
+        let sender = a_client(client, Credit::HalfWindow).await;
+        for mut body in open_all(&sender, 11).await {
+            let stopped = stopped.clone();
+            tokio::spawn(async move {
+                let mut left = 4 * MIB;
+                while left > 0 {
+                    let data = body.data().await.unwrap().unwrap();
+                    (body.flow_control().release_capacity(data.len())).unwrap();
+                    left = left.saturating_sub(data.len());
+                }
+                stopped.send(body).unwrap();
+            });
+        }
+        senders.push(sender);
+    }
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let mut bodies = Vec::new();
+    while let Ok(body) = stops.try_recv() {
+        bodies.push(body);
+    }
+    let unread: usize = unread(&mut bodies).await.iter().sum();
+    let count = bodies.len();
+    let fit = SHARE / (3 * MIB / 2);
+    assert!(count > fit, "{count} of 33 were read, {unread} is unread");
 }

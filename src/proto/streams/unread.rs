@@ -50,6 +50,7 @@ struct Beyond {
 struct Waiter {
     stream: StreamId,
     bytes: usize,
+    holds: usize,
     needs: usize,
     is_read: bool,
     is_proved: bool,
@@ -143,7 +144,8 @@ impl UnreadShare {
     /// One that returned credit for its last step beyond goes on for a while
     /// after a try of another failed.
     fn next_beyond(self: &Arc<Self>, line: &mut Line) -> Option<usize> {
-        let is_near = self.held() <= self.size + self.size / 8;
+        let waiting: usize = line.waiters.iter().map(|waiter| waiter.holds).sum();
+        let is_near = self.held().saturating_sub(waiting) <= self.size + self.size / 8;
         let stopped_at = line.stopped_at;
         let is_stopped =
             |one: &Waiter| one.is_read && !one.is_proved && Some(one.active_at) <= stopped_at;
@@ -173,7 +175,8 @@ impl UnreadShare {
         let is_behind = is_stopped(waiter) || is_out && waiter.active_at <= beyond.active_at;
         let wait = match self.held() > self.size {
             true if is_out && waiter.is_proved => STOPPED,
-            true if is_behind || is_out && !is_near => 4 * STOPPED,
+            true if is_behind => STOPPED,
+            true if is_out && !is_near => 4 * STOPPED,
             _ if is_out => STOPPED,
             _ => Duration::ZERO,
         };
@@ -652,6 +655,7 @@ impl Unread {
             let waiter = Waiter {
                 stream,
                 bytes,
+                holds: hold,
                 needs: whole.saturating_sub(hold),
                 is_read: self.credited_at.is_some(),
                 is_proved: self.beyond_at.is_some() && self.credited_at > self.beyond_at,
