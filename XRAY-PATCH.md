@@ -867,11 +867,12 @@ does the same, so it must tell its probes apart and drop a lost one.
   reads are left with the small one. Below a quarter of its part the full value is
   announced again, and a stream that already had its window back gives the
   raise up from what it reads.
-- A stream opened under a lowered window starts with 64 KiB of the full one
-  (`Stream::short`) and grows out of the budget; it has all of it once the full
-  value is announced again. A tunnel's server reads each stream at once and
-  until its target stops, so with a full window of 1 MiB given back at the
-  first read the lowering held nothing: 1000 such uploads 915 MiB, now 354.
+- Under a lowered window a stream's own part of the full one is 64 KiB
+  (`Stream::short`). One that was open gets the rest back when it is read as
+  growth, out of the budget (`Loan::earn`); one opened since grows to it. Both
+  have the full window again once it is announced. A tunnel's server reads each
+  stream at once and until its target stops, so with a full window of 1 MiB
+  given back uncounted the lowering held nothing: 1000 such uploads 915 MiB.
 - While the window is lowered, DATA past a stream's window is taken up to what
   was lowered (`FlowControl::takes`): x/net takes a frame out of its window
   before it writes it, and may acknowledge the SETTINGS in between.

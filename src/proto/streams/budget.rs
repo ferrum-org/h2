@@ -621,6 +621,16 @@ impl Loan {
         self.resize(account, 0)
     }
 
+    pub(super) fn earn(&mut self, account: &Account, more: WindowSize) -> WindowSize {
+        self.speak();
+        self.earned = self.earned.saturating_add(more).min(account.max);
+        self.resize(account, 0)
+    }
+
+    pub(super) fn unearn(&mut self, less: WindowSize) {
+        self.earned = self.earned.saturating_sub(less);
+    }
+
     pub(super) fn close(&mut self, held: WindowSize) {
         self.speak();
         self.growth = 0;

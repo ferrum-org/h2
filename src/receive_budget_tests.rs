@@ -1617,6 +1617,42 @@ async fn a_frame_taken_from_a_window_before_it_was_lowered_is_let_in_and_no_more
     assert_eq!(raw.gone, Some(3));
 }
 
+#[tokio::test(start_paused = true)]
+async fn uploads_opened_at_once_get_their_windows_back_out_of_the_budget() {
+    const UPLOADS: usize = 200;
+    let (client, server) = link(ROUND_TRIP);
+    let budget = ReceiveBudget::new(32 * MIB);
+    let (accepted, mut streams) = mpsc::unbounded_channel::<Accepted>();
+    tokio::spawn(async move {
+        let mut connection = server::Builder::new()
+            .initial_window_size(MIB as u32)
+            .initial_connection_window_size(MIB as u32)
+            .receive_budget(&budget)
+            .handshake::<_, Bytes>(server)
+            .await
+            .unwrap();
+        connection.grow_receive_windows(MAX as u32);
+        connection.hold_new_streams_past(MAX as u32);
+        while let Some(Ok(stream)) = connection.accept().await {
+            let _ = accepted.send(stream);
+        }
+    });
+    let sender = dial(client, None).await;
+    let _responses = uploads(&sender, UPLOADS, 2 * MIB).await;
+    let mut stopped = Vec::new();
+    for _ in 0..UPLOADS {
+        let (request, respond) = next(&mut streams).await;
+        let mut body = request.into_body();
+        read(&mut body, 32 * KIB).await;
+        stopped.push((body, respond));
+    }
+    tokio::time::sleep(10 * SECOND).await;
+    let held: usize = (stopped.iter_mut())
+        .map(|(body, _)| body.flow_control().used_capacity())
+        .sum();
+    assert!(held < 32 * MIB + UPLOADS * 64 * KIB, "{held}");
+}
+
 async fn read_what_came(streams: &mut [Accepted]) {
     for (request, _) in streams {
         while let Ok(Some(data)) = tokio::time::timeout(SETTLED, request.body_mut().data()).await {

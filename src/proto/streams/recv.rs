@@ -1000,10 +1000,20 @@ impl Recv {
         self.unacknowledged = Some(u64::from(self.flow.window_size()) + UNACKNOWLEDGED);
     }
 
-    fn give_back(stream: &mut Stream) -> Result<(), proto::Error> {
-        let credit = std::mem::take(&mut stream.taken_back) as WindowSize;
+    fn give_back(
+        stream: &mut Stream,
+        account: Option<&Account>,
+        full: WindowSize,
+    ) -> Result<(), proto::Error> {
+        let mut credit = std::mem::take(&mut stream.taken_back);
+        let borrowed = full.saturating_sub(LOWERED_START);
+        if let Some(account) = account.filter(|_| borrowed > stream.short) {
+            stream.short = borrowed;
+            credit += i64::from(stream.loan.earn(account, borrowed)) - i64::from(borrowed);
+        }
+        stream.taken_back = credit.min(0);
         (stream.recv_flow)
-            .assign_capacity(credit)
+            .assign_capacity(credit.max(0) as WindowSize)
             .map_err(proto::Error::library_go_away)
     }
 
@@ -1157,7 +1167,11 @@ impl Recv {
                             stream.taken_back += i64::from(dec);
                         }
                         if held && stream.recv_task.is_some() {
-                            Self::give_back(&mut stream)?;
+                            let account = self.account.as_ref();
+                            Self::give_back(&mut stream, account, self.full_init_window_sz)?;
+                            if let Some(account) = account {
+                                stream.loan.ran_dry(account);
+                            }
                             self.pending_window_updates.push(&mut stream);
                         }
                         Ok::<_, proto::Error>(())
@@ -1181,7 +1195,9 @@ impl Recv {
                         if held {
                             stream.taken_back -= i64::from(inc);
                             if target == self.full_init_window_sz {
-                                stream.taken_back += i64::from(std::mem::take(&mut stream.short));
+                                let short = std::mem::take(&mut stream.short);
+                                stream.taken_back += i64::from(short);
+                                stream.loan.unearn(short);
                             }
                         }
                         Ok::<_, proto::Error>(())
@@ -1846,7 +1862,7 @@ impl Recv {
         task: &mut Option<Waker>,
     ) -> Poll<Option<Result<DataEvent, proto::Error>>> {
         if stream.taken_back > 0 && stream.state.is_recv_streaming() {
-            Self::give_back(stream)?;
+            Self::give_back(stream, self.account.as_ref(), self.full_init_window_sz)?;
             self.queue_window_update(stream, task);
         }
         match stream.pending_recv.pop_front(&mut self.buffer) {
