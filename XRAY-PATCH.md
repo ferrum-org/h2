@@ -776,6 +776,11 @@ does the same, so it must tell its probes apart and drop a lost one.
   so no other stream gets it and no SETTINGS change.
 - `with_stream_part`: another part than the quarter below, for a small budget (an
   iOS extension's 16 MiB: a half, else one download gets 4 MiB of window).
+- `with_windows_counted`: the same, and a connection's window is refilled only up
+  to its part of what is not held unread (what is free by the connections, 64 KiB at
+  the least). Without it seven connections of 2 MiB windows held 29 MiB of a
+  budget of 16. The rest is paid as DATA comes or is read.
+  Test: `connections_together_hold_no_more_unread_than_the_budget_with_windows_counted`.
 - One stream may grow by a quarter of the budget's free bytes, an eighth of the
   budget left out of them. A stream past its part, or whose window took over
   1 s to read, gives growth back: what is read goes to the budget instead of
