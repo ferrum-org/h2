@@ -703,8 +703,13 @@ impl Recv {
         }
     }
 
-    pub fn is_credit_withheld(&self) -> bool {
-        self.account.as_ref().is_some_and(Account::is_over)
+    pub fn may_run_out_of_credit(&self, store: &mut Store) -> bool {
+        if !self.account.as_ref().is_some_and(Account::is_over) {
+            return false;
+        }
+        let mut promised = u64::from(self.init_window_sz);
+        store.for_each(|stream| promised += u64::from(stream.recv_flow.window_size()));
+        promised > u64::from(self.flow.window_size())
     }
 
     fn count_unread(&mut self) {

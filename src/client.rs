@@ -602,10 +602,11 @@ impl<B> SendRequest<B>
 where
     B: Buf,
 {
-    /// XRAY PATCH (section 31): DATA for this connection is paid for only as it
-    /// is read, its budget being full: what nobody reads can stop a new stream.
-    pub fn is_credit_withheld(&self) -> bool {
-        self.inner.is_credit_withheld()
+    /// XRAY PATCH (section 31): the budget is full, so DATA for this connection
+    /// is paid for only as it is read, and its streams may be sent all that is
+    /// left of its window: if nobody reads them, a new stream gets nothing.
+    pub fn may_run_out_of_credit(&self) -> bool {
+        self.inner.may_run_out_of_credit()
     }
 
     /// Returns protocol-active streams, excluding retained closed reset entries.

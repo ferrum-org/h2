@@ -1109,17 +1109,19 @@ async fn a_connection_says_when_what_nobody_reads_stops_its_new_streams() {
         answering_sizes(&budget).await,
     );
     let mut paused = Vec::new();
-    for _ in 0..2 {
-        assert!(!stopped.is_credit_withheld());
-        paused.push(download(&stopped, 6 * MIB).await);
+    for _ in 0..4 {
+        assert!(!stopped.may_run_out_of_credit());
+        paused.push(download(&stopped, 12 * MIB).await);
         tokio::time::sleep(SECOND).await;
     }
-    assert!(stopped.is_credit_withheld() && !other.is_credit_withheld());
+    assert!(stopped.may_run_out_of_credit() && !other.may_run_out_of_credit());
     let mut new = download(&other, MIB).await;
     let whole = tokio::time::timeout(SECOND, is_whole(&mut new, MIB)).await;
     assert_eq!(whole, Ok(true));
-    assert!(is_whole(&mut paused[0], 6 * MIB).await);
-    assert!(!stopped.is_credit_withheld());
+    for body in &mut paused {
+        assert!(is_whole(body, 12 * MIB).await);
+    }
+    assert!(!stopped.may_run_out_of_credit());
 }
 
 #[tokio::test(start_paused = true)]

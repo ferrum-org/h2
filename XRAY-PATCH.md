@@ -817,9 +817,10 @@ does the same, so it must tell its probes apart and drop a lost one.
   was granted before still comes: a client holds at most the budget and a
   connection window for each connection, and a server, whose connection window
   is no bound, the windows its streams had grown to.
-- `client::SendRequest::is_credit_withheld()`: this connection is one of those.
-  Once the stopped have spent its window, a new stream gets no DATA until they
-  are read or reset; one on another connection gets it at once.
+- `client::SendRequest::may_run_out_of_credit()`: this connection is one of
+  those, and the windows of its streams and of one more are past what is left of
+  its own. Once streams nobody reads have spent it, a new one gets no DATA until
+  they are read or reset; one on another connection gets it at once.
 - What those windows promise past 1 MiB a stream is one more sum of the budget
   (`promised`), a silent stream's included: a stream takes up to a quarter of
   what is left of it (`Loan::most_growth`) and gives it back as its window
