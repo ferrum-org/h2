@@ -33,6 +33,8 @@ struct Line {
     waiters: Vec<Waiter>,
     beyond: Option<Beyond>,
     stopped_at: Option<Instant>,
+    failed_at: Option<Instant>,
+    failed_opened_at: Option<Instant>,
     timed_at: Option<Instant>,
 }
 
@@ -40,6 +42,7 @@ struct Line {
 struct Beyond {
     held: Weak<()>,
     since: Instant,
+    opened_at: Instant,
     active_at: Instant,
 }
 
@@ -49,6 +52,8 @@ struct Waiter {
     bytes: usize,
     needs: usize,
     is_read: bool,
+    is_proved: bool,
+    opened_at: Instant,
     active_at: Instant,
     beyond_at: Option<Instant>,
     room: Weak<Room>,
@@ -120,6 +125,7 @@ impl UnreadShare {
             line.beyond = Some(Beyond {
                 held: Arc::downgrade(&beyond),
                 since: Instant::now(),
+                opened_at: waiter.opened_at,
                 active_at: waiter.active_at,
             });
             held.beyond = Some(beyond);
@@ -134,24 +140,39 @@ impl UnreadShare {
 
     /// Who returned nothing for a whole step was stopped, and so were those
     /// last read before it. They wait longest, and in vain far past the share.
+    /// One that returned credit for its last step beyond goes on for a while
+    /// after a try of another failed.
     fn next_beyond(self: &Arc<Self>, line: &mut Line) -> Option<usize> {
-        let is_near = self.held() <= self.size + self.size / 4;
+        let is_near = self.held() <= self.size + self.size / 8;
         let stopped_at = line.stopped_at;
-        let is_stopped = |one: &Waiter| one.is_read && Some(one.active_at) <= stopped_at;
+        let is_stopped =
+            |one: &Waiter| one.is_read && !one.is_proved && Some(one.active_at) <= stopped_at;
+        let is_try = line.failed_at.is_none_or(|at| at.elapsed() >= 4 * STOPPED);
+        let failed_opened_at = line.failed_opened_at;
+        let is_in_vain = |one: &Waiter| {
+            let is_older = Some(one.opened_at) <= failed_opened_at;
+            !is_near && !one.is_proved && is_older && Some(one.active_at) <= stopped_at
+        };
         let waiters = line.waiters.iter().enumerate();
-        let (next, waiter) = waiters.min_by_key(|(_, one)| {
-            let beyond_at = one.beyond_at.filter(|_| is_near);
-            (is_stopped(one), beyond_at, Reverse(one.active_at))
-        })?;
+        let (next, waiter) =
+            waiters
+                .filter(|(_, one)| !is_in_vain(one))
+                .min_by_key(|(_, one)| {
+                    let beyond_at = one.beyond_at.filter(|_| is_near || one.is_proved);
+                    (
+                        is_stopped(one),
+                        one.is_proved == is_try,
+                        beyond_at,
+                        Reverse(one.active_at),
+                    )
+                })?;
         let Some(beyond) = &line.beyond else {
             return Some(next);
         };
         let is_out = beyond.held.strong_count() > 0;
         let is_behind = is_stopped(waiter) || is_out && waiter.active_at <= beyond.active_at;
-        if is_out && is_behind && !is_near {
-            return None;
-        }
         let wait = match self.held() > self.size {
+            true if is_out && waiter.is_proved => STOPPED,
             true if is_behind || is_out && !is_near => 4 * STOPPED,
             _ if is_out => STOPPED,
             _ => Duration::ZERO,
@@ -163,6 +184,8 @@ impl UnreadShare {
         }
         if is_out {
             line.stopped_at = stopped_at.max(Some(beyond.active_at));
+            line.failed_at = Some(Instant::now());
+            line.failed_opened_at = failed_opened_at.max(Some(beyond.opened_at));
         }
         Some(next)
     }
@@ -559,7 +582,8 @@ impl Unread {
         });
     }
 
-    /// How much of `window` the stream may use when it wants `wanted`.
+    /// How much of `window` the stream may use when it wants `wanted`. A client
+    /// has read half of a large step it returned no credit for, on average.
     pub(super) fn window(
         &mut self,
         reads: &mut Reads,
@@ -577,8 +601,9 @@ impl Unread {
         let bytes = self.bytes();
         let step = reads.step();
         let free = held.share.free_beside(held.bytes);
+        let read = if step > LEAST { step / 2 } else { 0 };
         let whole = match reads.step {
-            Some(step) => step / 2,
+            Some(step) => step - read,
             None => held.share.size / 2,
         };
         let is_more = wanted > 0 && bytes + wanted as usize > LEAST;
@@ -594,8 +619,8 @@ impl Unread {
         if bytes == 0 {
             reads.read.renew(&mut self.turn);
         }
-        let read = reads.read.held_beside(&self.turn);
-        let spare = (held.share.size / 2).saturating_sub(read);
+        let others = reads.read.held_beside(&self.turn);
+        let spare = (held.share.size / 2).saturating_sub(others);
         let spare = match reads.read.has(&self.turn) {
             true => spare.min(free.saturating_sub(2 * step)) * 2 / 3,
             false => 0,
@@ -608,10 +633,10 @@ impl Unread {
         let room = (limit as i64 - self.balance).clamp(0, i64::from(window)) as WindowSize;
         let bytes = (self.balance + i64::from(wanted.min(room))).max(0) as usize;
         let hold = match (&self.given, reads.step) {
-            (None, _) if is_more => bytes - bytes.min(step) / 2,
+            (None, _) if is_more => bytes - read.min(bytes / 2),
             (None, _) => bytes.saturating_sub(step),
             (Some(_), None) => bytes.max(whole),
-            (Some(_), Some(_)) => bytes.max(step) - whole,
+            (Some(_), Some(_)) => bytes.max(step) - read,
         };
         reads.read.set(&mut self.turn, hold);
         self.capped_at = (wanted > room).then(|| self.capped_at.unwrap_or(reads.ran_dry));
@@ -623,6 +648,8 @@ impl Unread {
                 bytes,
                 needs: whole.saturating_sub(hold),
                 is_read: self.credited_at.is_some(),
+                is_proved: self.beyond_at.is_some() && self.credited_at > self.beyond_at,
+                opened_at,
                 active_at: self.credited_at.unwrap_or(opened_at),
                 beyond_at: self.beyond_at,
                 room: Arc::downgrade(&reads.room),

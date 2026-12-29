@@ -1091,18 +1091,20 @@ there.
 - The step is learned from the credit itself: the least of the last eight that
   came within a second of the one before, or were a third of the window. A
   client that waits for a step never returns less, one that read much at once
-  returns more. Until the first of them half the window
-  is assumed, and again once its SETTINGS change it: grpc-go raises it as it
-  measures the path, and credits by the new one.
+  returns more. Until the first of them half the window is assumed, and again
+  once its SETTINGS change it: grpc-go raises it as it measures the path, and
+  credits by the new one.
 - A stream may have a whole step unread, or it would wait for credit that never
   comes, and growth past it. Growth is tried by doubling, and kept only while
   the client reads faster for it. All streams that are read share half of the
   client's share for it. A stream that returned nothing while another was read
   four times over what it holds was stopped, and gets no more than its step.
 - What does not fit waits for others to be read, 64 KiB each. So that a full
-  share never stops a download for good, one stream at a time goes beyond it; if
-  that one returns nothing for a second (four when a quarter over the share),
-  the next does.
+  share never stops a download for good, one stream at a time goes beyond it.
+  One that returned credit for that goes on; if one returns nothing for a
+  second, the next goes, and streams last read before it wait longest. Past an
+  eighth over the share only streams that returned credit or were opened since
+  go, so stopped ones cannot take more by turns.
 - The share is one client's on all its connections once its owner is known, and
   the connection's until then.
 - No frame is sent for it: a peer sees DATA come later, nothing else.

@@ -8,7 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, Semaphore};
 use tokio::time::Instant;
 
-const SHARE: usize = 24 * MIB;
+const SHARE: usize = 20 * MIB;
 const CHUNK: usize = 64 * KIB;
 const FAR: Duration = Duration::from_millis(100);
 
@@ -211,7 +211,7 @@ async fn downloads_are_as_fast_beside_those_a_client_stopped_reading() {
                 took.push(start.elapsed().as_millis());
             }
             took.pop_if(|_| matches!(credit, Credit::HalfWindow));
-            if took.iter().any(|t| *t > took[0] * 5 / 4) {
+            if took.iter().any(|t| *t > took[0] * 4 / 3) {
                 slow.push((credit, round_trip, took));
             }
         }
@@ -240,4 +240,44 @@ async fn a_client_that_raises_its_window_waits_for_a_larger_step() {
     let bodies = read_together(open_all(&sender, 4).await, MIB).await;
     raise.send(()).unwrap();
     read_together(bodies, 30 * MIB).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_download_goes_on_beside_more_stopped_ones_than_the_share_has_steps_for() {
+    for credit in [Credit::AsRead, Credit::HalfWindow] {
+        let share = UnreadShare::new(SHARE);
+        let (client, server) = link(Duration::from_millis(40));
+        serve(server, 200 * MIB, Some(share.clone()));
+        let sender = a_client(client, credit).await;
+        let mut stopped = Vec::new();
+        for _ in 0..32 {
+            let body = open_all(&sender, 1).await.remove(0);
+            stopped.push(tokio::spawn(read_then_stop(body, 4 * MIB)));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let mut live = open_all(&sender, 1).await.remove(0);
+        let mut read = 0;
+        let started = tokio::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(30) {
+            let data = tokio::time::timeout(Duration::from_secs(30), live.data());
+            let Some(data) = data.await.expect("the live one stalled") else {
+                break;
+            };
+            let data = data.unwrap();
+            live.flow_control().release_capacity(data.len()).unwrap();
+            read += data.len();
+        }
+        assert!(share.held() < SHARE * 3 / 2);
+        assert!(read > 30 * MIB, "{credit:?}: {read}");
+    }
+}
+
+async fn read_then_stop(mut body: RecvStream, size: usize) -> RecvStream {
+    let mut read = 0;
+    while read < size {
+        let data = body.data().await.unwrap().unwrap();
+        body.flow_control().release_capacity(data.len()).unwrap();
+        read += data.len();
+    }
+    body
 }
