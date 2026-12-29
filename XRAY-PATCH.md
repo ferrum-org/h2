@@ -1073,20 +1073,27 @@ there.
   with x/net, 6 MiB with Chromium's windows. A dozen stopped downloads ended a
   client that may have 50 MB (an iOS network extension).
 - What a stream has unread is what was sent less what its WINDOW_UPDATEs gave
-  back. A stream's WINDOW_UPDATE means read for every client looked at; the
-  connection's means read for some and received for others, so it is not used.
+  back, and may be below nothing: grpc-go gives credit for a large message at
+  once and none as it is read, Firefox opens each stream 12 MiB wide.
 
   | client | stream credit | connection credit |
   |---|---|---|
-  | x/net | as read, from 4 KiB | as read, from 4 KiB |
+  | x/net (Xray-core to 26.11, sing-box, mihomo) | as read, from 4 KiB | as read, from 4 KiB |
   | Chromium, Xray-core 26.12 | as read, by half the window | on arrival, by half |
-  | Firefox | as read, small steps | on arrival |
   | grpc-go | as read, by a quarter | on arrival, by a quarter |
+  | Firefox | on arrival, by 4 MiB | on arrival, by 4 MiB |
+  | h2, ferrum's client | as read, by half the window or from 4 KiB | the same |
+
+  The connection's credit means read for some and received for others, so it is
+  not used. A client that credits on arrival has nothing unread to this rule and
+  is held by its window alone.
 
 - The step is learned from the credit itself: the least of the last eight that
   came within a second of the one before, or were a third of the window. A
   client that waits for a step never returns less, one that read much at once
-  returns more. Until the first of them half the window is assumed.
+  returns more. Until the first of them half the window
+  is assumed, and again once its SETTINGS change it: grpc-go raises it as it
+  measures the path, and credits by the new one.
 - A stream may have a whole step unread, or it would wait for credit that never
   comes, and growth past it. Growth is tried by doubling, and kept only while
   the client reads faster for it. All streams that are read share half of the
