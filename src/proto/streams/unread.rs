@@ -382,6 +382,7 @@ impl Reads {
 
     /// A client that waits for a step before it returns credit never returns
     /// less, but may return more: a reader that fell behind reads much at once.
+    /// Chromium also gives credit every 5 s for less than its step.
     fn learn_step(&mut self, bytes: WindowSize) {
         if self.recent.len() == RECENT {
             self.recent.pop_front();
@@ -389,7 +390,7 @@ impl Reads {
         self.recent.push_back(bytes);
         let least = self.recent.iter().min().map_or(0, |least| *least as usize);
         let (old, new) = (self.step(), least.max(LEAST));
-        if self.step.is_none() || new.abs_diff(old) > old / 4 {
+        if self.step.is_none() || new > old || new < old / 4 * 3 {
             self.step = Some(new);
             self.is_step_new = true;
         }
@@ -498,8 +499,12 @@ impl Unread {
         let before = self.credited_at.replace(now);
         let is_soon = before.is_some_and(|at| now - at < READ_WITHIN);
         let is_since = self.before_window < 0;
-        if is_since && read == bytes as usize && (is_soon || bytes >= reads.initial / 3) {
-            reads.learn_step(bytes);
+        if is_since && read == bytes as usize {
+            if is_soon {
+                reads.learn_step(bytes);
+            } else if bytes >= reads.initial / 3 {
+                reads.learn_step(bytes.max(reads.initial / 2));
+            }
         }
         self.is_starved |= self.capped_at.is_some_and(|at| at != reads.ran_dry);
         self.capped_at = None;

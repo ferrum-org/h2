@@ -281,3 +281,60 @@ async fn read_then_stop(mut body: RecvStream, size: usize) -> RecvStream {
     }
     body
 }
+
+/// Chromium gives credit for half its window, and every 5 s for what was read.
+#[tokio::test(start_paused = true)]
+async fn credit_a_client_gives_by_the_clock_is_no_step() {
+    goes_on_as(crate::BrowserCredit::Chrome, 6 * MIB, 0).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn credit_a_client_gives_on_arrival_leaves_nothing_unread() {
+    goes_on_as(crate::BrowserCredit::Firefox, 128 * KIB, 12 * MIB).await;
+}
+
+async fn goes_on_as(credit: crate::BrowserCredit, window: usize, boost: usize) {
+    let (client, server) = link(Duration::from_millis(40));
+    tokio::spawn(async move {
+        let mut builder = server::Builder::new();
+        builder.hold_unread(SHARE);
+        let mut connection = builder.handshake::<_, Bytes>(server).await.unwrap();
+        while let Some(Ok((_, mut respond))) = connection.accept().await {
+            let mut send = (respond.send_response(http::Response::new(()), false)).unwrap();
+            tokio::spawn(async move {
+                let start = Instant::now();
+                while send.send_data(vec![0; CHUNK].into(), false).is_ok() {
+                    let is_slow = start.elapsed() < Duration::from_secs(6);
+                    let pause = if is_slow { 140 } else { 70 };
+                    tokio::time::sleep(Duration::from_millis(pause)).await;
+                }
+            });
+        }
+    });
+    let browser = crate::BrowserReceive {
+        credit,
+        stream_boost: boost as u32,
+        header_list: None,
+    };
+    let mut builder = crate::with_browser_receive(browser, client::Builder::new);
+    builder.initial_window_size(window as u32);
+    builder.initial_connection_window_size(1 << 30);
+    let handshake = builder.handshake::<_, Bytes>(client);
+    let (sender, connection) = handshake.await.unwrap();
+    tokio::spawn(connection);
+    let bodies = open_all(&sender, 4).await;
+    let reads = bodies.into_iter().map(|mut body| {
+        tokio::spawn(async move {
+            let mut longest = Duration::ZERO;
+            for _ in 0..32 * MIB / CHUNK {
+                let start = Instant::now();
+                read(&mut body, CHUNK).await;
+                longest = longest.max(start.elapsed());
+            }
+            longest
+        })
+    });
+    for read in reads.collect::<Vec<_>>() {
+        assert!(read.await.unwrap() < Duration::from_millis(500));
+    }
+}

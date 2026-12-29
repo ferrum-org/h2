@@ -1079,7 +1079,7 @@ there.
   | client | stream credit | connection credit |
   |---|---|---|
   | x/net (Xray-core to 26.11, sing-box, mihomo) | as read, from 4 KiB | as read, from 4 KiB |
-  | Chromium, Xray-core 26.12 | as read, by half the window | on arrival, by half |
+  | Chromium, Xray-core 26.12 | as read, by half the window or after 5 s | on arrival, by half |
   | grpc-go | as read, by a quarter | on arrival, by a quarter |
   | Firefox | on arrival, by 4 MiB | on arrival, by 4 MiB |
   | h2, ferrum's client | as read, by half the window or from 4 KiB | the same |
@@ -1089,7 +1089,8 @@ there.
   is held by its window alone.
 
 - The step is learned from the credit itself: the least of the last eight that
-  came within a second of the one before, or were a third of the window. A
+  came within a second of the one before. One that came later may be given by
+  the clock, and says no more than half the window, if it is a third of it. A
   client that waits for a step never returns less, one that read much at once
   returns more. Until the first of them half the window is assumed, and again
   once its SETTINGS change it: grpc-go raises it as it measures the path, and
