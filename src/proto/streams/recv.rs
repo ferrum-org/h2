@@ -703,6 +703,10 @@ impl Recv {
         }
     }
 
+    pub fn is_credit_withheld(&self) -> bool {
+        self.account.as_ref().is_some_and(Account::is_over)
+    }
+
     fn count_unread(&mut self) {
         if let Some(account) = &mut self.account {
             account.count_unread(self.unread);

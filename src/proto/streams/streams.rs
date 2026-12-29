@@ -513,6 +513,10 @@ where
         me.counts.max_send_streams()
     }
 
+    pub fn is_credit_withheld(&self) -> bool {
+        self.inner.lock().unwrap().actions.recv.is_credit_withheld()
+    }
+
     pub fn current_max_recv_streams(&self) -> usize {
         let me = self.inner.lock().unwrap();
         me.counts.max_recv_streams()

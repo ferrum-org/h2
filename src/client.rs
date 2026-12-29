@@ -602,6 +602,12 @@ impl<B> SendRequest<B>
 where
     B: Buf,
 {
+    /// XRAY PATCH (section 31): DATA for this connection is paid for only as it
+    /// is read, its budget being full: what nobody reads can stop a new stream.
+    pub fn is_credit_withheld(&self) -> bool {
+        self.inner.is_credit_withheld()
+    }
+
     /// Returns protocol-active streams, excluding retained closed reset entries.
     pub fn num_protocol_active_streams(&self) -> usize {
         self.inner.as_dyn().num_protocol_active_streams()
