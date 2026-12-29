@@ -847,6 +847,12 @@ does the same, so it must tell its probes apart and drop a lost one.
   the socket of a site, whose window may stay at 0 for 90 s though the site
   reads 3 KB/s: at 30 s up to 49 of 1000 such uploads were reset, so a server
   waits 120 s.
+- `client::ResponseFuture::set_taker(taken)`: how many bytes the application the
+  response is for has taken. The buffer of its socket holds megabytes, so a
+  relay may leave the stream of an application that reads 20 KB/s unread for
+  over a minute. From half the budget spent on the task asks every such stream
+  each 15 s, and the time counts from when the answer last changed. Asked from
+  half on, not when the budget is full, so what was forgotten before goes at once.
 - When all are read and the budget is full, a new stream waits for what the
   others read: 100 downloads at 50 KB/s, each with 6 MiB granted, kept one for
   34 to 40 s. Credit belongs to the connection, so it cannot be kept for one.

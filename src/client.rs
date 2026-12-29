@@ -1620,6 +1620,13 @@ impl ResponseFuture {
         crate::StreamId::from_internal(self.inner.stream_id())
     }
 
+    /// XRAY PATCH (section 31): how many bytes the one the response is for has
+    /// taken so far. A full receive budget counts the time since that last
+    /// grew, not since the response was last read.
+    pub fn set_taker(&mut self, taken: impl Fn() -> u64 + Send + Sync + 'static) {
+        self.inner.set_taker(Box::new(taken));
+    }
+
     /// Polls for informational responses (1xx status codes).
     ///
     /// This method should be called before polling the main response future

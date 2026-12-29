@@ -1,4 +1,4 @@
-use super::budget::{Account, Pace, Unread};
+use super::budget::{Account, Pace, Taker, Unread};
 use super::supply::Supply;
 use super::*;
 use crate::codec::UserError;
@@ -995,6 +995,15 @@ impl Recv {
         Some(Unread { since, held })
     }
 
+    pub fn ask_taker(&self, stream: &mut Stream, now: u64) {
+        if self.unread(stream).is_none() {
+            return;
+        }
+        if stream.taker.as_mut().is_some_and(Taker::has_taken) {
+            stream.unread_since = Some(now);
+        }
+    }
+
     fn lowered_window(&self) -> WindowSize {
         LOWERED_WINDOW.min(self.full_init_window_sz)
     }
@@ -1341,8 +1350,10 @@ impl Recv {
                 let held = stream.in_flight_recv_data;
                 stream.loan.receive(account, held);
                 account.count_unread(self.unread);
-                if account.is_over() {
+                if account.is_half_spent() {
                     account.watch();
+                }
+                if account.is_over() {
                     sz
                 } else {
                     0

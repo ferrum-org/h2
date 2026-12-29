@@ -21,6 +21,7 @@ const NOT_FOR_GROWTH: usize = 8;
 const SHARE: usize = 256 << 10;
 const COUNTED_EVERY: usize = 64 << 10;
 const UNREAD_FOR: Duration = Duration::from_secs(30);
+const TAKERS_ASKED_EVERY: Duration = Duration::from_secs(15);
 
 #[derive(Debug)]
 struct Pool {
@@ -104,6 +105,28 @@ impl Unread {
     }
 }
 
+pub(super) struct Taker {
+    taken: Box<dyn Fn() -> u64 + std::marker::Send + Sync>,
+    seen: Option<u64>,
+}
+
+impl Taker {
+    pub(super) fn new(taken: Box<dyn Fn() -> u64 + std::marker::Send + Sync>) -> Self {
+        Taker { taken, seen: None }
+    }
+
+    pub(super) fn has_taken(&mut self) -> bool {
+        let taken = (self.taken)();
+        self.seen.replace(taken) != Some(taken)
+    }
+}
+
+impl std::fmt::Debug for Taker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Taker").field(&self.seen).finish()
+    }
+}
+
 struct Watch<'a>(&'a ReceiveBudget);
 
 impl Watch<'_> {
@@ -112,13 +135,20 @@ impl Watch<'_> {
         loop {
             let mut room = std::pin::pin!(budget.no_longer_full.notified());
             room.as_mut().enable();
-            if !budget.unread.is_full() {
-                return budget.pay_connections();
-            }
-            match budget.cancel_longest_unread() {
+            budget.ask_takers();
+            let wait = if budget.unread.is_full() {
+                budget.cancel_longest_unread()
+            } else {
+                budget.pay_connections();
+                if !budget.unread.is_half_spent() {
+                    return;
+                }
+                Some(TAKERS_ASKED_EVERY)
+            };
+            match wait {
                 None => tokio::task::yield_now().await,
                 Some(wait) => {
-                    let _ = tokio::time::timeout(wait, room).await;
+                    let _ = tokio::time::timeout(wait.min(TAKERS_ASKED_EVERY), room).await;
                 }
             }
         }
@@ -198,7 +228,7 @@ impl ReceiveBudget {
         let budget = self.clone();
         tokio::spawn(async move {
             Watch(&budget).until_there_is_room().await;
-            while budget.unread.is_full() && !budget.watched.swap(true, SeqCst) {
+            while budget.unread.is_half_spent() && !budget.watched.swap(true, SeqCst) {
                 Watch(&budget).until_there_is_room().await;
             }
         });
@@ -213,6 +243,15 @@ impl ReceiveBudget {
         for connection in self.connections() {
             if let Ok(mut connection) = connection.lock() {
                 connection.pay_connection();
+            }
+        }
+    }
+
+    fn ask_takers(&self) {
+        let now = self.second();
+        for connection in self.connections() {
+            if let Ok(mut connection) = connection.lock() {
+                connection.ask_takers(now);
             }
         }
     }

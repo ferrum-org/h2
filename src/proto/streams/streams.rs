@@ -1,4 +1,4 @@
-use super::budget::Turn;
+use super::budget::{Taker, Turn};
 use super::recv::RecvHeaderBlockError;
 use super::store::{self, Entry, Resolve, Store};
 use super::{
@@ -623,6 +623,11 @@ impl Inner {
             send.forget_reset_by_peer(&mut self.store, &mut self.counts);
         }
         self.counts.is_unsent_behind()
+    }
+
+    pub(super) fn ask_takers(&mut self, now: u64) {
+        let recv = &self.actions.recv;
+        (self.store.stored()).for_each(|stream| recv.ask_taker(stream, now));
     }
 
     pub(super) fn first_unread(&mut self, now: u64, unread_seconds: u64) -> Option<Turn> {
@@ -1739,6 +1744,11 @@ impl OpaqueStreamRef {
             key: stream.key(),
         }
     }
+    pub fn set_taker(&mut self, taken: Box<dyn Fn() -> u64 + std::marker::Send + Sync>) {
+        let mut me = self.inner.lock().unwrap();
+        me.store.resolve(self.key).taker = Some(Taker::new(taken));
+    }
+
     /// Called by a client to check for a received response.
     pub fn poll_response(&mut self, cx: &Context) -> Poll<Result<Response<()>, proto::Error>> {
         let mut me = self.inner.lock().unwrap();

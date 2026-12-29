@@ -138,6 +138,10 @@ impl Store {
         }
     }
 
+    pub fn stored(&mut self) -> impl Iterator<Item = &mut Stream> {
+        self.slab.iter_mut().map(|(_, stream)| stream)
+    }
+
     pub fn find_first<T: Ord>(
         &mut self,
         order: impl Fn(&Stream) -> Option<T>,

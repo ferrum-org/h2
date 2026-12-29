@@ -7,6 +7,7 @@ use crate::{
 };
 
 use bytes::Bytes;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -1157,6 +1158,29 @@ async fn a_budget_told_to_wait_120_s_cancels_nothing_sooner() {
         tokio::time::sleep(unread_for * SECOND).await;
         assert_eq!(is_whole(&mut paused, 5 * MIB).await, whole, "{unread_for}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_download_is_forgotten_once_its_taker_takes_nothing() {
+    let budget = ReceiveBudget::with_unread_for(4 * MIB, 120 * SECOND);
+    let way = answering_sizes(&budget).await;
+    let taken = Arc::new(AtomicU64::new(0));
+    let mut sender = way.clone().ready().await.unwrap();
+    let request = http::Request::get(format!("https://localhost/{}", 5 * MIB));
+    let request = request.body(()).unwrap();
+    let (mut response, _) = sender.send_request(request, true).unwrap();
+    let seen = taken.clone();
+    response.set_taker(move || seen.load(Ordering::SeqCst));
+    let mut body = response.await.unwrap().into_body();
+    for _ in 0..5 {
+        tokio::time::sleep(100 * SECOND).await;
+        taken.fetch_add(1, Ordering::SeqCst);
+    }
+    assert!(body.flow_control().used_capacity() > 0);
+    tokio::time::sleep(118 * SECOND).await;
+    assert!(body.flow_control().used_capacity() > 0);
+    tokio::time::sleep(20 * SECOND).await;
+    assert!(!is_whole(&mut body, 5 * MIB).await);
 }
 
 #[tokio::test(start_paused = true)]
