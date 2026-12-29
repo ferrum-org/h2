@@ -2338,3 +2338,38 @@ async fn waves_of_uploads_that_freeze_cost_none_of_them_its_stream() {
         assert!(std::future::Future::poll(std::pin::Pin::new(response), &mut cx).is_pending());
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn connections_together_hold_no_more_unread_than_the_budget_with_windows_counted() {
+    let budget = ReceiveBudget::with_windows_counted(16 * MIB, 30 * SECOND, 2);
+    let (mut ways, mut stopped) = (Vec::new(), Vec::new());
+    for _ in 0..7 {
+        let (client, server) = link(ROUND_TRIP);
+        answer_sizes(server);
+        let mut builder = client::Builder::new();
+        builder
+            .initial_window_size(MIB as u32)
+            .initial_connection_window_size(2 * MIB as u32)
+            .receive_budget(&budget);
+        let (sender, connection) = builder.handshake::<_, Bytes>(client).await.unwrap();
+        tokio::spawn(connection);
+        ways.push(sender);
+    }
+    for _ in 0..4 {
+        for way in &ways {
+            stopped.push(download(way, 6 * MIB).await);
+        }
+    }
+    let mut most = 0;
+    for _ in 0..200 {
+        tokio::time::sleep(SECOND / 10).await;
+        most = most.max(budget.unread());
+    }
+    assert!((15 * MIB..20 * MIB).contains(&most), "{most}");
+    stopped.truncate(12);
+    for way in &ways {
+        let mut live = download(way, 8 * MIB).await;
+        let whole = tokio::time::timeout(5 * SECOND, is_whole(&mut live, 8 * MIB)).await;
+        assert_eq!(whole, Ok(true));
+    }
+}

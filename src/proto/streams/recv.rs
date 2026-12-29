@@ -686,10 +686,22 @@ impl Recv {
     }
 
     pub fn pay_connection(&mut self, task: &mut Option<Waker>) {
-        if self.account.is_some() && self.in_flight_data > 0 {
-            self.release_connection_capacity(self.in_flight_data, task);
+        let due = self.due_to_connection(self.in_flight_data);
+        if due > 0 {
+            self.release_connection_capacity(due, task);
         }
         self.wake_to_announce(task);
+    }
+
+    fn due_to_connection(&self, usual: WindowSize) -> WindowSize {
+        let Some(account) = &self.account else {
+            return 0;
+        };
+        let Some(within) = account.window_within_part() else {
+            return usual;
+        };
+        let window = self.flow.available().as_size();
+        within.saturating_sub(window).min(self.in_flight_data)
     }
 
     fn pay_for(&mut self, read: WindowSize, stream: &mut Stream, task: &mut Option<Waker>) {
@@ -1291,7 +1303,7 @@ impl Recv {
         stream.in_flight_recv_data += sz;
         self.unread += sz as u64;
         self.note_initial_window();
-        let owed = match &mut self.account {
+        let paid = match &mut self.account {
             Some(account) => {
                 stream.loan.arrived(account);
                 let held = stream.in_flight_recv_data;
@@ -1299,20 +1311,20 @@ impl Recv {
                 account.count_unread(self.unread);
                 if account.is_over() {
                     account.watch();
-                    sz
-                } else {
                     0
+                } else {
+                    self.due_to_connection(sz)
                 }
             }
-            None if self.connection_window_on_receive => 0,
-            None => sz,
+            None if self.connection_window_on_receive => sz,
+            None => 0,
         };
-        if owed < sz {
-            self.release_connection_capacity(sz - owed, &mut None);
+        if paid > 0 {
+            self.release_connection_capacity(paid, &mut None);
         }
         if self.account.is_none() {
-            stream.conn_owed += owed;
-        } else if owed > 0 {
+            stream.conn_owed += sz - paid;
+        } else if paid < sz {
             self.check_short();
         }
         stream.settle();

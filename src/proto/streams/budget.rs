@@ -20,6 +20,7 @@ const STREAM_PART: usize = 4;
 const NOT_FOR_GROWTH: usize = 8;
 const SHARE: usize = 256 << 10;
 const COUNTED_EVERY: usize = 64 << 10;
+const LEAST_WINDOW: usize = 64 << 10;
 const UNREAD_FOR: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
@@ -69,6 +70,7 @@ impl Pool {
 #[derive(Debug)]
 pub struct ReceiveBudget {
     stream_part: usize,
+    counts_windows: bool,
     pool: Pool,
     unread: Pool,
     promised: Pool,
@@ -152,8 +154,27 @@ impl ReceiveBudget {
     /// The same, and a stream may take one part of `stream_part` of what is left, not
     /// a quarter: a small budget has few streams that need more than the others.
     pub fn with_stream_part(size: usize, unread_for: Duration, stream_part: usize) -> Arc<Self> {
+        Self::build(size, unread_for, stream_part, false)
+    }
+
+    /// The same, and a connection's window is kept within its part of what is left.
+    pub fn with_windows_counted(
+        size: usize,
+        unread_for: Duration,
+        stream_part: usize,
+    ) -> Arc<Self> {
+        Self::build(size, unread_for, stream_part, true)
+    }
+
+    fn build(
+        size: usize,
+        unread_for: Duration,
+        stream_part: usize,
+        counts_windows: bool,
+    ) -> Arc<Self> {
         Arc::new(ReceiveBudget {
             stream_part,
+            counts_windows,
             pool: Pool::new(size),
             unread: Pool::new(size),
             promised: Pool::new(size),
@@ -469,6 +490,15 @@ impl Account {
             return;
         }
         self.unread = unread;
+    }
+
+    pub(super) fn window_within_part(&self) -> Option<WindowSize> {
+        if !self.budget.counts_windows {
+            return None;
+        }
+        let connections = self.budget.holders.lock().unwrap().len().max(1);
+        let part = self.budget.unread.free() / connections;
+        Some(part.max(LEAST_WINDOW) as WindowSize)
     }
 
     pub(super) fn is_half_spent(&self) -> bool {
