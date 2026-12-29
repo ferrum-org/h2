@@ -205,6 +205,10 @@ where
         self.inner.streams.stalled_past(unread);
     }
 
+    pub(crate) fn lend_lowered_windows(&self) {
+        self.inner.streams.lend_lowered_windows();
+    }
+
     pub(crate) fn connection_window_update_sent(&mut self, incr: WindowSize) -> Result<(), Reason> {
         self.inner.streams.connection_window_update_sent(incr)
     }

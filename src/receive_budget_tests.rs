@@ -1570,6 +1570,7 @@ async fn posts_to_a_site_that_stopped_send_nothing_once_the_budget_is_spent() {
 fn listen_holding(
     io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     held: usize,
+    lends: bool,
 ) -> mpsc::UnboundedReceiver<Accepted> {
     let (accepted, streams) = mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -1583,6 +1584,9 @@ fn listen_holding(
             .unwrap();
         connection.grow_receive_windows(MAX as u32);
         connection.hold_new_streams_past(held as u32);
+        if lends {
+            connection.lend_lowered_windows();
+        }
         while let Some(Ok(stream)) = connection.accept().await {
             let _ = accepted.send(stream);
         }
@@ -1593,7 +1597,7 @@ fn listen_holding(
 #[tokio::test(start_paused = true)]
 async fn a_frame_taken_from_a_window_before_it_was_lowered_is_let_in_and_no_more() {
     let (client, server) = tokio::io::duplex(4 * MIB);
-    let _streams = listen_holding(server, 4 * MIB);
+    let _streams = listen_holding(server, 4 * MIB, false);
     let mut raw = Raw::dial(client).await;
     raw.hear(SETTLED).await;
     raw.frame(4, 1, 0, &[]).await;
@@ -1633,6 +1637,7 @@ async fn uploads_opened_at_once_get_their_windows_back_out_of_the_budget() {
             .unwrap();
         connection.grow_receive_windows(MAX as u32);
         connection.hold_new_streams_past(MAX as u32);
+        connection.lend_lowered_windows();
         while let Some(Ok(stream)) = connection.accept().await {
             let _ = accepted.send(stream);
         }
@@ -1669,7 +1674,7 @@ async fn read_what_came(streams: &mut [Accepted]) {
 #[tokio::test(start_paused = true)]
 async fn a_stream_opened_under_a_lowered_window_starts_small_and_has_all_of_it_later() {
     let (client, server) = tokio::io::duplex(4 * MIB);
-    let mut streams = listen_holding(server, 4 * MIB);
+    let mut streams = listen_holding(server, 4 * MIB, true);
     let mut raw = Raw::dial(client).await;
     raw.hear(SETTLED).await;
     raw.frame(4, 1, 0, &[]).await;
@@ -1708,7 +1713,7 @@ async fn a_stream_opened_under_a_lowered_window_starts_small_and_has_all_of_it_l
 async fn an_upload_that_is_read_keeps_its_window_through_a_lowering_and_no_more_after() {
     const FULL: i64 = MIB as i64;
     let (client, server) = tokio::io::duplex(4 * MIB);
-    let mut streams = listen_holding(server, 4 * MIB);
+    let mut streams = listen_holding(server, 4 * MIB, false);
     let mut raw = Raw::dial(client).await;
     raw.hear(SETTLED).await;
     raw.frame(4, 1, 0, &[]).await;
@@ -1750,7 +1755,7 @@ async fn an_upload_that_is_read_keeps_its_window_through_a_lowering_and_no_more_
 async fn a_client_that_never_acknowledges_settings_is_sent_away() {
     for acknowledges_the_first in [true, false] {
         let (client, server) = tokio::io::duplex(4 * MIB);
-        let _streams = listen_holding(server, 4 * MIB);
+        let _streams = listen_holding(server, 4 * MIB, false);
         let mut raw = Raw::dial(client).await;
         raw.hear(SETTLED).await;
         if acknowledges_the_first {
@@ -1809,6 +1814,9 @@ async fn no_frames_a_client_sends_while_windows_are_lowered_panic() {
                     .await?;
                 connection.grow_receive_windows(MAX as u32);
                 connection.hold_new_streams_past(2 * MIB as u32);
+                if game % 2 == 0 {
+                    connection.lend_lowered_windows();
+                }
                 let mut kept = Vec::new();
                 while let Some(stream) = connection.accept().await {
                     let (request, respond) = stream?;
@@ -2281,7 +2289,7 @@ impl tokio::io::AsyncWrite for Hooked {
 async fn lowered(hook: &Hook) -> (Raw, Vec<Accepted>) {
     let (client, io) = tokio::io::duplex(4 * MIB);
     let hook = hook.clone();
-    let mut streams = listen_holding(Hooked { io, hook }, 4 * MIB);
+    let mut streams = listen_holding(Hooked { io, hook }, 4 * MIB, false);
     let mut raw = Raw::dial(client).await;
     raw.hear(SETTLED).await;
     raw.frame(4, 1, 0, &[]).await;

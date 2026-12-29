@@ -203,6 +203,11 @@ where
         me.actions.recv.stalled_past(unread);
     }
 
+    pub fn lend_lowered_windows(&self) {
+        let mut me = self.inner.lock().unwrap();
+        me.actions.recv.lend_lowered_windows();
+    }
+
     pub fn due(&self) -> Arc<Due> {
         self.inner.lock().unwrap().actions.recv.due.clone()
     }

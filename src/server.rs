@@ -544,6 +544,13 @@ where
         self.connection.hold_new_streams_past(unread);
     }
 
+    /// XRAY PATCH (section 31): from now on, while `hold_new_streams_past` has
+    /// `INITIAL_WINDOW_SIZE` lowered, 64 KiB of a stream's window are its own
+    /// and the rest comes out of the receive budget as the stream is read.
+    pub fn lend_lowered_windows(&mut self) {
+        self.connection.lend_lowered_windows();
+    }
+
     /// Set a new `INITIAL_WINDOW_SIZE` setting (in octets) for stream-level
     /// flow control for received data.
     ///

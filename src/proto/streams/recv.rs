@@ -22,8 +22,8 @@ const UNACKNOWLEDGED: u64 = 1 << 20;
 /// XRAY PATCH (section 31): the INITIAL_WINDOW_SIZE of a connection that holds
 /// too much unread: a new tunnel's first request fits.
 const LOWERED_WINDOW: WindowSize = 16 << 10;
-/// What a stream opened under it starts with once it is read.
-const LOWERED_START: WindowSize = 64 << 10;
+/// A stream's own part of the full one, where the rest is lent.
+const LENT_PAST: WindowSize = 64 << 10;
 
 #[derive(Debug, Default)]
 pub(crate) struct Due {
@@ -63,6 +63,7 @@ pub(super) struct Recv {
     full_init_window_sz: WindowSize,
 
     stalled_past: WindowSize,
+    lent_past: WindowSize,
 
     unacknowledged: Option<u64>,
 
@@ -226,6 +227,7 @@ impl Recv {
             init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             full_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             stalled_past: 0,
+            lent_past: WindowSize::MAX,
             unacknowledged: Some(u64::from(DEFAULT_INITIAL_WINDOW_SIZE) + UNACKNOWLEDGED),
             flow,
             in_flight_data: 0 as WindowSize,
@@ -314,7 +316,7 @@ impl Recv {
         // as initial. Only account for the stream once.
         if is_initial {
             if self.init_window_sz < self.full_init_window_sz {
-                let start = LOWERED_START.min(self.full_init_window_sz);
+                let start = self.lent_past.min(self.full_init_window_sz);
                 stream.taken_back = i64::from(start - self.init_window_sz);
                 stream.short = self.full_init_window_sz - start;
             }
@@ -934,6 +936,14 @@ impl Recv {
         self.full_init_window_sz - stream.short + stream.loan.earned()
     }
 
+    pub fn lend_lowered_windows(&mut self) {
+        self.lent_past = LENT_PAST;
+    }
+
+    fn lent(&self) -> WindowSize {
+        self.full_init_window_sz.saturating_sub(self.lent_past)
+    }
+
     pub fn stalled_past(&mut self, unread: WindowSize) {
         self.stalled_past = unread;
         self.due.initial_window.store(true, Relaxed);
@@ -1003,13 +1013,12 @@ impl Recv {
     fn give_back(
         stream: &mut Stream,
         account: Option<&Account>,
-        full: WindowSize,
+        lent: WindowSize,
     ) -> Result<(), proto::Error> {
         let mut credit = std::mem::take(&mut stream.taken_back);
-        let borrowed = full.saturating_sub(LOWERED_START);
-        if let Some(account) = account.filter(|_| borrowed > stream.short) {
-            stream.short = borrowed;
-            credit += i64::from(stream.loan.earn(account, borrowed)) - i64::from(borrowed);
+        if let Some(account) = account.filter(|_| lent > stream.short) {
+            stream.short = lent;
+            credit += i64::from(stream.loan.earn(account, lent)) - i64::from(lent);
         }
         stream.taken_back = credit.min(0);
         (stream.recv_flow)
@@ -1156,6 +1165,7 @@ impl Recv {
                 Ordering::Less => {
                     // We must decrease the (local) window on every open stream.
                     let dec = old_sz - target;
+                    let lent = self.lent();
                     tracing::trace!("decrementing all windows; dec={}", dec);
 
                     store.try_for_each(|mut stream| {
@@ -1168,7 +1178,7 @@ impl Recv {
                         }
                         if held && stream.recv_task.is_some() {
                             let account = self.account.as_ref();
-                            Self::give_back(&mut stream, account, self.full_init_window_sz)?;
+                            Self::give_back(&mut stream, account, lent)?;
                             if let Some(account) = account {
                                 stream.loan.ran_dry(account);
                             }
@@ -1862,7 +1872,7 @@ impl Recv {
         task: &mut Option<Waker>,
     ) -> Poll<Option<Result<DataEvent, proto::Error>>> {
         if stream.taken_back > 0 && stream.state.is_recv_streaming() {
-            Self::give_back(stream, self.account.as_ref(), self.full_init_window_sz)?;
+            Self::give_back(stream, self.account.as_ref(), self.lent())?;
             self.queue_window_update(stream, task);
         }
         match stream.pending_recv.pop_front(&mut self.buffer) {
