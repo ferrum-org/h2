@@ -1439,6 +1439,7 @@ struct Raw {
     window: i64,
     lowered: bool,
     initial: i64,
+    watched: u32,
     first: i64,
     settings: usize,
     gone: Option<u32>,
@@ -1453,6 +1454,7 @@ impl Raw {
             window: 65_535,
             lowered: false,
             initial: 0,
+            watched: 1,
             first: 0,
             settings: 0,
             gone: None,
@@ -1482,7 +1484,11 @@ impl Raw {
 
     async fn data(&mut self, stream: u32, len: usize) {
         self.window -= len as i64;
-        self.first -= if stream == 1 { len as i64 } else { 0 };
+        self.first -= if stream == self.watched {
+            len as i64
+        } else {
+            0
+        };
         self.frame(0, 0, stream, &vec![0; len]).await;
     }
 
@@ -1510,7 +1516,7 @@ impl Raw {
                 3 => self.gone = Some(word(0)),
                 7 => self.away = Some(word(4)),
                 8 if head[5..] == [0; 4] => self.window += i64::from(word(0)),
-                8 if head[5..] == [0, 0, 0, 1] => self.first += i64::from(word(0)),
+                8 if head[5..] == self.watched.to_be_bytes() => self.first += i64::from(word(0)),
                 _ => {}
             }
         }
@@ -1611,6 +1617,57 @@ async fn a_frame_taken_from_a_window_before_it_was_lowered_is_let_in_and_no_more
     assert_eq!(raw.gone, Some(3));
 }
 
+async fn read_what_came(streams: &mut [Accepted]) {
+    for (request, _) in streams {
+        while let Ok(Some(data)) = tokio::time::timeout(SETTLED, request.body_mut().data()).await {
+            let n = data.unwrap().len();
+            request
+                .body_mut()
+                .flow_control()
+                .release_capacity(n)
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_opened_under_a_lowered_window_starts_small_and_has_all_of_it_later() {
+    let (client, server) = tokio::io::duplex(4 * MIB);
+    let mut streams = listen_holding(server, 4 * MIB);
+    let mut raw = Raw::dial(client).await;
+    raw.hear(SETTLED).await;
+    raw.frame(4, 1, 0, &[]).await;
+    let mut stopped = Vec::new();
+    while !raw.lowered {
+        let stream = 2 * stopped.len() as u32 + 3;
+        raw.post(stream).await;
+        for _ in 0..32 {
+            raw.data(stream, 16 * KIB).await;
+        }
+        raw.hear(SETTLED).await;
+        stopped.push(next(&mut streams).await);
+    }
+    raw.frame(4, 1, 0, &[]).await;
+    raw.watched = 2 * stopped.len() as u32 + 3;
+    raw.post(raw.watched).await;
+    let (request, _respond) = next(&mut streams).await;
+    let _reader = tokio::spawn(async move { drain(&mut request.into_body()).await });
+    raw.hear(SETTLED).await;
+    assert_eq!(raw.initial + raw.first, 64 * KIB as i64);
+
+    read_what_came(&mut stopped).await;
+    raw.hear(SETTLED).await;
+    assert_eq!(raw.initial, MIB as i64);
+    raw.frame(4, 1, 0, &[]).await;
+    for _ in 0..100 {
+        raw.data(raw.watched, 16 * KIB).await;
+        raw.hear(SETTLED).await;
+    }
+    let window = raw.initial + raw.first;
+    assert!(window >= MIB as i64 / 2, "{window}");
+    assert_eq!((raw.gone, raw.away), (None, None));
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_upload_that_is_read_keeps_its_window_through_a_lowering_and_no_more_after() {
     const FULL: i64 = MIB as i64;
@@ -1638,16 +1695,7 @@ async fn an_upload_that_is_read_keeps_its_window_through_a_lowering_and_no_more_
     assert_eq!(raw.initial, 16 * KIB as i64);
     assert!(raw.initial + raw.first >= FULL / 2, "{}", raw.first);
 
-    for (request, _) in &mut stopped {
-        while let Ok(Some(data)) = tokio::time::timeout(SETTLED, request.body_mut().data()).await {
-            let n = data.unwrap().len();
-            request
-                .body_mut()
-                .flow_control()
-                .release_capacity(n)
-                .unwrap();
-        }
-    }
+    read_what_came(&mut stopped).await;
     raw.hear(SETTLED).await;
     assert_eq!(raw.initial, FULL);
     raw.frame(4, 1, 0, &[]).await;

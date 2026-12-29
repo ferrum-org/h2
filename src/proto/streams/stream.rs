@@ -113,6 +113,10 @@ pub(super) struct Stream {
     /// this stream's window; negative when raising it again gave too much.
     pub taken_back: i64,
 
+    /// XRAY PATCH (section 31): what of the full initial window a stream opened
+    /// under a lowered one has to grow to.
+    pub short: WindowSize,
+
     /// XRAY PATCH (§18): window above the initial one, borrowed from the pool.
     pub recv_growth: WindowSize,
 
@@ -225,6 +229,7 @@ impl Stream {
             supply: Supply::default(),
             conn_owed: 0,
             taken_back: 0,
+            short: 0,
             recv_growth: 0,
             next_window_update: None,
             is_pending_window_update: false,

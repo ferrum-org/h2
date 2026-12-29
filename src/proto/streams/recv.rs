@@ -22,6 +22,8 @@ const UNACKNOWLEDGED: u64 = 1 << 20;
 /// XRAY PATCH (section 31): the INITIAL_WINDOW_SIZE of a connection that holds
 /// too much unread: a new tunnel's first request fits.
 const LOWERED_WINDOW: WindowSize = 16 << 10;
+/// What a stream opened under it starts with once it is read.
+const LOWERED_START: WindowSize = 64 << 10;
 
 #[derive(Debug, Default)]
 pub(crate) struct Due {
@@ -311,7 +313,11 @@ impl Recv {
         // out of `ReservedRemote`. As a result, `recv_open` reports each of them
         // as initial. Only account for the stream once.
         if is_initial {
-            stream.taken_back = i64::from(self.full_init_window_sz - self.init_window_sz);
+            if self.init_window_sz < self.full_init_window_sz {
+                let start = LOWERED_START.min(self.full_init_window_sz);
+                stream.taken_back = i64::from(start - self.init_window_sz);
+                stream.short = self.full_init_window_sz - start;
+            }
             if frame.stream_id() > self.last_processed_id {
                 self.last_processed_id = frame.stream_id();
             }
@@ -754,7 +760,8 @@ impl Recv {
             Some(account) if stream.state.is_recv_streaming() => {
                 let held = stream.in_flight_recv_data;
                 if !self.grows_when_starved() {
-                    (stream.loan).weigh(self.start_window(), account, capacity);
+                    let start = self.start_window() - stream.short;
+                    (stream.loan).weigh(start, account, capacity);
                 }
                 stream.loan.release(account, capacity, held)
             }
@@ -839,9 +846,8 @@ impl Recv {
         if !stream.is_recv || !stream.state.is_recv_streaming() {
             return;
         }
-        let credit = stream
-            .loan
-            .inherit(account, self.full_init_window_sz, window);
+        let start = self.full_init_window_sz - stream.short;
+        let credit = stream.loan.inherit(account, start, window);
         let _res = stream.recv_flow.assign_capacity(credit);
         debug_assert!(_res.is_ok());
         self.queue_window_update(stream, task);
@@ -925,7 +931,7 @@ impl Recv {
     }
 
     pub fn earned_window(&self, stream: &Stream) -> WindowSize {
-        self.full_init_window_sz + stream.loan.earned()
+        self.full_init_window_sz - stream.short + stream.loan.earned()
     }
 
     pub fn stalled_past(&mut self, unread: WindowSize) {
@@ -1174,6 +1180,9 @@ impl Recv {
                             .map_err(proto::Error::library_go_away)?;
                         if held {
                             stream.taken_back -= i64::from(inc);
+                            if target == self.full_init_window_sz {
+                                stream.taken_back += i64::from(std::mem::take(&mut stream.short));
+                            }
                         }
                         Ok::<_, proto::Error>(())
                     })?;
