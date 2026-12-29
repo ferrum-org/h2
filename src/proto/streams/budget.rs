@@ -617,7 +617,6 @@ impl Loan {
         window: WindowSize,
     ) -> WindowSize {
         self.speak();
-        account.count_waits_from(window);
         self.earned = window.min(account.max).saturating_sub(start);
         self.resize(account, 0)
     }
