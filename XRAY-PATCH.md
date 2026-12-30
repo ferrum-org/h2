@@ -1079,7 +1079,7 @@ there.
   switch divides a shared buffer among its ports: one stream gets its whole
   window, 4 get 4 MiB of 20 each, 16 get 1.2.
 - A stream is never held below the step its client returns credit by, nor below
-  256 KiB. So one that is read always gets credit again, and needs no wake from
+  192 KiB. So one that is read always gets credit again, and needs no wake from
   others, no queue and no timer.
 - The step is taken from the credit, as the most a client can need, the least of
   all its connection showed. A client that returned credit does so again once as
@@ -1094,7 +1094,7 @@ there.
 
   | client | stream credit | a stream may have unread at least |
   |---|---|---|
-  | x/net (Xray-core to 26.11, sing-box, mihomo) | as read, from 4 KiB | 256 KiB |
+  | x/net (Xray-core to 26.11, sing-box, mihomo) | as read, from 4 KiB | 192 KiB |
   | Xray-core 26.12.22 | as read, by half its 6 MiB less a 64th | 3.0 MiB |
   | Chromium | by half the window, or after 5 s | 3.1 MiB |
   | grpc-go | as read, by a quarter | 4.2 to 5.6 MiB of 16 |
@@ -1110,6 +1110,6 @@ there.
   credited, its credit shows no less than half the new window.
 - Known limit: a client that returns credit by 3 MiB cannot be told a stopped
   stream from a read one before that. Those it stopped keep up to a step each,
-  about 15 fit in 50 MB. Holding them to less stops streams that are read.
+  about 20 fit in 50 MB. Holding them to less stops streams that are read.
 - No frame is sent for it: a peer sees DATA come later, nothing else.
 - Tests: `unread_tests.rs`.

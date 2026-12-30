@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use tokio::time::Instant;
 
-const LEAST: usize = 256 << 10;
+const LEAST: usize = 192 << 10;
 const PROMPT: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]

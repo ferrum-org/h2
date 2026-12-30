@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, Semaphore};
 use tokio::time::{timeout, Instant};
 
 const SHARE: usize = 20 * MIB;
-const LEAST: usize = 256 * KIB;
+const LEAST: usize = 192 * KIB;
 const CHUNK: usize = 64 * KIB;
 const FAR: Duration = Duration::from_millis(100);
 const MBIT: usize = 300;
