@@ -203,6 +203,11 @@ where
         me.actions.recv.stalled_past(unread);
     }
 
+    pub fn narrow_window_with_budget(&self, least: WindowSize) {
+        let mut me = self.inner.lock().unwrap();
+        me.actions.recv.narrow_window_with_budget(least);
+    }
+
     pub fn lend_lowered_windows(&self) {
         let mut me = self.inner.lock().unwrap();
         me.actions.recv.lend_lowered_windows();
@@ -522,6 +527,12 @@ where
         let mut me = self.inner.lock().unwrap();
         let me = &mut *me;
         me.actions.recv.may_run_out_of_credit(&mut me.store)
+    }
+
+    pub fn overdraw(&self) {
+        let mut me = self.inner.lock().unwrap();
+        let Actions { recv, task, .. } = &mut me.actions;
+        recv.overdraw(task);
     }
 
     pub fn current_max_recv_streams(&self) -> usize {

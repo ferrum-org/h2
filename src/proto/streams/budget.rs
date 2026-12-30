@@ -10,6 +10,8 @@ use tokio::time::Instant;
 pub(super) const COPIED_PAST: WindowSize = 64 << 10;
 const CONNECTIONS: usize = 16;
 pub(super) const OWN: usize = 1 << 20;
+const OWN_OF_READERS: usize = 4 << 20;
+const OWN_OF_A_READER: usize = 2 << 20;
 const READ_WITHIN: Duration = Duration::from_secs(1);
 const TIMED_EVERY: WindowSize = 64 << 10;
 const FREELY: WindowSize = 1 << 20;
@@ -22,6 +24,7 @@ const SHARE: usize = 256 << 10;
 const COUNTED_EVERY: usize = 64 << 10;
 const UNREAD_FOR: Duration = Duration::from_secs(30);
 const TAKERS_ASKED_EVERY: Duration = Duration::from_secs(15);
+const ASKED_WHEN_FULL_EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 struct Pool {
@@ -78,7 +81,7 @@ pub struct ReceiveBudget {
     start: Instant,
     freed: Notify,
     holders: Mutex<BTreeMap<usize, Weak<Mutex<Inner>>>>,
-    no_longer_full: Notify,
+    fullness_changed: Notify,
     watched: AtomicBool,
 }
 
@@ -108,16 +111,30 @@ impl Unread {
 pub(super) struct Taker {
     taken: Box<dyn Fn() -> u64 + std::marker::Send + Sync>,
     seen: Option<u64>,
+    grown_at: Option<u64>,
 }
 
 impl Taker {
     pub(super) fn new(taken: Box<dyn Fn() -> u64 + std::marker::Send + Sync>) -> Self {
-        Taker { taken, seen: None }
+        Taker {
+            taken,
+            seen: None,
+            grown_at: None,
+        }
     }
 
     pub(super) fn has_taken(&mut self) -> bool {
         let taken = (self.taken)();
         self.seen.replace(taken) != Some(taken)
+    }
+
+    pub(super) fn grew(&mut self) {
+        self.grown_at = None;
+    }
+
+    fn has_taken_since_growth(&mut self, window: WindowSize) -> bool {
+        let taken = (self.taken)();
+        taken.saturating_sub(*self.grown_at.get_or_insert(taken)) >= u64::from(window)
     }
 }
 
@@ -133,11 +150,11 @@ impl Watch<'_> {
     async fn until_there_is_room(self) {
         let Watch(budget) = self;
         loop {
-            let mut room = std::pin::pin!(budget.no_longer_full.notified());
+            let mut room = std::pin::pin!(budget.fullness_changed.notified());
             room.as_mut().enable();
             budget.ask_takers();
             let wait = if budget.unread.is_full() {
-                budget.cancel_longest_unread()
+                (budget.cancel_longest_unread()).map(|turn| turn.min(ASKED_WHEN_FULL_EVERY))
             } else {
                 budget.pay_connections();
                 if !budget.unread.is_half_spent() {
@@ -148,7 +165,7 @@ impl Watch<'_> {
             match wait {
                 None => tokio::task::yield_now().await,
                 Some(wait) => {
-                    let _ = tokio::time::timeout(wait.min(TAKERS_ASKED_EVERY), room).await;
+                    let _ = tokio::time::timeout(wait, room).await;
                 }
             }
         }
@@ -192,7 +209,7 @@ impl ReceiveBudget {
             start: Instant::now(),
             freed: Notify::new(),
             holders: Default::default(),
-            no_longer_full: Notify::new(),
+            fullness_changed: Notify::new(),
             watched: Default::default(),
         })
     }
@@ -211,9 +228,17 @@ impl ReceiveBudget {
         self.freed.notify_waiters();
     }
 
+    fn take_unread(&self, bytes: usize) {
+        let was_full = self.unread.is_full();
+        self.unread.add(bytes);
+        if !was_full && self.unread.is_full() {
+            self.fullness_changed.notify_waiters();
+        }
+    }
+
     fn give_unread(&self, bytes: usize) {
         if self.unread.give(bytes) {
-            self.no_longer_full.notify_waiters();
+            self.fullness_changed.notify_waiters();
         }
     }
 
@@ -476,7 +501,7 @@ impl Account {
     pub(super) fn count_unread(&mut self, unread: u64) {
         let unread = unread as usize;
         if unread >= self.unread + COUNTED_EVERY {
-            self.budget.unread.add(unread - self.unread);
+            self.budget.take_unread(unread - self.unread);
             if self.unread <= SHARE && unread > SHARE {
                 self.past_share_since = self.budget.second();
             }
@@ -490,6 +515,10 @@ impl Account {
 
     pub(super) fn is_half_spent(&self) -> bool {
         self.budget.unread.is_half_spent()
+    }
+
+    pub(super) fn room(&self) -> WindowSize {
+        self.budget.unread.free().min(MAX_WINDOW_SIZE as usize) as WindowSize
     }
 
     pub(super) fn is_over(&self) -> bool {
@@ -522,8 +551,8 @@ impl Account {
         part.max(OWN).min(most as usize) as u64
     }
 
-    fn own_left(&self) -> usize {
-        OWN - self.own.load(SeqCst)
+    fn own_left(&self, of: usize) -> usize {
+        of.saturating_sub(self.own.load(SeqCst))
     }
 }
 
@@ -568,6 +597,7 @@ pub(super) struct Loan {
     since: Option<Instant>,
     waited: Duration,
     dry: Option<Dry>,
+    proven: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -590,6 +620,35 @@ impl Loan {
 
     pub(super) fn growth(&self) -> WindowSize {
         self.growth
+    }
+
+    pub(super) fn prove(&mut self, account: &Account, start: WindowSize, taker: &mut Taker) {
+        let grows_past_budget = self.earned > self.growth && account.budget.free_for_growth() == 0;
+        self.proven = grows_past_budget.then(|| taker.has_taken_since_growth(start + self.growth));
+    }
+
+    pub(super) fn leave_own(&mut self, held: WindowSize) {
+        let Some(lender) = self.lender.as_ref().filter(|_| self.own > 0) else {
+            return;
+        };
+        lender.own.fetch_sub(self.own, SeqCst);
+        lender.budget.pool.add(self.own);
+        self.speak();
+        self.shared += std::mem::take(&mut self.own);
+        if held == 0 {
+            self.fall_silent(Instant::now());
+        }
+    }
+
+    fn own_left(&self, account: &Account) -> usize {
+        match self.proven {
+            None => account.own_left(OWN),
+            Some(false) => 0,
+            Some(true) => {
+                let most = OWN_OF_A_READER.saturating_sub(self.growth as usize);
+                account.own_left(OWN_OF_READERS).min(most)
+            }
+        }
     }
 
     pub(super) fn ran_dry(&mut self, account: &Account) {
@@ -723,7 +782,7 @@ impl Loan {
         }
         let more = (allowed - self.growth) as usize;
         let covered = more.min(self.own + self.shared - self.growth as usize);
-        let own = (more - covered).min(account.own_left());
+        let own = (more - covered).min(self.own_left(account));
         account.own.fetch_add(own, SeqCst);
         let wanted = (more - covered - own).min(account.budget.free_for_growth());
         let shared = account.budget.pool.take(wanted);
@@ -748,7 +807,7 @@ impl Loan {
         let promised =
             (account.budget.promised.free() + self.promised) / account.budget.stream_part;
         let part = part.min(OWN + promised);
-        let most = part.max(self.growth as usize + account.own_left());
+        let most = part.max(self.growth as usize + self.own_left(account));
         most.min(self.earned as usize) as WindowSize
     }
 

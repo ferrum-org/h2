@@ -609,6 +609,13 @@ where
         self.inner.may_run_out_of_credit()
     }
 
+    /// XRAY PATCH (section 31): until the budget has room again, DATA for this
+    /// connection is paid for as it arrives: no other connection can take its
+    /// new streams, and what its streams may be sent is all that bounds it.
+    pub fn overdraw(&self) {
+        self.inner.overdraw();
+    }
+
     /// Returns protocol-active streams, excluding retained closed reset entries.
     pub fn num_protocol_active_streams(&self) -> usize {
         self.inner.as_dyn().num_protocol_active_streams()
@@ -1456,6 +1463,12 @@ where
     /// what the receive budget lends it.
     pub fn grow_receive_windows(&mut self, max: u32) {
         self.inner.grow_receive_windows(max);
+    }
+
+    /// XRAY PATCH (section 31): from now on the connection's window is no
+    /// larger than what is left of the receive budget, but at least `least`.
+    pub fn narrow_window_with_budget(&mut self, least: u32) {
+        self.inner.narrow_window_with_budget(least);
     }
 
     /// XRAY PATCH (§18): grow stream receive windows above the initial

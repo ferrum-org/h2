@@ -1,4 +1,4 @@
-use super::budget::{Account, Pace, Taker, Unread};
+use super::budget::{Account, Pace, Unread};
 use super::supply::Supply;
 use super::*;
 use crate::codec::UserError;
@@ -64,6 +64,8 @@ pub(super) struct Recv {
 
     stalled_past: WindowSize,
     lent_past: WindowSize,
+    least_window: Option<WindowSize>,
+    overdrawn: bool,
 
     unacknowledged: Option<u64>,
 
@@ -228,6 +230,8 @@ impl Recv {
             full_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             stalled_past: 0,
             lent_past: WindowSize::MAX,
+            least_window: None,
+            overdrawn: false,
             unacknowledged: Some(u64::from(DEFAULT_INITIAL_WINDOW_SIZE) + UNACKNOWLEDGED),
             flow,
             in_flight_data: 0 as WindowSize,
@@ -694,10 +698,21 @@ impl Recv {
     }
 
     pub fn pay_connection(&mut self, task: &mut Option<Waker>) {
-        if self.account.is_some() && self.in_flight_data > 0 {
-            self.release_connection_capacity(self.in_flight_data, task);
+        let due = self.fits_budget(self.in_flight_data);
+        if self.account.is_some() && due > 0 {
+            self.release_connection_capacity(due, task);
         }
         self.wake_to_announce(task);
+    }
+
+    fn fits_budget(&self, credit: WindowSize) -> WindowSize {
+        let least = self.least_window.filter(|_| !self.overdrawn);
+        let (Some(account), Some(least)) = (&self.account, least) else {
+            return credit;
+        };
+        let most = account.room().max(least);
+        let window = self.flow.available().as_size();
+        self.in_flight_data.min(most.saturating_sub(window))
     }
 
     fn pay_for(&mut self, read: WindowSize, stream: &mut Stream, task: &mut Option<Waker>) {
@@ -708,6 +723,13 @@ impl Recv {
         if owed > 0 {
             stream.conn_owed = stream.conn_owed.saturating_sub(owed);
             self.release_connection_capacity(owed, task);
+        }
+    }
+
+    pub fn overdraw(&mut self, task: &mut Option<Waker>) {
+        self.overdrawn = self.account.as_ref().is_some_and(Account::is_over);
+        if self.overdrawn {
+            self.pay_connection(task);
         }
     }
 
@@ -761,11 +783,19 @@ impl Recv {
         let capacity = match self.account.as_ref() {
             Some(account) if stream.state.is_recv_streaming() => {
                 let held = stream.in_flight_recv_data;
+                let start = self.start_window() - stream.short;
+                let Stream { loan, taker, .. } = &mut **stream;
                 if !self.grows_when_starved() {
-                    let start = self.start_window() - stream.short;
-                    (stream.loan).weigh(start, account, capacity);
+                    loan.weigh(start, account, capacity);
                 }
-                stream.loan.release(account, capacity, held)
+                if let Some(taker) = taker.as_mut() {
+                    loan.prove(account, start, taker);
+                }
+                let credit = loan.release(account, capacity, held);
+                if let Some(taker) = taker.as_mut().filter(|_| credit > capacity) {
+                    taker.grew();
+                }
+                credit
             }
             _ => self.resize_window(capacity, stream),
         };
@@ -936,6 +966,10 @@ impl Recv {
         self.full_init_window_sz - stream.short + stream.loan.earned()
     }
 
+    pub fn narrow_window_with_budget(&mut self, least: WindowSize) {
+        self.least_window = Some(least);
+    }
+
     pub fn lend_lowered_windows(&mut self) {
         self.lent_past = LENT_PAST;
     }
@@ -996,11 +1030,15 @@ impl Recv {
     }
 
     pub fn ask_taker(&self, stream: &mut Stream, now: u64) {
-        if self.unread(stream).is_none() {
+        let Some(taker) = &mut stream.taker else {
             return;
-        }
-        if stream.taker.as_mut().is_some_and(Taker::has_taken) {
-            stream.unread_since = Some(now);
+        };
+        if taker.has_taken() {
+            if self.unread(stream).is_some() {
+                stream.unread_since = Some(now);
+            }
+        } else {
+            stream.loan.leave_own(stream.in_flight_recv_data);
         }
     }
 
@@ -1344,7 +1382,7 @@ impl Recv {
         stream.in_flight_recv_data += sz;
         self.unread += sz as u64;
         self.note_initial_window();
-        let owed = match &mut self.account {
+        let paid = match &mut self.account {
             Some(account) => {
                 stream.loan.arrived(account);
                 let held = stream.in_flight_recv_data;
@@ -1353,21 +1391,23 @@ impl Recv {
                 if account.is_half_spent() {
                     account.watch();
                 }
-                if account.is_over() {
-                    sz
-                } else {
+                let is_over = account.is_over();
+                self.overdrawn &= is_over;
+                if is_over && !self.overdrawn {
                     0
+                } else {
+                    self.fits_budget(sz)
                 }
             }
-            None if self.connection_window_on_receive => 0,
-            None => sz,
+            None if self.connection_window_on_receive => sz,
+            None => 0,
         };
-        if owed < sz {
-            self.release_connection_capacity(sz - owed, &mut None);
+        if paid > 0 {
+            self.release_connection_capacity(paid, &mut None);
         }
         if self.account.is_none() {
-            stream.conn_owed += owed;
-        } else if owed > 0 {
+            stream.conn_owed += sz - paid;
+        } else if paid < sz {
             self.check_short();
         }
         stream.settle();

@@ -851,8 +851,28 @@ does the same, so it must tell its probes apart and drop a lost one.
   response is for has taken. The buffer of its socket holds megabytes, so a
   relay may leave the stream of an application that reads 20 KB/s unread for
   over a minute. From half the budget spent on the task asks every such stream
-  each 15 s, and the time counts from when the answer last changed. Asked from
-  half on, not when the budget is full, so what was forgotten before goes at once.
+  each 15 s, and each 2 s once it is full, and the time counts from when the answer
+  last changed. Asked from half on, not when the budget is full, so what was forgotten
+  before goes at once.
+- Past a full budget there is no growth but a connection's own part. A stream with a
+  taker gets of it only if its application has taken a window's worth since the window
+  last grew (`Loan::prove`), then up to 2 MiB of 4 MiB instead of 1. One whose
+  application took nothing between two asks leaves the part to the others
+  (`Loan::leave_own`): it keeps its window, counted against the budget. Without it the
+  first fast download on a connection opened past a full budget kept the whole 1 MiB
+  when it paused or stayed open, and all later ones had 64 KiB a round trip: 6 Mbit/s at
+  100 ms, 93 to 114 with it. Asking first keeps what nobody reads at 64 KiB each.
+  Test: `past_a_full_budget_only_apps_that_read_grow_and_one_that_paused_makes_room`.
+- `client::Connection::narrow_window_with_budget(least)`: the connection's window is no
+  larger than what is left of the unread budget, `least` at least: credit past that is
+  owed and paid once there is room. So a window as wide as many streams need on a far
+  path (64 MiB over h2mux; with 16 MiB 16 downloads got 587 Mbit/s of 933 at 100 ms)
+  holds past the budget what one of `least` would. Test:
+  `a_wide_connection_narrows_as_what_nobody_reads_fills_the_budget`.
+- `client::SendRequest::overdraw()`: for a connection that may run out of credit when no
+  other can be opened. Its DATA is paid for as it arrives until the budget has room, so
+  new streams are answered at once and only the streams' own windows bound what nobody
+  reads. Test: `an_overdrawn_connection_answers_past_a_full_budget`.
 - When all are read and the budget is full, a new stream waits for what the
   others read: 100 downloads at 50 KB/s, each with 6 MiB granted, kept one for
   34 to 40 s. Credit belongs to the connection, so it cannot be kept for one.

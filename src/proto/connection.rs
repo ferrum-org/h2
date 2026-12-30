@@ -201,6 +201,10 @@ where
         self.inner.streams.grow_receive_windows(max);
     }
 
+    pub(crate) fn narrow_window_with_budget(&self, least: WindowSize) {
+        self.inner.streams.narrow_window_with_budget(least);
+    }
+
     pub(crate) fn hold_new_streams_past(&self, unread: WindowSize) {
         self.inner.streams.stalled_past(unread);
     }
