@@ -69,6 +69,7 @@ pub(super) struct Credit {
     own: Option<Arc<UnreadShare>>,
     initial: WindowSize,
     enough: Option<usize>,
+    is_raised: bool,
 }
 
 impl Credit {
@@ -77,11 +78,13 @@ impl Credit {
             own: config.unread_size.map(UnreadShare::new),
             initial: config.remote_init_window_sz,
             enough: None,
+            is_raised: false,
         }
     }
 
     pub(super) fn set_initial(&mut self, size: WindowSize) {
         let old = u64::from(std::mem::replace(&mut self.initial, size));
+        self.is_raised |= self.enough.is_some();
         self.enough = self
             .enough
             .filter(|_| old > 0 && size > 0)
@@ -101,8 +104,8 @@ impl Credit {
         }
         let now = Instant::now();
         let last = std::mem::replace(&mut stream.unread.credited_at, now);
-        let is_of_old = stream.unread.sent_before_raise > 0;
-        let is_prompt = !is_of_old && now - last < PROMPT;
+        let is_of_old = stream.unread.sent_before_raise >= i64::from(credit);
+        let is_prompt = !is_of_old && (self.is_raised || now - last < PROMPT);
         stream.unread.sent_before_raise -= i64::from(credit).min(stream.unread.sent_before_raise);
         let unread = stream.send_flow.unread_of(self.initial).max(0) as usize;
         let least = match is_prompt {

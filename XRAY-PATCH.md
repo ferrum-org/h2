@@ -1107,9 +1107,12 @@ there.
   path) is taken to return credit by the same part of the new window.
   Credit by the old step still comes after the SETTINGS (this crate applies them
   once they are acknowledged), so until all a stream was sent before them is
-  credited, its credit shows no less than half the new window.
+  credited, its credit shows no less than half the new window. A client that
+  does so after its first credit gives none by the clock (Chromium sends its
+  SETTINGS once), so its credit shows the step however late: with 32 downloads
+  grpc-go credits a stream 2 to 4 s apart.
 - Known limit: a client that returns credit by 3 MiB cannot be told a stopped
   stream from a read one before that. Those it stopped keep up to a step each,
-  about 20 fit in 50 MB. Holding them to less stops streams that are read.
+  12 to 20 fit in 50 MB. Holding them to less stops streams that are read.
 - No frame is sent for it: a peer sees DATA come later, nothing else.
 - Tests: `unread_tests.rs`.

@@ -373,6 +373,48 @@ async fn credit_given_before_a_window_was_raised_is_no_proof_after_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_client_that_raised_its_window_shows_its_new_step_however_late() {
+    let before = Credit {
+        window: 64 * KIB,
+        step: 32 * KIB,
+    };
+    let after = Credit {
+        window: 16 * MIB,
+        step: 4 * MIB,
+    };
+    let (client, server) = link(Duration::from_millis(40));
+    serve(server, 64 * MIB, Some(UnreadShare::new(SHARE)));
+    let (sender, mut connection) = client::Builder::new()
+        .initial_window_size(before.window as u32)
+        .initial_connection_window_size(1 << 30)
+        .eager_window_updates(true)
+        .handshake(client)
+        .await
+        .unwrap();
+    let (raise, raised) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = &mut connection => return,
+            _ = raised => connection.set_initial_window_size(after.window as u32).unwrap(),
+        }
+        let _ = connection.await;
+    });
+    let downloads = open_all(before, &sender, 32).await;
+    let mut downloads = all(downloads, |_| 64 * KIB).await;
+    raise.send(()).unwrap();
+    for download in &mut downloads {
+        download.step = after.step;
+    }
+    let mut downloads = all(downloads, |_| 6 * MIB).await;
+    tokio::time::sleep(SETTLED).await;
+    let mut unread = 0;
+    for download in &mut downloads {
+        unread += download.left_unread().await;
+    }
+    assert!(unread < 32 * after.step, "{} KiB", unread / KIB);
+}
+
+#[tokio::test(start_paused = true)]
 async fn credit_given_by_the_clock_is_no_proof() {
     let share = UnreadShare::new(SHARE);
     let (client, server) = link(Duration::from_millis(40));
