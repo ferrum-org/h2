@@ -330,7 +330,7 @@ async fn a_client_that_raises_its_window_waits_for_a_larger_step() {
 async fn credit_given_before_a_window_was_raised_is_no_proof_after_it() {
     let before = Credit {
         window: 64 * KIB,
-        step: 16 * KIB,
+        step: 8 * KIB,
     };
     let after = Credit {
         window: 16 * MIB,
@@ -356,12 +356,14 @@ async fn credit_given_before_a_window_was_raised_is_no_proof_after_it() {
     let downloads = open_all(before, &sender, 12).await;
     let mut downloads = all(downloads, |_| 512 * KIB).await;
     raise.send(()).unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    for download in &mut downloads {
-        download.next().await;
-        while download.owed > 0 {
-            download.next().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    for _ in 0..8 {
+        for download in &mut downloads {
+            let _ = timeout(Duration::ZERO, download.next()).await;
         }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    for download in &mut downloads {
         download.step = after.step;
     }
     tokio::time::sleep(SETTLED).await;

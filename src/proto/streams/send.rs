@@ -459,8 +459,9 @@ impl Send {
         counts: &mut Counts,
         task: &mut Option<Waker>,
     ) -> Result<(), Reason> {
-        if is_credit {
-            self.prioritize.credit_returned(sz, stream);
+        match is_credit {
+            true => self.prioritize.credit_returned(sz, stream),
+            false => self.prioritize.window_raised(sz, stream),
         }
         if let Err(e) = self.prioritize.recv_stream_window_update(sz, stream) {
             tracing::debug!("recv_stream_window_update !!; err={:?}", e);

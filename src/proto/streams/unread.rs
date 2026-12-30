@@ -50,6 +50,7 @@ pub(super) struct Unread {
     pub(super) owner: Option<UnreadOwner>,
     held: Option<Held>,
     credited_at: Option<Instant>,
+    sent_before_raise: i64,
 }
 
 #[derive(Debug)]
@@ -57,7 +58,6 @@ pub(super) struct Credit {
     own: Option<Arc<UnreadShare>>,
     initial: WindowSize,
     enough: Option<usize>,
-    changed_at: Option<Instant>,
 }
 
 impl Credit {
@@ -66,17 +66,20 @@ impl Credit {
             own: config.unread_size.map(UnreadShare::new),
             initial: config.remote_init_window_sz,
             enough: None,
-            changed_at: None,
         }
     }
 
     pub(super) fn set_initial(&mut self, size: WindowSize) {
         let old = u64::from(std::mem::replace(&mut self.initial, size));
-        self.changed_at = Some(Instant::now());
         self.enough = self
             .enough
             .filter(|_| old > 0 && size > 0)
             .map(|enough| (enough as u64 * u64::from(size)).div_ceil(old) as usize);
+    }
+
+    pub(super) fn raised(&self, stream: &mut Stream, by: WindowSize) {
+        let unread = stream.send_flow.unread_of(self.initial) - i64::from(by);
+        stream.unread.sent_before_raise = unread.max(0);
     }
 
     pub(super) fn returned(&mut self, stream: &mut Stream, credit: WindowSize) {
@@ -87,8 +90,9 @@ impl Credit {
         }
         let now = Instant::now();
         let last = stream.unread.credited_at.replace(now);
-        let is_prompt =
-            last.is_some_and(|last| Some(last) > self.changed_at && now - last < PROMPT);
+        let is_of_old = stream.unread.sent_before_raise > 0;
+        let is_prompt = !is_of_old && last.is_some_and(|last| now - last < PROMPT);
+        stream.unread.sent_before_raise -= i64::from(credit).min(stream.unread.sent_before_raise);
         let unread = stream.send_flow.unread_of(self.initial).max(0) as usize;
         let least = match is_prompt {
             true => unread.min(window / 3),

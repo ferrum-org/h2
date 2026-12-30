@@ -1105,8 +1105,9 @@ there.
   share, windows alone hold, and what its streams have unread counts for nothing.
 - A client that changes SETTINGS_INITIAL_WINDOW_SIZE (grpc-go, as it measures the
   path) is taken to return credit by the same part of the new window.
-  Credit by the old step may still come after the SETTINGS, so the first a stream
-  gets after them shows no less than half the new window.
+  Credit by the old step still comes after the SETTINGS (this crate applies them
+  once they are acknowledged), so until all a stream was sent before them is
+  credited, its credit shows no less than half the new window.
 - Known limit: a client that returns credit by 3 MiB cannot be told a stopped
   stream from a read one before that. Those it stopped keep up to a step each,
   about 15 fit in 50 MB. Holding them to less stops streams that are read.
