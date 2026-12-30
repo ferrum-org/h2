@@ -643,6 +643,7 @@ impl Inner {
 
     pub(super) fn first_unread(&mut self, now: u64, unread_seconds: u64) -> Option<Turn> {
         let recv = &self.actions.recv;
+        let unread_seconds = recv.unread_seconds(unread_seconds);
         let turn = |stream: &Stream| Some(recv.unread(stream)?.turn(now, unread_seconds));
         Some(self.store.find_first(turn)?.0)
     }
@@ -656,6 +657,7 @@ impl Inner {
         let Actions {
             recv, send, task, ..
         } = &mut self.actions;
+        let unread_seconds = recv.unread_seconds(unread_seconds);
         let chosen = |stream: &Stream| {
             let own = recv.unread(stream)?.turn(now, unread_seconds);
             Some(own).filter(|&own| own == turn)

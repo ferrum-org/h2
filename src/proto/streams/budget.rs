@@ -22,7 +22,7 @@ const STREAM_PART: usize = 4;
 const NOT_FOR_GROWTH: usize = 8;
 const SHARE: usize = 256 << 10;
 const COUNTED_EVERY: usize = 64 << 10;
-const UNREAD_FOR: Duration = Duration::from_secs(30);
+pub(super) const UNREAD_FOR: Duration = Duration::from_secs(30);
 const TAKERS_ASKED_EVERY: Duration = Duration::from_secs(15);
 const ASKED_WHEN_FULL_EVERY: Duration = Duration::from_secs(2);
 
@@ -537,6 +537,10 @@ impl Account {
 
     pub(super) fn may_overdraw(&self) -> bool {
         self.is_over() && !self.budget.unread.is_spent_twice()
+    }
+
+    pub(super) fn is_spent_twice(&self) -> bool {
+        self.budget.unread.is_spent_twice()
     }
 
     pub(super) fn watch(&self) {

@@ -1302,6 +1302,33 @@ async fn past_a_full_budget_only_apps_that_read_grow_and_one_that_paused_makes_r
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_connection_refused_credit_past_two_budgets_gives_up_what_was_unread_for_30_s() {
+    let budget = ReceiveBudget::with_unread_for(32 * MIB, 120 * SECOND);
+    let unread = |body: &mut RecvStream| body.flow_control().used_capacity();
+    let held = |stopped: &mut Vec<RecvStream>| stopped.iter_mut().map(unread).sum::<usize>();
+    let sender = dial_wide(&budget, 2 * MIB, 128 * MIB, 4 * MIB).await;
+    let mut stopped = Vec::new();
+    for _ in 0..64 {
+        stopped.push(download(&sender, 4 * MIB).await);
+    }
+    tokio::time::sleep(2 * SECOND).await;
+    let filled = held(&mut stopped);
+    assert!(filled >= 64 * MIB, "{filled}");
+    tokio::time::sleep(50 * SECOND).await;
+    assert_eq!(held(&mut stopped), filled);
+    let mut new = download(&sender, MIB).await;
+    sender.overdraw();
+    let answer = tokio::time::timeout(4 * SECOND, is_whole(&mut new, MIB)).await;
+    assert_eq!(answer, Ok(true));
+    tokio::time::sleep(40 * SECOND).await;
+    let left = held(&mut stopped);
+    assert!(
+        left < 64 * MIB && left >= filled / 5 * 2,
+        "{left} of {filled}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_overdrawn_connection_answers_past_a_full_budget() {
     let budget = ReceiveBudget::with_unread_for(32 * MIB, 120 * SECOND);
     let sender = dial_narrowing(&budget, 2 * MIB, 4 * MIB).await;
