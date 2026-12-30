@@ -133,6 +133,8 @@ mod share;
 
 #[cfg(test)]
 mod growth_tests;
+#[cfg(test)]
+mod unread_tests;
 
 #[cfg(test)]
 mod receive_budget_tests;
@@ -287,7 +289,7 @@ pub use crate::share::{FlowControl, Ping, PingPong, Pong, RecvStream, SendStream
 
 #[cfg(feature = "unstable")]
 pub use codec::{Codec, SendError, UserError};
-pub use proto::{ReceiveAccount, ReceiveBudget};
+pub use proto::{ReceiveAccount, ReceiveBudget, UnreadOwner, UnreadShare};
 
 use std::future::Future;
 use std::pin::Pin;

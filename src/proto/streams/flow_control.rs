@@ -173,6 +173,10 @@ impl FlowControl {
         self.window_size.as_size()
     }
 
+    pub fn unread_of(&self, initial: WindowSize) -> i64 {
+        i64::from(initial) - i64::from(self.window_size.0)
+    }
+
     /// Returns the window size available to the consumer
     pub fn available(&self) -> Window {
         self.available

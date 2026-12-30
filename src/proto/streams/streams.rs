@@ -961,6 +961,7 @@ impl Inner {
                     .send
                     .recv_stream_window_update(
                         frame.size_increment(),
+                        true,
                         send_buffer,
                         &mut stream,
                         &mut self.counts,
@@ -1659,6 +1660,11 @@ impl<B> StreamRef<B> {
         me.actions
             .send
             .reserve_capacity(capacity, &mut stream, &mut me.counts)
+    }
+
+    pub fn unread_counts_for(&mut self, owner: super::UnreadOwner) {
+        let mut me = self.opaque.inner.lock().unwrap();
+        me.store.resolve(self.opaque.key).unread.owner = Some(owner);
     }
 
     /// Returns the stream's current send capacity.

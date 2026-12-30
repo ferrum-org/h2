@@ -453,11 +453,15 @@ impl Send {
     pub fn recv_stream_window_update<B>(
         &mut self,
         sz: WindowSize,
+        is_credit: bool,
         buffer: &mut Buffer<Frame<B>>,
         stream: &mut store::Ptr,
         counts: &mut Counts,
         task: &mut Option<Waker>,
     ) -> Result<(), Reason> {
+        if is_credit {
+            self.prioritize.credit_returned(sz, stream);
+        }
         if let Err(e) = self.prioritize.recv_stream_window_update(sz, stream) {
             tracing::debug!("recv_stream_window_update !!; err={:?}", e);
 
@@ -547,6 +551,7 @@ impl Send {
         if let Some(val) = settings.initial_window_size() {
             let old_val = self.init_window_sz;
             self.init_window_sz = val;
+            self.prioritize.set_initial_window(val);
 
             match val.cmp(&old_val) {
                 Ordering::Less => {
@@ -624,8 +629,15 @@ impl Send {
                     let inc = val - old_val;
 
                     store.try_for_each(|mut stream| {
-                        self.recv_stream_window_update(inc, buffer, &mut stream, counts, task)
-                            .map_err(Error::library_go_away)
+                        self.recv_stream_window_update(
+                            inc,
+                            false,
+                            buffer,
+                            &mut stream,
+                            counts,
+                            task,
+                        )
+                        .map_err(Error::library_go_away)
                     })?;
                 }
                 Ordering::Equal => (),

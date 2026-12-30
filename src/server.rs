@@ -284,6 +284,7 @@ pub struct Builder {
 
     /// XRAY PATCH: DATA frames sized by the peer's limit, not a TLS record.
     peer_sized_data_frames: bool,
+    unread_size: Option<usize>,
 
     unadvertised_header_list_size: Option<u32>,
 }
@@ -763,6 +764,7 @@ impl Builder {
             nginx: None,
             receive_budget: None,
             peer_sized_data_frames: false,
+            unread_size: None,
             unadvertised_header_list_size: None,
         }
     }
@@ -1193,6 +1195,14 @@ impl Builder {
         self
     }
 
+    /// XRAY PATCH (section 41): a client is sent less of what it leaves unread
+    /// the more of `size` bytes that takes, whatever windows it gives. Off by
+    /// default.
+    pub fn hold_unread(&mut self, size: usize) -> &mut Self {
+        self.unread_size = Some(size);
+        self
+    }
+
     /// XRAY PATCH (section 31): connection credit goes back as DATA arrives,
     /// so a stream whose reader stopped does not hold the others. Once what is
     /// unread fills `budget`, a connection that holds more than its share gets
@@ -1285,6 +1295,11 @@ impl Default for Builder {
 // ===== impl SendResponse =====
 
 impl<B: Buf> SendResponse<B> {
+    /// XRAY PATCH (section 41): [`SendStream::unread_counts_for`].
+    pub fn unread_counts_for(&mut self, owner: crate::UnreadOwner) {
+        self.inner.unread_counts_for(owner)
+    }
+
     /// Send an interim informational response (1xx status codes)
     ///
     /// This method can be called multiple times before calling `send_response()`
@@ -1699,6 +1714,7 @@ where
                             browser: None,
                             refuse_over_limit: false,
                             peer_sized_data_frames: self.builder.peer_sized_data_frames,
+                            unread_size: self.builder.unread_size,
                         },
                     );
 

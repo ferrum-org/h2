@@ -1,0 +1,374 @@
+use crate::growth_tests::{open, KIB, MIB, SETTLED};
+use crate::{client, server, BrowserCredit, RecvStream, SendStream, UnreadOwner, UnreadShare};
+
+use bytes::Bytes;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
+use tokio::sync::{mpsc, Semaphore};
+use tokio::time::{timeout, Instant};
+
+const SHARE: usize = 20 * MIB;
+const LEAST: usize = 256 * KIB;
+const CHUNK: usize = 64 * KIB;
+const FAR: Duration = Duration::from_millis(100);
+const MBIT: usize = 300;
+
+fn one_way(mut from: ReadHalf<DuplexStream>, mut to: WriteHalf<DuplexStream>, trip: Duration) {
+    let path = MBIT * 125 * trip.as_millis() as usize;
+    let room = Arc::new(Semaphore::new(path * 5 / 4 + 128 * KIB));
+    let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+    let sent = room.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0; 16 * KIB];
+        let mut free_at = Instant::now();
+        while let Ok(n @ 1..) = from.read(&mut buf).await {
+            sent.acquire_many(n as u32).await.unwrap().forget();
+            free_at = free_at.max(Instant::now()) + Duration::from_nanos((n * 8000 / MBIT) as u64);
+            let _ = tx.send((free_at + trip / 2, buf[..n].to_vec()));
+        }
+    });
+    tokio::spawn(async move {
+        while let Some((at, bytes)) = rx.recv().await {
+            tokio::time::sleep_until(at).await;
+            if to.write_all(&bytes).await.is_err() {
+                return;
+            }
+            let room = room.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(trip / 2).await;
+                room.add_permits(bytes.len());
+            });
+        }
+        let _ = to.shutdown().await;
+    });
+}
+
+fn link(round_trip: Duration) -> (DuplexStream, DuplexStream) {
+    let (client, client_end) = tokio::io::duplex(16 * KIB);
+    let (server, server_end) = tokio::io::duplex(16 * KIB);
+    let (client_read, client_write) = tokio::io::split(client_end);
+    let (server_read, server_write) = tokio::io::split(server_end);
+    one_way(client_read, server_write, round_trip);
+    one_way(server_read, client_write, round_trip);
+    (client, server)
+}
+
+fn serve(io: DuplexStream, size: usize, share: Option<Arc<UnreadShare>>) {
+    tokio::spawn(async move {
+        let mut builder = server::Builder::new();
+        builder.max_concurrent_streams(1000);
+        if share.is_some() {
+            builder.hold_unread(SHARE);
+        }
+        let mut connection = builder.handshake(io).await.unwrap();
+        while let Some(Ok((_, mut respond))) = connection.accept().await {
+            let mut send = (respond.send_response(http::Response::new(()), false)).unwrap();
+            if let Some(share) = &share {
+                let owner = UnreadOwner::default();
+                owner.set(share.clone()).unwrap();
+                send.unread_counts_for(owner);
+            }
+            tokio::spawn(write(send, size));
+        }
+    });
+}
+
+async fn write(mut send: SendStream<Bytes>, size: usize) {
+    for _ in 0..size / CHUNK {
+        if (send.send_data(Bytes::from(vec![0; CHUNK]), false)).is_err() {
+            return;
+        }
+        while send.unsent() > 0 {
+            tokio::time::sleep(Duration::from_micros(200)).await;
+        }
+    }
+    let _ = send.send_data(Bytes::new(), true);
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Credit {
+    window: usize,
+    step: usize,
+}
+
+const XNET: Credit = Credit {
+    window: 4 * MIB,
+    step: 4 * KIB,
+};
+const CHROMIUM: Credit = Credit {
+    window: 6 * MIB,
+    step: 3 * MIB - 96 * KIB + 1,
+};
+const NGINX: Credit = Credit {
+    window: (1 << 31) - 1,
+    step: 3 << 29,
+};
+
+impl Credit {
+    async fn connect(self, io: DuplexStream) -> client::SendRequest<Bytes> {
+        let (sender, connection) = client::Builder::new()
+            .initial_window_size(self.window as u32)
+            .initial_connection_window_size((1 << 31) - 1)
+            .initial_max_send_streams(1000)
+            .eager_window_updates(true)
+            .handshake(io)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        sender
+    }
+
+    async fn open(self, sender: &client::SendRequest<Bytes>) -> Download {
+        Download {
+            body: open(sender).await,
+            step: self.step,
+            owed: 0,
+            took: 0,
+        }
+    }
+}
+
+struct Download {
+    body: RecvStream,
+    step: usize,
+    owed: usize,
+    took: usize,
+}
+
+impl Download {
+    async fn next(&mut self) -> Option<usize> {
+        let size = self.body.data().await?.unwrap().len();
+        self.took += size;
+        self.owed += size;
+        if self.owed >= self.step {
+            let owed = std::mem::take(&mut self.owed);
+            self.body.flow_control().release_capacity(owed).unwrap();
+        }
+        Some(size)
+    }
+
+    async fn read(&mut self, size: usize) {
+        let until = self.took + size;
+        while self.took < until {
+            let next = timeout(Duration::from_secs(20), self.next()).await;
+            next.unwrap_or_else(|_| panic!("stands after {} KiB", self.took / KIB))
+                .expect("the end");
+        }
+    }
+
+    async fn left_unread(&mut self) -> usize {
+        let took = self.took;
+        while let Ok(Some(_)) = timeout(Duration::from_millis(1), self.body.data())
+            .await
+            .map(|data| data.map(|data| self.took += data.unwrap().len()))
+        {}
+        self.took - took
+    }
+}
+
+async fn all(downloads: Vec<Download>, size: impl Fn(usize) -> usize) -> Vec<Download> {
+    let mut reads = Vec::new();
+    for (n, mut download) in downloads.into_iter().enumerate() {
+        let size = size(n);
+        reads.push(tokio::spawn(async move {
+            download.read(size).await;
+            download
+        }));
+    }
+    let mut downloads = Vec::new();
+    for read in reads {
+        downloads.push(read.await.unwrap());
+    }
+    downloads
+}
+
+async fn open_all(
+    credit: Credit,
+    sender: &client::SendRequest<Bytes>,
+    count: usize,
+) -> Vec<Download> {
+    let mut downloads = Vec::new();
+    for _ in 0..count {
+        downloads.push(credit.open(sender).await);
+    }
+    downloads
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_a_go_client_stopped_reading_stays_small() {
+    for (connections, streams) in [(1, 32), (1, 64), (3, 21)] {
+        let share = UnreadShare::new(SHARE);
+        let mut downloads = Vec::new();
+        let mut senders = Vec::new();
+        for _ in 0..connections {
+            let (client, server) = link(FAR);
+            serve(server, 64 * MIB, Some(share.clone()));
+            let sender = XNET.connect(client).await;
+            downloads.extend(open_all(XNET, &sender, streams).await);
+            senders.push(sender);
+        }
+        let mut downloads = all(downloads, |n| 3 * MIB + n * 64 * KIB).await;
+        tokio::time::sleep(SETTLED).await;
+        let mut unread = 0;
+        for download in &mut downloads {
+            unread += download.left_unread().await;
+        }
+        let most = SHARE + connections * streams * LEAST;
+        assert!(
+            unread < most,
+            "{connections}x{streams}: {} KiB",
+            unread / KIB
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_download_that_is_read_never_stands() {
+    let halves = [512 * KIB, 6 * MIB, 32 * MIB, 64 * MIB].map(|window| Credit {
+        window,
+        step: window / 2,
+    });
+    let clients = [XNET, CHROMIUM, NGINX].into_iter().chain(halves);
+    for credit in clients {
+        for stopped in [0, 8, 32] {
+            let share = UnreadShare::new(SHARE);
+            let (client, server) = link(Duration::from_millis(40));
+            serve(server, 256 * MIB, Some(share.clone()));
+            let sender = credit.connect(client).await;
+            let early = open_all(credit, &sender, 4).await;
+            let idle = open_all(credit, &sender, stopped).await;
+            let _idle = all(idle, |n| 3 * MIB + n * 200 * KIB).await;
+            all(early, |_| 24 * MIB).await;
+            let live = open_all(credit, &sender, 4).await;
+            all(live, |_| 24 * MIB).await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn downloads_are_as_fast_as_without_the_share() {
+    let mut slow = Vec::new();
+    for credit in [XNET, CHROMIUM] {
+        for round_trip in [20, 100, 200] {
+            for live in [1, 4, 16] {
+                let mut took = Vec::new();
+                for is_held in [false, true] {
+                    let (client, server) = link(Duration::from_millis(round_trip));
+                    serve(server, 256 * MIB, is_held.then(|| UnreadShare::new(SHARE)));
+                    let sender = credit.connect(client).await;
+                    let downloads = open_all(credit, &sender, live).await;
+                    let start = Instant::now();
+                    all(downloads, |_| 128 * MIB / live).await;
+                    took.push(start.elapsed().as_millis());
+                }
+                if took[1] > took[0] * 5 / 4 {
+                    slow.push((credit, round_trip, live, took));
+                }
+            }
+        }
+    }
+    assert!(slow.is_empty(), "{slow:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_raises_its_window_waits_for_a_larger_step() {
+    let (client, server) = link(FAR);
+    serve(server, 40 * MIB, Some(UnreadShare::new(SHARE)));
+    let (sender, mut connection) = client::Builder::new()
+        .initial_window_size(64 * KIB as u32)
+        .initial_connection_window_size(1 << 30)
+        .handshake(client)
+        .await
+        .unwrap();
+    let (raise, raised) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = &mut connection => return,
+            _ = raised => connection.set_initial_window_size(4 * MIB as u32).unwrap(),
+        }
+        let _ = connection.await;
+    });
+    let downloads = open_all(XNET, &sender, 12).await;
+    let downloads = all(downloads, |_| MIB).await;
+    raise.send(()).unwrap();
+    all(downloads, |_| 30 * MIB).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn credit_given_by_the_clock_is_no_proof() {
+    let share = UnreadShare::new(SHARE);
+    let (client, server) = link(Duration::from_millis(40));
+    serve(server, 256 * MIB, Some(share.clone()));
+    let browser = crate::BrowserReceive {
+        credit: BrowserCredit::Chrome,
+        stream_boost: 0,
+        header_list: None,
+    };
+    let mut builder = crate::with_browser_receive(browser, client::Builder::new);
+    builder.initial_window_size(6 * MIB as u32);
+    builder.initial_connection_window_size(1 << 30);
+    let handshake = builder.handshake::<_, Bytes>(client);
+    let (sender, connection) = handshake.await.unwrap();
+    tokio::spawn(connection);
+    let mut downloads = open_all(XNET, &sender, 12).await;
+    for _ in 0..80 {
+        for download in &mut downloads {
+            download.read(16 * KIB).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let live = downloads.split_off(8);
+    all(live, |_| 30 * MIB).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_whose_step_shrinks_with_its_window_goes_on() {
+    let share = UnreadShare::new(SHARE);
+    let (client, server) = link(Duration::from_millis(40));
+    serve(server, 256 * MIB, Some(share.clone()));
+    let (sender, connection) = client::Builder::new()
+        .initial_window_size(4 * MIB as u32)
+        .initial_connection_window_size(1 << 30)
+        .handshake(client)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let mut downloads = open_all(XNET, &sender, 12).await;
+    tokio::time::sleep(SETTLED).await;
+    for _ in 0..64 {
+        for download in &mut downloads {
+            download.read(16 * KIB).await;
+        }
+    }
+    let live = downloads.split_off(8);
+    all(live, |_| 30 * MIB).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn streams_that_ended_leave_nothing_in_the_share() {
+    let share = UnreadShare::new(SHARE);
+    for credit in [XNET, CHROMIUM] {
+        for _ in 0..5 {
+            let (client, server) = link(Duration::from_millis(20));
+            serve(server, 8 * MIB, Some(share.clone()));
+            let sender = credit.connect(client).await;
+            let mut kept = Vec::new();
+            for n in 0..1000 {
+                let mut download = credit.open(&sender).await;
+                match n {
+                    _ if n % 101 == 0 => download.read(5 * MIB).await,
+                    _ if n % 7 == 0 => download.read(200 * KIB).await,
+                    _ => (),
+                }
+                if n % 50 == 0 {
+                    kept.push(download);
+                }
+            }
+            assert_ne!(share.held(), 0);
+            drop((kept, sender));
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_eq!(share.held(), 0);
+        }
+    }
+}
