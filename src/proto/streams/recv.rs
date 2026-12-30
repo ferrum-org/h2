@@ -727,7 +727,7 @@ impl Recv {
     }
 
     pub fn overdraw(&mut self, task: &mut Option<Waker>) {
-        self.overdrawn = self.account.as_ref().is_some_and(Account::is_over);
+        self.overdrawn = self.account.as_ref().is_some_and(Account::may_overdraw);
         if self.overdrawn {
             self.pay_connection(task);
         }
@@ -1392,7 +1392,7 @@ impl Recv {
                     account.watch();
                 }
                 let is_over = account.is_over();
-                self.overdrawn &= is_over;
+                self.overdrawn &= account.may_overdraw();
                 if is_over && !self.overdrawn {
                     0
                 } else {

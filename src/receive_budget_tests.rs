@@ -1317,6 +1317,14 @@ async fn an_overdrawn_connection_answers_past_a_full_budget() {
     sender.overdraw();
     let answer = tokio::time::timeout(SECOND, is_whole(&mut new, MIB)).await;
     assert_eq!(answer, Ok(true));
+    for _ in 0..40 {
+        sender.overdraw();
+        stopped.push(download(&sender, 4 * MIB).await);
+    }
+    tokio::time::sleep(2 * SECOND).await;
+    let unread = |body: &mut RecvStream| body.flow_control().used_capacity();
+    let held: usize = stopped.iter_mut().map(unread).sum();
+    assert!((60 * MIB..=100 * MIB).contains(&held), "{held}");
 }
 
 #[tokio::test(start_paused = true)]

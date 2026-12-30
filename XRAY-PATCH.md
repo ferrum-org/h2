@@ -875,8 +875,8 @@ does the same, so it must tell its probes apart and drop a lost one.
   `a_wide_connection_narrows_as_what_nobody_reads_fills_the_budget`.
 - `client::SendRequest::overdraw()`: for a connection that may run out of credit when no
   other can be opened. Its DATA is paid for as it arrives until the budget has room, so
-  new streams are answered at once and only the streams' own windows bound what nobody
-  reads. Test: `an_overdrawn_connection_answers_past_a_full_budget`.
+  new streams are answered at once and what nobody reads is bounded by the streams' own windows
+  and by twice the budget, whichever is less. Test: `an_overdrawn_connection_answers_past_a_full_budget`.
 - When all are read and the budget is full, a new stream waits for what the
   others read: 100 downloads at 50 KB/s, each with 6 MiB granted, kept one for
   34 to 40 s. Credit belongs to the connection, so it cannot be kept for one.

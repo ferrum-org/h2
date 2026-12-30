@@ -58,6 +58,10 @@ impl Pool {
         self.used.load(SeqCst) >= self.size
     }
 
+    fn is_spent_twice(&self) -> bool {
+        self.used.load(SeqCst) / 2 >= self.size
+    }
+
     fn give(&self, bytes: usize) -> bool {
         let used = self.used.fetch_sub(bytes, SeqCst);
         used >= self.size && used - bytes < self.size
@@ -529,6 +533,10 @@ impl Account {
 
     pub(super) fn is_over(&self) -> bool {
         self.unread > SHARE && self.budget.unread.is_full()
+    }
+
+    pub(super) fn may_overdraw(&self) -> bool {
+        self.is_over() && !self.budget.unread.is_spent_twice()
     }
 
     pub(super) fn watch(&self) {
