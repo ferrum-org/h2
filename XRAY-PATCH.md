@@ -1078,41 +1078,31 @@ there.
   stream is sent DATA while it has less unread than the share has left, as a
   switch divides a shared buffer among its ports: one stream gets its whole
   window, 4 get 4 MiB of 20 each, 16 get 1.2.
-- A stream is never held below the step its client returns credit by, nor below
-  192 KiB. So one that is read always gets credit again, and needs no wake from
-  others, no queue and no timer.
-- The step is taken from the credit, as the most a client can need, the least of
-  all its connection showed. A client that returned credit does so again once as
-  much is read, so the credit itself is enough, unless
-
-  - its step falls as its window empties (this crate: half of what is left). It
-    needs a third of the window when all it was sent is read, or no more than
-    it had unread when it returned the credit;
-  - the credit was given by the clock (Chromium, 5 s after the last). Credit a
-    second or more after the last of its stream, or after the stream opened,
-    shows no less than half the window.
+- A stream is never held below the step its client returns credit by. The step is
+  not guessed: there are two kinds of client, told apart on each connection.
+  - One that credits as it reads (x/net, 8 to 16 KiB at a time): shown by 64
+    credits to one stream within 20 s, each no more than 192 KiB and less than a
+    quarter of the window the stream has left. Its streams are held at 192 KiB
+    at least. A clock of 5 s (Chromium) gives no 64 in 20 s, not even at once
+    after a lost link, unless that was lost for 5 minutes. A client that credits
+    by half of what is left (this crate, hyper) gives small credit only as its
+    window empties, which the quarter leaves out.
+  - Any other, and any not shown yet: half the window and a 64th, or the largest
+    credit the connection has seen. A 64th is for what is on its way when the
+    client compares with half.
+- A client that changes SETTINGS_INITIAL_WINDOW_SIZE has to show it again.
 
   | client | stream credit | a stream may have unread at least |
   |---|---|---|
   | x/net (Xray-core to 26.11, sing-box, mihomo) | as read, from 4 KiB | 192 KiB |
-  | Xray-core 26.12.22 | as read, by half its 6 MiB less a 64th | 3.0 MiB |
-  | Chromium | by half the window, or after 5 s | 3.1 MiB |
-  | grpc-go | as read, by a quarter | 4.2 to 5.6 MiB of 16 |
-  | h2, hyper | by half of the window left | a third of the window |
-  | nginx (`grpc_pass`) | on arrival, by 1.5 GiB | no limit |
+  | Xray-core 26.12.22, Chromium | by half its 6 MiB, or after 5 s | 3.1 MiB |
+  | grpc-go | as read, by a quarter | half the window it grows to, 8.3 MiB of 16 |
+  | h2, hyper | by half of the window left | half the window |
+  | nginx (`grpc_pass`) | on arrival, by 1.5 GiB | its window |
 
-- Until a connection's first credit, and for a client whose step is more than the
-  share, windows alone hold, and what its streams have unread counts for nothing.
-- A client that changes SETTINGS_INITIAL_WINDOW_SIZE (grpc-go, as it measures the
-  path) is taken to return credit by the same part of the new window.
-  Credit by the old step still comes after the SETTINGS (this crate applies them
-  once they are acknowledged), so until all a stream was sent before them is
-  credited, its credit shows no less than half the new window. A client that
-  does so after its first credit gives none by the clock (Chromium sends its
-  SETTINGS once), so its credit shows the step however late: with 32 downloads
-  grpc-go credits a stream 2 to 4 s apart.
+- Until a connection's first credit windows alone hold.
 - Known limit: a client that returns credit by 3 MiB cannot be told a stopped
-  stream from a read one before that. Those it stopped keep up to a step each,
-  12 to 20 fit in 50 MB. Holding them to less stops streams that are read.
+  stream from a read one before that. Those it stopped keep up to a step each, 12
+  to 20 fit in 50 MB. Holding them to less stops streams that are read.
 - No frame is sent for it: a peer sees DATA come later, nothing else.
 - Tests: `unread_tests.rs`.

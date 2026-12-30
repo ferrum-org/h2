@@ -450,19 +450,18 @@ impl Send {
             .recv_connection_window_update(frame.size_increment(), store, counts)
     }
 
+    pub fn credit_returned(&mut self, size: WindowSize, stream: &mut store::Ptr) {
+        self.prioritize.credit_returned(size, stream);
+    }
+
     pub fn recv_stream_window_update<B>(
         &mut self,
         sz: WindowSize,
-        is_credit: bool,
         buffer: &mut Buffer<Frame<B>>,
         stream: &mut store::Ptr,
         counts: &mut Counts,
         task: &mut Option<Waker>,
     ) -> Result<(), Reason> {
-        match is_credit {
-            true => self.prioritize.credit_returned(sz, stream),
-            false => self.prioritize.window_raised(sz, stream),
-        }
         if let Err(e) = self.prioritize.recv_stream_window_update(sz, stream) {
             tracing::debug!("recv_stream_window_update !!; err={:?}", e);
 
@@ -630,15 +629,8 @@ impl Send {
                     let inc = val - old_val;
 
                     store.try_for_each(|mut stream| {
-                        self.recv_stream_window_update(
-                            inc,
-                            false,
-                            buffer,
-                            &mut stream,
-                            counts,
-                            task,
-                        )
-                        .map_err(Error::library_go_away)
+                        self.recv_stream_window_update(inc, buffer, &mut stream, counts, task)
+                            .map_err(Error::library_go_away)
                     })?;
                 }
                 Ordering::Equal => (),

@@ -956,12 +956,13 @@ impl Inner {
                     return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
                 }
 
+                let credit = frame.size_increment();
+                self.actions.send.credit_returned(credit, &mut stream);
                 let res = self
                     .actions
                     .send
                     .recv_stream_window_update(
                         frame.size_increment(),
-                        true,
                         send_buffer,
                         &mut stream,
                         &mut self.counts,

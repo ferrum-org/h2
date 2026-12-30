@@ -120,10 +120,6 @@ impl Prioritize {
         self.credit.returned(stream, size);
     }
 
-    pub(super) fn window_raised(&mut self, by: WindowSize, stream: &mut store::Ptr) {
-        self.credit.raised(stream, by);
-    }
-
     pub(crate) fn max_buffer_size(&self) -> usize {
         self.max_buffer_size
     }
@@ -695,7 +691,7 @@ impl Prioritize {
     }
 
     pub fn clear_queue<B>(&mut self, buffer: &mut Buffer<Frame<B>>, stream: &mut store::Ptr) {
-        self.credit.forget(stream);
+        stream.unread.held = None;
         let span = tracing::trace_span!("clear_queue", ?stream.id);
         let _e = span.enter();
 

@@ -2,6 +2,7 @@ use crate::growth_tests::{open, KIB, MIB, SETTLED};
 use crate::{client, server, BrowserCredit, RecvStream, SendStream, UnreadOwner, UnreadShare};
 
 use bytes::Bytes;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
@@ -13,8 +14,14 @@ const LEAST: usize = 192 * KIB;
 const CHUNK: usize = 64 * KIB;
 const FAR: Duration = Duration::from_millis(100);
 const MBIT: usize = 300;
+const HALF_SECOND: Duration = Duration::from_millis(500);
 
-fn one_way(mut from: ReadHalf<DuplexStream>, mut to: WriteHalf<DuplexStream>, trip: Duration) {
+fn one_way(
+    mut from: ReadHalf<DuplexStream>,
+    mut to: WriteHalf<DuplexStream>,
+    trip: Duration,
+    lost: Range<Instant>,
+) {
     let path = MBIT * 125 * trip.as_millis() as usize;
     let room = Arc::new(Semaphore::new(path * 5 / 4 + 128 * KIB));
     let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
@@ -25,7 +32,9 @@ fn one_way(mut from: ReadHalf<DuplexStream>, mut to: WriteHalf<DuplexStream>, tr
         while let Ok(n @ 1..) = from.read(&mut buf).await {
             sent.acquire_many(n as u32).await.unwrap().forget();
             free_at = free_at.max(Instant::now()) + Duration::from_nanos((n * 8000 / MBIT) as u64);
-            let _ = tx.send((free_at + trip / 2, buf[..n].to_vec()));
+            let at = free_at + trip / 2;
+            let at = if lost.contains(&at) { lost.end } else { at };
+            let _ = tx.send((at, buf[..n].to_vec()));
         }
     });
     tokio::spawn(async move {
@@ -45,20 +54,30 @@ fn one_way(mut from: ReadHalf<DuplexStream>, mut to: WriteHalf<DuplexStream>, tr
 }
 
 fn link(round_trip: Duration) -> (DuplexStream, DuplexStream) {
+    let now = Instant::now();
+    link_lost(round_trip, now..now)
+}
+
+fn link_lost(round_trip: Duration, lost: Range<Instant>) -> (DuplexStream, DuplexStream) {
     let (client, client_end) = tokio::io::duplex(16 * KIB);
     let (server, server_end) = tokio::io::duplex(16 * KIB);
     let (client_read, client_write) = tokio::io::split(client_end);
     let (server_read, server_write) = tokio::io::split(server_end);
-    one_way(client_read, server_write, round_trip);
-    one_way(server_read, client_write, round_trip);
+    one_way(client_read, server_write, round_trip, lost.clone());
+    one_way(server_read, client_write, round_trip, lost);
     (client, server)
 }
 
 fn serve(io: DuplexStream, size: usize, share: Option<Arc<UnreadShare>>) {
-    serve_slowly(io, 0, size, share);
+    serve_slowly(io, (0, Duration::ZERO), size, share);
 }
 
-fn serve_slowly(io: DuplexStream, mut slow: usize, size: usize, share: Option<Arc<UnreadShare>>) {
+fn serve_slowly(
+    io: DuplexStream,
+    (mut slow, pause): (usize, Duration),
+    size: usize,
+    share: Option<Arc<UnreadShare>>,
+) {
     tokio::spawn(async move {
         let mut builder = server::Builder::new();
         builder.max_concurrent_streams(1000);
@@ -73,7 +92,7 @@ fn serve_slowly(io: DuplexStream, mut slow: usize, size: usize, share: Option<Ar
                 owner.set(share.clone()).unwrap();
                 send.unread_counts_for(owner);
             }
-            let pause = Duration::from_millis(if slow > 0 { 500 } else { 0 });
+            let pause = if slow > 0 { pause } else { Duration::ZERO };
             slow = slow.saturating_sub(1);
             tokio::spawn(write(send, size, pause));
         }
@@ -151,6 +170,9 @@ impl Download {
         if self.owed >= self.step {
             let owed = std::mem::take(&mut self.owed);
             self.body.flow_control().release_capacity(owed).unwrap();
+            if self.step < 64 * KIB {
+                tokio::task::yield_now().await;
+            }
         }
         Some(size)
     }
@@ -329,96 +351,52 @@ async fn a_client_that_raises_its_window_waits_for_a_larger_step() {
 #[tokio::test(start_paused = true)]
 async fn credit_given_before_a_window_was_raised_is_no_proof_after_it() {
     let before = Credit {
-        window: 64 * KIB,
-        step: 8 * KIB,
+        window: 256 * KIB,
+        step: 16 * KIB,
     };
     let after = Credit {
         window: 16 * MIB,
         step: 4 * MIB,
     };
-    let (client, server) = link(Duration::from_millis(40));
-    serve(server, 64 * MIB, Some(UnreadShare::new(SHARE)));
-    let (sender, mut connection) = client::Builder::new()
-        .initial_window_size(before.window as u32)
-        .initial_connection_window_size(1 << 30)
-        .eager_window_updates(true)
-        .handshake(client)
-        .await
-        .unwrap();
-    let (raise, raised) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = &mut connection => return,
-            _ = raised => connection.set_initial_window_size(after.window as u32).unwrap(),
+    for read in [900 * KIB, 4 * MIB] {
+        let (client, server) = link(Duration::from_millis(40));
+        serve(server, 64 * MIB, Some(UnreadShare::new(SHARE)));
+        let (sender, mut connection) = client::Builder::new()
+            .initial_window_size(before.window as u32)
+            .initial_connection_window_size(1 << 30)
+            .eager_window_updates(true)
+            .handshake(client)
+            .await
+            .unwrap();
+        let (raise, raised) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = &mut connection => return,
+                _ = raised => connection.set_initial_window_size(after.window as u32).unwrap(),
+            }
+            let _ = connection.await;
+        });
+        let downloads = open_all(before, &sender, 12).await;
+        let mut downloads = all(downloads, |_| read).await;
+        raise.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for _ in 0..16 {
+            for download in &mut downloads {
+                let _ = timeout(Duration::ZERO, download.next()).await;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        let _ = connection.await;
-    });
-    let downloads = open_all(before, &sender, 12).await;
-    let mut downloads = all(downloads, |_| 512 * KIB).await;
-    raise.send(()).unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    for _ in 0..8 {
         for download in &mut downloads {
-            let _ = timeout(Duration::ZERO, download.next()).await;
+            download.step = after.step;
         }
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        tokio::time::sleep(SETTLED).await;
+        let mut live = downloads.split_off(8);
+        live.extend(open_all(after, &sender, 4).await);
+        all(live, |_| 30 * MIB).await;
     }
-    for download in &mut downloads {
-        download.step = after.step;
-    }
-    tokio::time::sleep(SETTLED).await;
-    let mut live = downloads.split_off(8);
-    live.extend(open_all(after, &sender, 4).await);
-    all(live, |_| 30 * MIB).await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_client_that_raised_its_window_shows_its_new_step_however_late() {
-    let before = Credit {
-        window: 64 * KIB,
-        step: 32 * KIB,
-    };
-    let after = Credit {
-        window: 16 * MIB,
-        step: 4 * MIB,
-    };
-    let (client, server) = link(Duration::from_millis(40));
-    serve(server, 64 * MIB, Some(UnreadShare::new(SHARE)));
-    let (sender, mut connection) = client::Builder::new()
-        .initial_window_size(before.window as u32)
-        .initial_connection_window_size(1 << 30)
-        .eager_window_updates(true)
-        .handshake(client)
-        .await
-        .unwrap();
-    let (raise, raised) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = &mut connection => return,
-            _ = raised => connection.set_initial_window_size(after.window as u32).unwrap(),
-        }
-        let _ = connection.await;
-    });
-    let downloads = open_all(before, &sender, 32).await;
-    let mut downloads = all(downloads, |_| 64 * KIB).await;
-    raise.send(()).unwrap();
-    for download in &mut downloads {
-        download.step = after.step;
-    }
-    let mut downloads = all(downloads, |_| 6 * MIB).await;
-    tokio::time::sleep(SETTLED).await;
-    let mut unread = 0;
-    for download in &mut downloads {
-        unread += download.left_unread().await;
-    }
-    assert!(unread < 32 * after.step, "{} KiB", unread / KIB);
-}
-
-#[tokio::test(start_paused = true)]
-async fn credit_given_by_the_clock_is_no_proof() {
-    let share = UnreadShare::new(SHARE);
-    let (client, server) = link(Duration::from_millis(40));
-    serve_slowly(server, 4, 256 * MIB, Some(share.clone()));
+async fn chrome(client: DuplexStream) -> client::SendRequest<Bytes> {
     let browser = crate::BrowserReceive {
         credit: BrowserCredit::Chrome,
         stream_boost: 0,
@@ -430,12 +408,165 @@ async fn credit_given_by_the_clock_is_no_proof() {
     let handshake = builder.handshake::<_, Bytes>(client);
     let (sender, connection) = handshake.await.unwrap();
     tokio::spawn(connection);
+    sender
+}
+
+async fn go_on_beside_stopped(credit: Credit, sender: &client::SendRequest<Bytes>, size: usize) {
+    let _idle = open_all(credit, sender, 8).await;
+    tokio::time::sleep(SETTLED).await;
+    let live = open_all(credit, sender, 4).await;
+    all(live, |_| size).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn credit_given_by_the_clock_is_no_proof() {
+    let (client, server) = link(Duration::from_millis(40));
+    serve_slowly(
+        server,
+        (4, HALF_SECOND),
+        256 * MIB,
+        Some(UnreadShare::new(SHARE)),
+    );
+    let sender = chrome(client).await;
     let quiet = open_all(XNET, &sender, 4).await;
     let _quiet = all(quiet, |_| 2 * MIB).await;
-    let _idle = open_all(XNET, &sender, 8).await;
-    tokio::time::sleep(SETTLED).await;
-    let live = open_all(XNET, &sender, 4).await;
-    all(live, |_| 30 * MIB).await;
+    go_on_beside_stopped(XNET, &sender, 30 * MIB).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn credit_a_lost_link_piled_up_is_no_proof() {
+    for (from, seconds) in [
+        (9900, 5),
+        (9900, 6),
+        (9900, 10),
+        (9900, 15),
+        (4000, 5),
+        (4000, 15),
+    ] {
+        let from = Instant::now() + Duration::from_millis(from);
+        let lost = from..from + Duration::from_secs(seconds);
+        let (client, server) = link_lost(Duration::from_millis(40), lost.clone());
+        serve_slowly(
+            server,
+            (2, HALF_SECOND),
+            256 * MIB,
+            Some(UnreadShare::new(SHARE)),
+        );
+        let sender = chrome(client).await;
+        let before = XNET.open(&sender).await;
+        tokio::time::sleep_until(from + Duration::from_millis(500)).await;
+        let during = XNET.open(&sender).await;
+        all(vec![before, during], |_| 3 * MIB).await;
+        go_on_beside_stopped(XNET, &sender, 24 * MIB).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn credit_given_by_the_clock_for_minutes_is_no_proof() {
+    let (client, server) = link(Duration::from_millis(40));
+    let pause = Duration::from_secs(4);
+    serve_slowly(server, (1, pause), 256 * MIB, Some(UnreadShare::new(SHARE)));
+    let sender = chrome(client).await;
+    let mut slow = XNET.open(&sender).await;
+    slow.read(16 * MIB).await;
+    go_on_beside_stopped(XNET, &sender, 24 * MIB).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_first_credit_smaller_than_the_step_is_no_proof() {
+    for window in [MIB, 2 * MIB, 6 * MIB, 16 * MIB, 32 * MIB, (1 << 31) - 1] {
+        for first in [1, 4 * KIB] {
+            let (client, server) = link(Duration::from_millis(40));
+            serve(server, 256 * MIB, Some(UnreadShare::new(SHARE)));
+            let step = window / 2;
+            let credit = Credit { window, step };
+            let sender = credit.connect(client).await;
+            let mut probe = Credit {
+                step: first,
+                ..credit
+            }
+            .open(&sender)
+            .await;
+            probe.next().await;
+            go_on_beside_stopped(credit, &sender, window.min(16 * MIB) * 3).await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_credits_often_by_much_goes_on() {
+    let (client, server) = link(Duration::from_millis(40));
+    serve(server, 256 * MIB, Some(UnreadShare::new(SHARE)));
+    let credit = Credit {
+        window: 16 * MIB,
+        step: MIB,
+    };
+    let sender = credit.connect(client).await;
+    let _probe = all(open_all(credit, &sender, 1).await, |_| 100 * MIB).await;
+    go_on_beside_stopped(credit, &sender, 24 * MIB).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_credits_by_more_than_half_goes_on_after_a_small_credit() {
+    let (client, server) = link(Duration::from_millis(40));
+    serve(server, 256 * MIB, Some(UnreadShare::new(SHARE)));
+    let credit = Credit {
+        window: 16 * MIB,
+        step: 12 * MIB,
+    };
+    let sender = credit.connect(client).await;
+    let mut probe = credit.open(&sender).await;
+    probe.read(12 * MIB).await;
+    probe.step = KIB;
+    probe.read(MIB).await;
+    go_on_beside_stopped(credit, &sender, 40 * MIB).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_changes_its_window_goes_on() {
+    let paths: [&[usize]; 6] = [
+        &[64 * KIB, 4 * MIB],
+        &[6 * MIB, MIB],
+        &[4 * MIB, 64 * KIB, 4 * MIB],
+        &[MIB, 16 * MIB, 2 * MIB, 32 * MIB],
+        &[4 * MIB, 0, 4 * MIB],
+        &[64 * KIB, 256 * KIB, 512 * KIB, 2 * MIB, 16 * MIB],
+    ];
+    for is_eager in [false, true] {
+        for path in paths {
+            let (client, server) = link(Duration::from_millis(40));
+            serve(server, 256 * MIB, Some(UnreadShare::new(SHARE)));
+            let (sender, mut connection) = client::Builder::new()
+                .initial_window_size(path[0] as u32)
+                .initial_connection_window_size((1 << 31) - 1)
+                .eager_window_updates(is_eager)
+                .handshake(client)
+                .await
+                .unwrap();
+            let (change, mut changes) = mpsc::unbounded_channel::<usize>();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut connection => return,
+                        Some(size) = changes.recv() => {
+                            connection.set_initial_window_size(size as u32).unwrap();
+                        }
+                    }
+                }
+            });
+            let mut live = open_all(XNET, &sender, 4).await;
+            live = all(live, |_| 2 * MIB).await;
+            let _idle = open_all(XNET, &sender, 8).await;
+            for &size in &path[1..] {
+                change.send(size).unwrap();
+                tokio::time::sleep(FAR).await;
+                if size > 0 {
+                    live = all(live, |_| 4 * MIB).await;
+                }
+            }
+            all(live, |_| 24 * MIB).await;
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -450,16 +581,15 @@ async fn a_client_whose_step_shrinks_with_its_window_goes_on() {
         .await
         .unwrap();
     tokio::spawn(connection);
-    let mut downloads = open_all(XNET, &sender, 12).await;
+    let mut downloads = open_all(XNET, &sender, 2).await;
     tokio::time::sleep(SETTLED).await;
-    for _ in 0..64 {
+    for _ in 0..256 {
         for download in &mut downloads {
             download.read(16 * KIB).await;
         }
-        tokio::time::sleep(FAR).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let live = open_all(XNET, &sender, 4).await;
-    all(live, |_| 30 * MIB).await;
+    go_on_beside_stopped(XNET, &sender, 30 * MIB).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -487,5 +617,48 @@ async fn streams_that_ended_leave_nothing_in_the_share() {
             tokio::time::sleep(Duration::from_secs(60)).await;
             assert_eq!(share.held(), 0);
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_read_leaves_the_share_before_more_is_sent() {
+    let share = UnreadShare::new(SHARE);
+    let (client, server) = link(Duration::from_millis(20));
+    serve_slowly(server, (1, HALF_SECOND), MIB, Some(share.clone()));
+    let sender = XNET.connect(client).await;
+    let mut download = XNET.open(&sender).await;
+    download.read(CHUNK).await;
+    tokio::time::sleep(FAR).await;
+    assert!(share.held() < XNET.step);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_is_over_leaves_the_share_though_its_handles_are_kept() {
+    for is_reset in [false, true] {
+        let share = UnreadShare::new(SHARE);
+        let (client, server) = link(Duration::from_millis(20));
+        let owner = UnreadOwner::default();
+        owner.set(share.clone()).unwrap();
+        tokio::spawn(async move {
+            let mut builder = server::Builder::new();
+            let mut connection = (builder.hold_unread(SHARE).handshake(server).await).unwrap();
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            let mut send = (respond.send_response(http::Response::new(()), false)).unwrap();
+            send.unread_counts_for(owner);
+            (send.send_data(Bytes::from(vec![0; MIB]), !is_reset)).unwrap();
+            let _ = connection.accept().await;
+            drop((request, send));
+        });
+        let sender = XNET.connect(client).await;
+        let mut sender = sender.ready().await.unwrap();
+        let (response, mut request) = sender.send_request(http::Request::new(()), false).unwrap();
+        let _body = response.await.unwrap();
+        if is_reset {
+            tokio::time::sleep(FAR).await;
+            assert_ne!(share.held(), 0);
+            request.send_reset(crate::Reason::CANCEL);
+        }
+        tokio::time::sleep(SETTLED).await;
+        assert_eq!(share.held(), 0, "{is_reset}");
     }
 }
