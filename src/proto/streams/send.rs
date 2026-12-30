@@ -450,6 +450,10 @@ impl Send {
             .recv_connection_window_update(frame.size_increment(), store, counts)
     }
 
+    pub fn credit_returned(&mut self, size: WindowSize, stream: &mut store::Ptr) {
+        self.prioritize.credit_returned(size, stream);
+    }
+
     pub fn recv_stream_window_update<B>(
         &mut self,
         sz: WindowSize,
@@ -547,6 +551,7 @@ impl Send {
         if let Some(val) = settings.initial_window_size() {
             let old_val = self.init_window_sz;
             self.init_window_sz = val;
+            self.prioritize.set_initial_window(val);
 
             match val.cmp(&old_val) {
                 Ordering::Less => {

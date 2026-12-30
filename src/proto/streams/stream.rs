@@ -47,6 +47,7 @@ pub(super) struct Stream {
 
     /// Send data flow control
     pub send_flow: FlowControl,
+    pub(super) unread: super::unread::Unread,
 
     /// Amount of send capacity that has been requested, but not yet allocated.
     pub requested_send_capacity: WindowSize,
@@ -207,6 +208,7 @@ impl Stream {
             next_pending_send: None,
             is_pending_send: false,
             send_flow,
+            unread: super::unread::Unread::new(),
             requested_send_capacity: 0,
             buffered_send_data: 0,
             send_task: None,

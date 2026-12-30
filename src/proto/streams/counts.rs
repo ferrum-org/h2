@@ -377,6 +377,7 @@ mod tests {
             browser: None,
             refuse_over_limit: false,
             peer_sized_data_frames: false,
+            unread_size: None,
         }
     }
 

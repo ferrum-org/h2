@@ -287,6 +287,11 @@ impl<B: Buf> SendStream<B> {
         self.inner.reserve_capacity(capacity as WindowSize)
     }
 
+    /// XRAY PATCH (section 41): whose share the DATA of this stream counts for.
+    pub fn unread_counts_for(&mut self, owner: crate::UnreadOwner) {
+        self.inner.unread_counts_for(owner)
+    }
+
     /// Returns the stream's current send capacity.
     ///
     /// This allows the caller to check the current amount of available capacity

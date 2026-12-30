@@ -983,6 +983,8 @@ impl Inner {
                     return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
                 }
 
+                let credit = frame.size_increment();
+                self.actions.send.credit_returned(credit, &mut stream);
                 let res = self
                     .actions
                     .send
@@ -1686,6 +1688,11 @@ impl<B> StreamRef<B> {
         me.actions
             .send
             .reserve_capacity(capacity, &mut stream, &mut me.counts)
+    }
+
+    pub fn unread_counts_for(&mut self, owner: super::UnreadOwner) {
+        let mut me = self.opaque.inner.lock().unwrap();
+        me.store.resolve(self.opaque.key).unread.owner = Some(owner);
     }
 
     /// Returns the stream's current send capacity.

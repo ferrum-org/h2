@@ -11,6 +11,7 @@ mod stream;
 #[allow(clippy::module_inception)]
 mod streams;
 mod supply;
+mod unread;
 
 pub(crate) use self::budget::NetworkWait;
 pub use self::budget::{ReceiveAccount, ReceiveBudget};
@@ -20,6 +21,8 @@ pub(crate) use self::send::PollReset;
 pub(crate) use self::streams::{
     Behind, DynStreams, OpaqueStreamRef, RecvOutcome, StreamRef, Streams,
 };
+
+pub use self::unread::{UnreadOwner, UnreadShare};
 
 use self::buffer::Buffer;
 use self::counts::Counts;
@@ -106,6 +109,7 @@ pub struct Config {
     /// XRAY PATCH: DATA frames up to the peer's `SETTINGS_MAX_FRAME_SIZE`
     /// instead of one TLS record (§8).
     pub peer_sized_data_frames: bool,
+    pub unread_size: Option<usize>,
 }
 
 trait DebugStructExt<'a, 'b> {
