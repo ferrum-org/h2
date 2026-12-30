@@ -866,7 +866,7 @@ does the same, so it must tell its probes apart and drop a lost one.
 - `client::Connection::narrow_window_with_budget(least)`: the connection's window is no
   larger than what is left of the unread budget, `least` at least: credit past that is
   owed and paid once there is room. So a window as wide as many streams need on a far
-  path (64 MiB over h2mux; with 16 MiB 16 downloads got 587 Mbit/s of 933 at 100 ms)
+  path (128 MiB over h2mux; with 16 MiB 16 downloads got 587 Mbit/s of 933 at 100 ms)
   holds past the budget what one of `least` would. Test:
   `a_wide_connection_narrows_as_what_nobody_reads_fills_the_budget`.
 - `client::SendRequest::overdraw()`: for a connection that may run out of credit when no
