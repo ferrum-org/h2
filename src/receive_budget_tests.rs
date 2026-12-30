@@ -1184,11 +1184,20 @@ async fn a_download_is_forgotten_once_its_taker_takes_nothing() {
 }
 
 async fn dial_narrowing(budget: &Arc<ReceiveBudget>, stream: usize, least: usize) -> Sender {
+    dial_wide(budget, stream, 32 * MIB, least).await
+}
+
+async fn dial_wide(
+    budget: &Arc<ReceiveBudget>,
+    stream: usize,
+    connection_window: usize,
+    least: usize,
+) -> Sender {
     let (io, server) = link(ROUND_TRIP);
     answer_sizes(server);
     let mut builder = client::Builder::new();
     builder.initial_window_size(stream as u32);
-    builder.initial_connection_window_size(32 * MIB as u32);
+    builder.initial_connection_window_size(connection_window as u32);
     builder.receive_budget(budget);
     let (sender, mut connection) = builder.handshake(io).await.unwrap();
     connection.grow_receive_windows(MAX as u32);
@@ -1240,6 +1249,26 @@ async fn a_wide_connection_narrows_as_what_nobody_reads_fills_the_budget() {
     let unread = |body: &mut RecvStream| body.flow_control().used_capacity();
     let held: usize = stopped.iter_mut().map(unread).sum();
     assert!((32 * MIB..=37 * MIB).contains(&held), "{held}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn wide_connections_share_what_is_left_of_the_budget() {
+    let budget = ReceiveBudget::new(32 * MIB);
+    let mut connections = Vec::new();
+    for _ in 0..4 {
+        connections.push(dial_wide(&budget, 2 * MIB, 8 * MIB, MIB).await);
+    }
+    assert_eq!(budget.open_connections(), 4);
+    let mut stopped = Vec::new();
+    for _ in 0..16 {
+        for sender in &connections {
+            stopped.push(download(sender, 4 * MIB).await);
+        }
+    }
+    tokio::time::sleep(2 * SECOND).await;
+    let unread = |body: &mut RecvStream| body.flow_control().used_capacity();
+    let held: usize = stopped.iter_mut().map(unread).sum();
+    assert!((30 * MIB..=48 * MIB).contains(&held), "{held}");
 }
 
 #[tokio::test(start_paused = true)]

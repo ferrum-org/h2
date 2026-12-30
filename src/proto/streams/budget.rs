@@ -246,6 +246,11 @@ impl ReceiveBudget {
         self.start.elapsed().as_secs() + 1
     }
 
+    /// How many connections use it.
+    pub fn open_connections(&self) -> usize {
+        self.holders.lock().unwrap().len()
+    }
+
     fn watch(self: &Arc<Self>) {
         if self.watched.load(SeqCst) || self.watched.swap(true, SeqCst) {
             return;
@@ -518,7 +523,8 @@ impl Account {
     }
 
     pub(super) fn room(&self) -> WindowSize {
-        self.budget.unread.free().min(MAX_WINDOW_SIZE as usize) as WindowSize
+        let part = self.budget.unread.free() / self.budget.open_connections().max(1);
+        part.min(MAX_WINDOW_SIZE as usize) as WindowSize
     }
 
     pub(super) fn is_over(&self) -> bool {

@@ -864,8 +864,12 @@ does the same, so it must tell its probes apart and drop a lost one.
   100 ms, 93 to 114 with it. Asking first keeps what nobody reads at 64 KiB each.
   Test: `past_a_full_budget_only_apps_that_read_grow_and_one_that_paused_makes_room`.
 - `client::Connection::narrow_window_with_budget(least)`: the connection's window is no
-  larger than what is left of the unread budget, `least` at least: credit past that is
-  owed and paid once there is room. So a window as wide as many streams need on a far
+  larger than its share of what is left of the unread budget (the rest over the number
+  of connections), `least` at least: credit past that is owed and paid once there is
+  room. With the whole rest for each, 210 forgotten downloads over 4 connections held
+  984 MiB instead of 602; test: `wide_connections_share_what_is_left_of_the_budget`. The
+  window a connection opens with cannot be taken back, so the caller sizes it by
+  `ReceiveBudget::open_connections`. So a window as wide as many streams need on a far
   path (128 MiB over h2mux; with 16 MiB 16 downloads got 587 Mbit/s of 933 at 100 ms)
   holds past the budget what one of `least` would. Test:
   `a_wide_connection_narrows_as_what_nobody_reads_fills_the_budget`.
