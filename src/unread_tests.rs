@@ -327,6 +327,50 @@ async fn a_client_that_raises_its_window_waits_for_a_larger_step() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn credit_given_before_a_window_was_raised_is_no_proof_after_it() {
+    let before = Credit {
+        window: 64 * KIB,
+        step: 16 * KIB,
+    };
+    let after = Credit {
+        window: 16 * MIB,
+        step: 4 * MIB,
+    };
+    let (client, server) = link(Duration::from_millis(40));
+    serve(server, 64 * MIB, Some(UnreadShare::new(SHARE)));
+    let (sender, mut connection) = client::Builder::new()
+        .initial_window_size(before.window as u32)
+        .initial_connection_window_size(1 << 30)
+        .eager_window_updates(true)
+        .handshake(client)
+        .await
+        .unwrap();
+    let (raise, raised) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = &mut connection => return,
+            _ = raised => connection.set_initial_window_size(after.window as u32).unwrap(),
+        }
+        let _ = connection.await;
+    });
+    let downloads = open_all(before, &sender, 12).await;
+    let mut downloads = all(downloads, |_| 512 * KIB).await;
+    raise.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    for download in &mut downloads {
+        download.next().await;
+        while download.owed > 0 {
+            download.next().await;
+        }
+        download.step = after.step;
+    }
+    tokio::time::sleep(SETTLED).await;
+    let mut live = downloads.split_off(8);
+    live.extend(open_all(after, &sender, 4).await);
+    all(live, |_| 30 * MIB).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn credit_given_by_the_clock_is_no_proof() {
     let share = UnreadShare::new(SHARE);
     let (client, server) = link(Duration::from_millis(40));
