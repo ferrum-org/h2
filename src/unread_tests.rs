@@ -55,6 +55,10 @@ fn link(round_trip: Duration) -> (DuplexStream, DuplexStream) {
 }
 
 fn serve(io: DuplexStream, size: usize, share: Option<Arc<UnreadShare>>) {
+    serve_slowly(io, 0, size, share);
+}
+
+fn serve_slowly(io: DuplexStream, mut slow: usize, size: usize, share: Option<Arc<UnreadShare>>) {
     tokio::spawn(async move {
         let mut builder = server::Builder::new();
         builder.max_concurrent_streams(1000);
@@ -69,12 +73,14 @@ fn serve(io: DuplexStream, size: usize, share: Option<Arc<UnreadShare>>) {
                 owner.set(share.clone()).unwrap();
                 send.unread_counts_for(owner);
             }
-            tokio::spawn(write(send, size));
+            let pause = Duration::from_millis(if slow > 0 { 500 } else { 0 });
+            slow = slow.saturating_sub(1);
+            tokio::spawn(write(send, size, pause));
         }
     });
 }
 
-async fn write(mut send: SendStream<Bytes>, size: usize) {
+async fn write(mut send: SendStream<Bytes>, size: usize, pause: Duration) {
     for _ in 0..size / CHUNK {
         if (send.send_data(Bytes::from(vec![0; CHUNK]), false)).is_err() {
             return;
@@ -82,6 +88,7 @@ async fn write(mut send: SendStream<Bytes>, size: usize) {
         while send.unsent() > 0 {
             tokio::time::sleep(Duration::from_micros(200)).await;
         }
+        tokio::time::sleep(pause).await;
     }
     let _ = send.send_data(Bytes::new(), true);
 }
@@ -224,6 +231,26 @@ async fn what_a_go_client_stopped_reading_stays_small() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn downloads_stopped_beside_a_fast_one_are_sent_no_more_than_a_step() {
+    let share = UnreadShare::new(SHARE);
+    let (client, server) = link(Duration::from_millis(40));
+    serve(server, 512 * MIB, Some(share.clone()));
+    let sender = CHROMIUM.connect(client).await;
+    let mut live = CHROMIUM.open(&sender).await;
+    let live = tokio::spawn(async move { while live.next().await.is_some() {} });
+    let mut unread = 0;
+    for _ in 0..16 {
+        let mut idle = CHROMIUM.open(&sender).await;
+        idle.read(6 * MIB).await;
+        tokio::time::sleep(FAR).await;
+        unread += idle.left_unread().await;
+    }
+    live.abort();
+    let most = SHARE + 16 * CHROMIUM.step;
+    assert!(unread < most, "{} KiB", unread / KIB);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_download_that_is_read_never_stands() {
     let halves = [512 * KIB, 6 * MIB, 32 * MIB, 64 * MIB].map(|window| Credit {
         window,
@@ -299,7 +326,7 @@ async fn a_client_that_raises_its_window_waits_for_a_larger_step() {
 async fn credit_given_by_the_clock_is_no_proof() {
     let share = UnreadShare::new(SHARE);
     let (client, server) = link(Duration::from_millis(40));
-    serve(server, 256 * MIB, Some(share.clone()));
+    serve_slowly(server, 4, 256 * MIB, Some(share.clone()));
     let browser = crate::BrowserReceive {
         credit: BrowserCredit::Chrome,
         stream_boost: 0,
@@ -311,14 +338,11 @@ async fn credit_given_by_the_clock_is_no_proof() {
     let handshake = builder.handshake::<_, Bytes>(client);
     let (sender, connection) = handshake.await.unwrap();
     tokio::spawn(connection);
-    let mut downloads = open_all(XNET, &sender, 12).await;
-    for _ in 0..80 {
-        for download in &mut downloads {
-            download.read(16 * KIB).await;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    let live = downloads.split_off(8);
+    let quiet = open_all(XNET, &sender, 4).await;
+    let _quiet = all(quiet, |_| 2 * MIB).await;
+    let _idle = open_all(XNET, &sender, 8).await;
+    tokio::time::sleep(SETTLED).await;
+    let live = open_all(XNET, &sender, 4).await;
     all(live, |_| 30 * MIB).await;
 }
 
@@ -340,8 +364,9 @@ async fn a_client_whose_step_shrinks_with_its_window_goes_on() {
         for download in &mut downloads {
             download.read(16 * KIB).await;
         }
+        tokio::time::sleep(FAR).await;
     }
-    let live = downloads.split_off(8);
+    let live = open_all(XNET, &sender, 4).await;
     all(live, |_| 30 * MIB).await;
 }
 
