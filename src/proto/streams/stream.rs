@@ -203,7 +203,7 @@ impl Stream {
             next_pending_send: None,
             is_pending_send: false,
             send_flow,
-            unread: Default::default(),
+            unread: super::unread::Unread::new(),
             requested_send_capacity: 0,
             buffered_send_data: 0,
             send_task: None,

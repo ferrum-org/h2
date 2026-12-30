@@ -45,12 +45,23 @@ impl Drop for Held {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Unread {
     pub(super) owner: Option<UnreadOwner>,
     held: Option<Held>,
-    credited_at: Option<Instant>,
+    credited_at: Instant,
     sent_before_raise: i64,
+}
+
+impl Unread {
+    pub(super) fn new() -> Self {
+        Unread {
+            owner: None,
+            held: None,
+            credited_at: Instant::now(),
+            sent_before_raise: 0,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -89,9 +100,9 @@ impl Credit {
             return;
         }
         let now = Instant::now();
-        let last = stream.unread.credited_at.replace(now);
+        let last = std::mem::replace(&mut stream.unread.credited_at, now);
         let is_of_old = stream.unread.sent_before_raise > 0;
-        let is_prompt = !is_of_old && last.is_some_and(|last| now - last < PROMPT);
+        let is_prompt = !is_of_old && now - last < PROMPT;
         stream.unread.sent_before_raise -= i64::from(credit).min(stream.unread.sent_before_raise);
         let unread = stream.send_flow.unread_of(self.initial).max(0) as usize;
         let least = match is_prompt {

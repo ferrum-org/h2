@@ -1089,8 +1089,8 @@ there.
     needs a third of the window when all it was sent is read, or no more than
     it had unread when it returned the credit;
   - the credit was given by the clock (Chromium, 5 s after the last). Credit a
-    second or more after the last of its stream shows no less than half the
-    window.
+    second or more after the last of its stream, or after the stream opened,
+    shows no less than half the window.
 
   | client | stream credit | a stream may have unread at least |
   |---|---|---|
