@@ -1062,3 +1062,51 @@ there.
   frame was copied at that size into the send queue, out of it, back into it
   with what the peer's frame size left over, and into the codec. It is 64 bytes
   now. One more allocation per header block.
+
+## 41. A client is sent less of what it leaves unread the more of it there is
+
+- `server::Builder::hold_unread`, `UnreadShare`, `UnreadOwner`,
+  `SendStream::unread_counts_for`, `SendResponse::unread_counts_for`.
+  `proto/streams/unread.rs`, hooks in `prioritize.rs`. Off by default.
+- Why: a window is what a client permits, not what it wants kept (RFC 9113
+  5.2.1, 6.9). Go clients keep every byte an app has not read: 4 MiB a stream
+  with x/net, 6 MiB with Chromium's windows. A dozen stopped downloads ended a
+  client that may have 50 MB (an iOS network extension).
+- A stream has unread what its client gave no credit for: the initial window
+  less the window that is left. All streams of one client, on all its
+  connections once their owner is known, count in one share of `size` bytes. A
+  stream is sent DATA while it has less unread than the share has left, as a
+  switch divides a shared buffer among its ports: one stream gets its whole
+  window, 4 get 4 MiB of 20 each, 16 get 1.2.
+- A stream is never held below the step its client returns credit by, nor below
+  256 KiB. So one that is read always gets credit again, and needs no wake from
+  others, no queue and no timer.
+- The step is taken from the credit, as the most a client can need, the least of
+  all its connection showed. A client that returned credit does so again once as
+  much is read, so the credit itself is enough, unless
+
+  - its step falls as its window empties (this crate: half of what is left). It
+    needs a third of the window when all it was sent is read, or no more than
+    it had unread when it returned the credit;
+  - the credit was given by the clock (Chromium, 5 s after the last). Credit a
+    second or more after the last of its stream shows no less than half the
+    window.
+
+  | client | stream credit | a stream may have unread at least |
+  |---|---|---|
+  | x/net (Xray-core to 26.11, sing-box, mihomo) | as read, from 4 KiB | 256 KiB |
+  | Xray-core 26.12.22 | as read, by half its 6 MiB less a 64th | 3.0 MiB |
+  | Chromium | by half the window, or after 5 s | 3.1 MiB |
+  | grpc-go | as read, by a quarter | 4.2 to 5.6 MiB of 16 |
+  | h2, hyper | by half of the window left | a third of the window |
+  | nginx (`grpc_pass`) | on arrival, by 1.5 GiB | no limit |
+
+- Until a connection's first credit, and for a client whose step is more than the
+  share, windows alone hold, and what its streams have unread counts for nothing.
+- A client that changes SETTINGS_INITIAL_WINDOW_SIZE (grpc-go, as it measures the
+  path) is taken to return credit by the same part of the new window.
+- Known limit: a client that returns credit by 3 MiB cannot be told a stopped
+  stream from a read one before that. Those it stopped keep up to a step each,
+  about 15 fit in 50 MB. Holding them to less stops streams that are read.
+- No frame is sent for it: a peer sees DATA come later, nothing else.
+- Tests: `unread_tests.rs`.

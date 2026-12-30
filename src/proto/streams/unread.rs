@@ -1,5 +1,4 @@
 use super::*;
-use crate::frame::DEFAULT_MAX_FRAME_SIZE;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use tokio::time::Instant;
@@ -78,16 +77,20 @@ impl Credit {
     }
 
     pub(super) fn returned(&mut self, stream: &mut Stream, credit: WindowSize) {
-        if self.own.is_none() || self.enough.is_some_and(|enough| enough <= LEAST) {
+        let window = self.initial as usize;
+        let is_known = |enough| enough <= LEAST.min(window / 3);
+        if self.own.is_none() || self.enough.is_some_and(is_known) {
             return;
         }
         let now = Instant::now();
         let last = stream.unread.credited_at.replace(now);
         let is_prompt = last.is_some_and(|last| now - last < PROMPT);
-        let half = self.initial as usize / 2 + DEFAULT_MAX_FRAME_SIZE as usize;
         let unread = stream.send_flow.unread_of(self.initial).max(0) as usize;
-        let least = if is_prompt { unread } else { half };
-        let enough = least.max(credit as usize);
+        let least = match is_prompt {
+            true => unread.min(window / 3),
+            false => window / 2,
+        };
+        let enough = least.max(credit as usize) + window / 64;
         self.enough = Some(self.enough.map_or(enough, |known| known.min(enough)));
     }
 

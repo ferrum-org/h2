@@ -234,18 +234,22 @@ async fn what_a_go_client_stopped_reading_stays_small() {
 async fn downloads_stopped_beside_a_fast_one_are_sent_no_more_than_a_step() {
     let share = UnreadShare::new(SHARE);
     let (client, server) = link(Duration::from_millis(40));
-    serve(server, 512 * MIB, Some(share.clone()));
+    serve(server, 8192 * MIB, Some(share.clone()));
     let sender = CHROMIUM.connect(client).await;
     let mut live = CHROMIUM.open(&sender).await;
     let live = tokio::spawn(async move { while live.next().await.is_some() {} });
-    let mut unread = 0;
+    let mut idle = Vec::new();
     for _ in 0..16 {
-        let mut idle = CHROMIUM.open(&sender).await;
-        idle.read(6 * MIB).await;
-        tokio::time::sleep(FAR).await;
-        unread += idle.left_unread().await;
+        let mut download = CHROMIUM.open(&sender).await;
+        download.read(6 * MIB).await;
+        idle.push(download);
+        tokio::time::sleep(SETTLED).await;
     }
     live.abort();
+    let mut unread = 0;
+    for download in &mut idle {
+        unread += download.left_unread().await;
+    }
     let most = SHARE + 16 * CHROMIUM.step;
     assert!(unread < most, "{} KiB", unread / KIB);
 }
