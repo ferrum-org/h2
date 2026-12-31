@@ -334,9 +334,17 @@ async fn downloads_are_as_fast_as_without_the_share() {
                     let (client, server) = link(Duration::from_millis(round_trip));
                     serve(server, 256 * MIB, is_held.then(|| UnreadShare::new(SHARE)));
                     let sender = credit.connect(client).await;
-                    let downloads = open_all(credit, &sender, live).await;
                     let start = Instant::now();
-                    all(downloads, |_| 128 * MIB / live).await;
+                    let mut reads = Vec::new();
+                    for _ in 0..live {
+                        let sender = sender.clone();
+                        reads.push(tokio::spawn(async move {
+                            credit.open(&sender).await.read(128 * MIB / live).await;
+                        }));
+                    }
+                    for read in reads {
+                        read.await.unwrap();
+                    }
                     took.push(start.elapsed().as_millis());
                 }
                 if took[1] > took[0] * 5 / 4 {
