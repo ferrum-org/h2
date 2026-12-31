@@ -954,7 +954,11 @@ does the same, so it must tell its probes apart and drop a lost one.
   the budget, not one part of it: with half of 8 MiB one download over a path of 150 ms
   got 210 Mbit/s instead of 270, and with all of it for each, two proxies held 54 MB
   instead of 44. Test:
-  `a_download_alone_may_take_nearly_all_of_a_small_budget_and_two_do_not`. What a window
+  `a_download_alone_may_take_nearly_all_of_a_small_budget_and_two_do_not`. Its connection
+  may widen by all that is left to promise as well: with half, one that opened with 4 MiB
+  stayed there, 206 Mbit/s of 272 at 150 ms, and one that opened with 12 MiB instead is
+  sent more than anyone reads (128 stopped videos held 42 MB, with 4 MiB 35). Test:
+  `a_connection_grows_as_wide_as_the_one_download_it_carries`. What a window
   grows by past that part comes out of `own` even where it only covers DATA the stream
   already holds, and what a stream gives back is shared bytes first: else a rest of `own`
   was lent again with every read, and 48 downloads read for 2 MiB and stopped held 52 MB.

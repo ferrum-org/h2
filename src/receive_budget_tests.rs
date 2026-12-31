@@ -2704,7 +2704,7 @@ async fn lowering(credit: BrowserCredit, budget: &Arc<ReceiveBudget>, io: Duplex
     let mut builder = with_browser_receive(receive, client::Builder::new);
     builder
         .initial_window_size(window as u32)
-        .initial_connection_window_size(12 * MIB as u32)
+        .initial_connection_window_size(4 * MIB as u32)
         .receive_budget(budget);
     let (sender, mut connection) = builder.handshake(io).await.unwrap();
     connection.grow_receive_windows(6 * MIB as u32);
@@ -2859,6 +2859,21 @@ async fn a_download_alone_may_take_nearly_all_of_a_small_budget_and_two_do_not()
         let held = held(&mut stopped);
         assert!((least..=most).contains(&held), "{streams}: {}", held / KIB);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_grows_as_wide_as_the_one_download_it_carries() {
+    let budget = small_budget(2 * MIB);
+    let round_trip = 3 * ROUND_TRIP;
+    let sender = dial_lowering_far(BrowserCredit::Chrome, &budget, round_trip).await;
+    let mut took = Vec::new();
+    for _ in 0..2 {
+        let from = tokio::time::Instant::now();
+        let mut body = download(&sender, format!("0/0/{}", 60 * MIB)).await;
+        assert!(whole_within(&mut body, 60 * MIB, 60 * SECOND).await);
+        took.push(from.elapsed().as_millis() / round_trip.as_millis());
+    }
+    assert!(took.iter().sum::<u128>() <= 40, "{took:?}");
 }
 
 #[tokio::test(start_paused = true)]
