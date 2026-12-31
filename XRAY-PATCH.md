@@ -921,10 +921,16 @@ does the same, so it must tell its probes apart and drop a lost one.
   (ferrum's `credit_as_target` holds up to half of the full window): 64 KiB
   never gets past it.
 - `client::Connection::lower_windows_with_budget(to)` (off by default): once the
-  budget is full, INITIAL_WINDOW_SIZE is `to` until half of it is free, for a client
+  budget is full and more than 8 streams hold `to` or more unread, INITIAL_WINDOW_SIZE is
+  `to` until half of the budget is free, for a client
   whose whole memory is a few dozen MiB (an iOS extension: 512 KiB, 96 KiB when full).
   With 512 KiB kept, 48 stopped downloads and 16 uploads held 21 MiB of unread DATA; with
-  96 KiB from the start every page over a far path was slower. It is lowered as above, but:
+  96 KiB from the start every page over a far path was slower. Six downloads that read
+  6 MiB and stopped fill 8 MiB as well, and pages beside them took 1.3 to 2.4 times as long
+  for 1 MiB less, so a few lower nothing. Tests:
+  `a_few_that_fill_the_budget_lower_no_window_and_more_of_them_do`,
+  `many_that_hold_a_lowered_window_lower_it_and_those_that_wait_do_not_count`.
+  It is lowered as above, but:
   - nothing is given back at once, neither to a stream that waits nor to one opened
     since: 416 KiB each for five idle ones was all that readers have past the budget,
     and one that stopped after it held it. A stream that runs out of its window grows
@@ -936,9 +942,10 @@ does the same, so it must tell its probes apart and drop a lost one.
     `a_reader_that_waits_goes_on_after_its_window_is_lowered`;
   - `Recv::stream_boost` is not sent (Firefox), and `short` counts it, so the stream has
     it once the window is raised;
-  - past `most_unread` the connection still has 256 KiB for those that read
-    (`owed_to_readers`): what stopped takes 96 KiB at most and the rest passes. Test:
-    `a_connection_spent_to_the_last_byte_before_the_windows_are_lowered_goes_on`.
+  - past `most_unread` the connection still has 256 KiB for those that read, lowered or not
+    (`owed_to_readers`): what stopped takes no more than its window and the rest passes.
+    Tests: `a_connection_spent_to_the_last_byte_before_the_windows_are_lowered_goes_on`,
+    `a_few_large_and_many_small_that_took_a_connection_leave_some_to_a_reader`.
   A connection learns that the budget is full from its next DATA, so a quiet one opens
   its next stream with the full window.
 - `ReceiveBudget::with_own_for_all(.., own)`: what connections have past the budget (1 MiB

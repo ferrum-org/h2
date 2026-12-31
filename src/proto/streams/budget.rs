@@ -21,6 +21,7 @@ const WAITED_PART: u32 = 4;
 const STREAM_PART: usize = 4;
 const NOT_FOR_GROWTH: usize = 8;
 const SHARE: usize = 256 << 10;
+const FEW_STAND: usize = 8;
 const COUNTED_EVERY: usize = 64 << 10;
 const UNREAD_FOR: Duration = Duration::from_secs(30);
 const TAKERS_ASKED_EVERY: Duration = Duration::from_secs(15);
@@ -80,6 +81,7 @@ pub struct ReceiveBudget {
     promised: Pool,
     unread_seconds: u64,
     own: Option<Pool>,
+    standing: AtomicUsize,
     silent: Mutex<Silent>,
     start: Instant,
     freed: Notify,
@@ -235,6 +237,7 @@ impl ReceiveBudget {
             most_unread,
             promised: Pool::new(size),
             unread_seconds: unread_for.as_secs() + 1,
+            standing: Default::default(),
             silent: Default::default(),
             start: Instant::now(),
             freed: Notify::new(),
@@ -489,6 +492,26 @@ impl NetworkWait {
     }
 }
 
+/// A stream that holds a lowered window or more unread.
+#[derive(Debug)]
+pub(super) struct Standing {
+    budget: Arc<ReceiveBudget>,
+}
+
+impl Standing {
+    pub(super) fn new(account: &Account) -> Self {
+        let budget = account.budget.clone();
+        budget.standing.fetch_add(1, SeqCst);
+        Standing { budget }
+    }
+}
+
+impl Drop for Standing {
+    fn drop(&mut self) {
+        self.budget.standing.fetch_sub(1, SeqCst);
+    }
+}
+
 /// What a connection lends its streams past the budget.
 #[derive(Debug)]
 struct Own {
@@ -602,6 +625,10 @@ impl Account {
 
     pub(super) fn is_over(&self) -> bool {
         self.unread > SHARE && self.budget.unread.is_full()
+    }
+
+    pub(super) fn is_full_of_many(&self) -> bool {
+        self.is_over() && self.budget.standing.load(SeqCst) > FEW_STAND
     }
 
     pub(super) fn is_refused(&self) -> bool {

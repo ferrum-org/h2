@@ -1,4 +1,4 @@
-use super::budget::{Account, Pace, Turn, Unread};
+use super::budget::{Account, Pace, Standing, Turn, Unread};
 use super::supply::Supply;
 use super::*;
 use crate::codec::UserError;
@@ -713,11 +713,11 @@ impl Recv {
         }
     }
 
-    /// While new streams get the lowered window, the streams that stopped fit
-    /// what is left to them in the connection's window and those that read
-    /// still have some of it.
+    /// The streams that stopped take what is left to them in the connection's
+    /// window, less each since it is lowered, and those that read still have
+    /// some of it.
     fn owed_to_readers(&self) -> WindowSize {
-        if self.lowered_to.is_none() || !self.is_lowered() {
+        if self.lowered_to.is_none() {
             return 0;
         }
         let window = self.flow.available().as_size();
@@ -768,6 +768,17 @@ impl Recv {
         }
     }
 
+    fn count_standing(&self, stream: &mut Stream) {
+        let Some(lowered) = self.lowered_to else {
+            return;
+        };
+        let stands = stream.in_flight_recv_data >= lowered;
+        if stands != stream.standing.is_some() {
+            let account = self.account.as_ref().filter(|_| stands);
+            stream.standing = account.map(Standing::new);
+        }
+    }
+
     fn wake_to_announce(&mut self, task: &mut Option<Waker>) {
         if self.note_initial_window() {
             if let Some(task) = task.take() {
@@ -797,6 +808,7 @@ impl Recv {
 
         // Decrement in-flight data
         stream.in_flight_recv_data -= capacity;
+        self.count_standing(stream);
 
         // Assign capacity to stream
         // TODO: proper error handling
@@ -1020,7 +1032,7 @@ impl Recv {
         if self.lowered_to.is_some() {
             let window = match self.is_lowered() {
                 true if !account.is_half_spent() => self.full_init_window_sz,
-                false if account.is_over() => self.lowered_window(),
+                false if account.is_full_of_many() => self.lowered_window(),
                 _ => return None,
             };
             return Some(window).filter(|&window| window != self.init_window_sz);
@@ -1432,6 +1444,7 @@ impl Recv {
 
         // Track the data as in-flight
         stream.in_flight_recv_data += sz;
+        self.count_standing(stream);
         self.unread += sz as u64;
         self.note_initial_window();
         let paid = match &mut self.account {
@@ -1692,6 +1705,7 @@ impl Recv {
             self.unread -= to_release as u64;
             self.pay_for(to_release, stream, task);
         }
+        self.count_standing(stream);
         stream.settle();
         self.count_unread();
         self.wake_to_announce(task);

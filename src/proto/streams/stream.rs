@@ -1,6 +1,6 @@
 use crate::Reason;
 
-use super::budget::{Loan, Taker};
+use super::budget::{Loan, Standing, Taker};
 use super::supply::Supply;
 use super::*;
 
@@ -103,6 +103,7 @@ pub(super) struct Stream {
 
     pub loan: Loan,
     pub unread_since: Option<u64>,
+    pub standing: Option<Standing>,
     pub taker: Option<Taker>,
 
     pub supply: Supply,
@@ -229,6 +230,7 @@ impl Stream {
             in_flight_recv_data: 0,
             loan: Loan::default(),
             unread_since: None,
+            standing: None,
             taker: None,
             supply: Supply::default(),
             conn_owed: 0,

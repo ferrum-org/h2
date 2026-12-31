@@ -1460,7 +1460,7 @@ where
     }
 
     /// XRAY PATCH (section 31): from now on, once the receive budget is full
-    /// and until half of it is free, `INITIAL_WINDOW_SIZE` is `to`, and the rest
+    /// with more than 8 streams and until half of it is free, `INITIAL_WINDOW_SIZE` is `to`, and the rest
     /// of a stream's window comes out of the budget as the stream is read.
     pub fn lower_windows_with_budget(&mut self, to: u32) {
         assert!(to <= proto::MAX_WINDOW_SIZE);

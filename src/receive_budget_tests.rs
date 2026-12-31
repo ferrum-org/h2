@@ -2777,6 +2777,97 @@ async fn a_new_stream_starts_small_while_the_budget_is_full_and_whole_once_it_is
     }
 }
 
+async fn read_and_stopped(sender: &Sender, streams: usize, read: usize) -> Vec<RecvStream> {
+    let mut stopped = Vec::new();
+    for _ in 0..streams {
+        let mut app = App::open(sender, format!("0/0/{}", 64 * MIB)).await;
+        stopped.push(tokio::spawn(async move {
+            app.relay(read, true).await;
+            app.body
+        }));
+    }
+    let mut bodies = Vec::new();
+    for app in stopped {
+        bodies.push(app.await.unwrap());
+    }
+    tokio::time::sleep(SECOND).await;
+    bodies
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_few_that_fill_the_budget_lower_no_window_and_more_of_them_do() {
+    for credit in [BrowserCredit::Chrome, BrowserCredit::Firefox] {
+        for (streams, opens_with) in [(6, FULL), (10, LOWERED)] {
+            let budget = small_budget(2 * MIB);
+            let sender = dial_lowering(credit, &budget).await;
+            let mut stopped = Vec::new();
+            let other = dial_lowering(credit, &budget).await;
+            for sender in [&other, &sender] {
+                stopped.extend(read_and_stopped(sender, streams / 2, 6 * MIB).await);
+            }
+            assert!(held(&mut stopped) > 7 * MIB, "{}", held(&mut stopped));
+            for _ in 0..12 {
+                let brief = download(&sender, format!("0/0/{}", 4 * MIB)).await;
+                tokio::time::sleep(SECOND).await;
+                drop(brief);
+                let mut told = download(&sender, format!("0/0/{}", 2 * MIB)).await;
+                assert!(whole_within(&mut told, 2 * MIB, 60 * SECOND).await);
+            }
+            let mut late = [download(&sender, format!("0/0/{}", 4 * MIB)).await];
+            tokio::time::sleep(SECOND).await;
+            assert_eq!(held(&mut late), opens_with, "{streams}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_that_hold_a_lowered_window_lower_it_and_those_that_wait_do_not_count() {
+    let budget = small_budget(2 * MIB);
+    let sender = dial_lowering(BrowserCredit::Chrome, &budget).await;
+    let mut waiting = Vec::new();
+    for _ in 0..12 {
+        let mut body = download(&sender, format!("{}/600000/1", 256 * KIB)).await;
+        tokio::time::sleep(SECOND).await;
+        read(&mut body, 256 * KIB).await;
+        waiting.push(body);
+    }
+    let _large = read_and_stopped(&sender, 6, 6 * MIB).await;
+    let mut late = vec![download(&sender, format!("0/0/{}", 4 * MIB)).await];
+    tokio::time::sleep(SECOND).await;
+    assert_eq!(held(&mut late), FULL);
+
+    let budget = small_budget(2 * MIB);
+    let sender = dial_lowering(BrowserCredit::Chrome, &budget).await;
+    let mut small = Vec::new();
+    for _ in 0..80 {
+        small.push(download(&sender, format!("0/0/{}", LOWERED + 32 * KIB)).await);
+    }
+    tokio::time::sleep(SECOND).await;
+    for _ in 0..2 {
+        late.push(download(&sender, format!("0/0/{}", 4 * MIB)).await);
+        tokio::time::sleep(SECOND).await;
+    }
+    assert!(held(&mut late[2..]) <= LOWERED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_few_large_and_many_small_that_took_a_connection_leave_some_to_a_reader() {
+    for credit in [BrowserCredit::Chrome, BrowserCredit::Firefox] {
+        let budget = small_budget(2 * MIB);
+        let sender = dial_lowering(credit, &budget).await;
+        let _large = read_and_stopped(&sender, 6, 6 * MIB).await;
+        let mut small = Vec::new();
+        for _ in 0..90 {
+            small.push(download(&sender, format!("0/0/{}", LOWERED - KIB)).await);
+        }
+        tokio::time::sleep(SECOND).await;
+        for _ in 0..3 {
+            let mut page = download(&sender, format!("0/0/{}", 2 * MIB)).await;
+            assert!(whole_within(&mut page, 2 * MIB, 10 * SECOND).await);
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn who_reads_gets_all_of_it_whatever_the_others_do_to_the_windows() {
     for seed in 0..60 {
@@ -3071,6 +3162,9 @@ async fn a_connection_spent_to_the_last_byte_before_the_windows_are_lowered_goes
                     server.data(2 * stream + 1, 4 * MIB).await;
                 }
                 server.hear().await;
+            }
+            for stream in 1..65 {
+                server.data(2 * stream + 1, 4 * MIB).await;
             }
             assert_eq!(server.connection, 0);
             server.acknowledge().await;
