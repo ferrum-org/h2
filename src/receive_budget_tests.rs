@@ -1220,8 +1220,12 @@ struct App {
 
 impl App {
     async fn download(sender: &Sender, size: usize) -> Self {
+        Self::open(sender, size).await
+    }
+
+    async fn open(sender: &Sender, path: impl std::fmt::Display) -> Self {
         let mut sender = sender.clone().ready().await.unwrap();
-        let request = http::Request::get(format!("https://localhost/{size}"));
+        let request = http::Request::get(format!("https://localhost/{path}"));
         let (mut response, _) = (sender.send_request(request.body(()).unwrap(), true)).unwrap();
         let taken = Arc::new(AtomicU64::new(0));
         let seen = taken.clone();
@@ -2643,4 +2647,463 @@ async fn waves_of_uploads_that_freeze_cost_none_of_them_its_stream() {
     for response in kept.iter_mut().flat_map(|(_, responses, _)| responses) {
         assert!(std::future::Future::poll(std::pin::Pin::new(response), &mut cx).is_pending());
     }
+}
+
+const LOWERED: usize = 96 * KIB;
+const FULL: usize = 512 * KIB;
+
+fn small_budget(own: usize) -> Arc<ReceiveBudget> {
+    ReceiveBudget::with_own_for_all(8 * MIB, 8 * MIB, 120 * SECOND, 2, Some(own))
+}
+
+fn answer_in_two(server: DuplexStream) {
+    tokio::spawn(async move {
+        let mut connection = server::handshake(server).await.unwrap();
+        while let Some(Ok((request, mut respond))) = connection.accept().await {
+            let mut sizes = request.uri().path()[1..].split('/');
+            let mut next = || sizes.next().unwrap().parse::<usize>().unwrap();
+            let (first, pause, rest) = (next(), next() as u32, next());
+            let send = respond.send_response(http::Response::new(()), false);
+            tokio::spawn(async move {
+                let mut send = send.unwrap();
+                if first == 0 || write(&mut send, vec![0; first].into()).await {
+                    tokio::time::sleep(pause * Duration::from_millis(1)).await;
+                    if write(&mut send, vec![0; rest].into()).await {
+                        let _ended = send.send_data(Bytes::new(), true);
+                    }
+                }
+            });
+        }
+    });
+}
+
+async fn dial_lowering(credit: BrowserCredit, budget: &Arc<ReceiveBudget>) -> Sender {
+    dial_lowering_far(credit, budget, ROUND_TRIP).await
+}
+
+async fn dial_lowering_far(
+    credit: BrowserCredit,
+    budget: &Arc<ReceiveBudget>,
+    round_trip: Duration,
+) -> Sender {
+    let (io, server) = link(round_trip);
+    answer_in_two(server);
+    lowering(credit, budget, io).await
+}
+
+async fn lowering(credit: BrowserCredit, budget: &Arc<ReceiveBudget>, io: DuplexStream) -> Sender {
+    let window = match credit {
+        BrowserCredit::Chrome => FULL,
+        BrowserCredit::Firefox => 128 * KIB,
+    };
+    let receive = BrowserReceive {
+        credit,
+        stream_boost: (FULL - window) as u32,
+        header_list: None,
+    };
+    let mut builder = with_browser_receive(receive, client::Builder::new);
+    builder
+        .initial_window_size(window as u32)
+        .initial_connection_window_size(8 * MIB as u32)
+        .receive_budget(budget);
+    let (sender, mut connection) = builder.handshake(io).await.unwrap();
+    connection.grow_receive_windows(4 * MIB as u32);
+    connection.lower_windows_with_budget(LOWERED as u32);
+    tokio::spawn(connection);
+    sender
+}
+
+async fn fill(budget: &Arc<ReceiveBudget>) -> Vec<RecvStream> {
+    let mut stopped = Vec::new();
+    for _ in 0..2 {
+        let sender = dial_lowering(BrowserCredit::Chrome, budget).await;
+        for _ in 0..12 {
+            stopped.push(download(&sender, format!("0/0/{}", 4 * MIB)).await);
+        }
+    }
+    tokio::time::sleep(SECOND).await;
+    stopped
+}
+
+async fn whole_within(body: &mut RecvStream, size: usize, wait: Duration) -> bool {
+    matches!(
+        tokio::time::timeout(wait, is_whole(body, size)).await,
+        Ok(true)
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_that_waits_goes_on_after_its_window_is_lowered() {
+    for credit in [BrowserCredit::Chrome, BrowserCredit::Firefox] {
+        for came in [100 * KIB, 200 * KIB, 250 * KIB] {
+            let budget = small_budget(MIB);
+            let sender = dial_lowering(credit, &budget).await;
+            let mut body = download(&sender, format!("{came}/20000/{}", 2 * MIB)).await;
+            let reader = tokio::spawn(async move {
+                let whole = whole_within(&mut body, came + 2 * MIB, 60 * SECOND).await;
+                whole
+            });
+            tokio::time::sleep(SECOND).await;
+            let mut stopped = Vec::new();
+            for _ in 0..12 {
+                stopped.push(download(&sender, format!("0/0/{}", 4 * MIB)).await);
+            }
+            let _others = fill(&budget).await;
+            assert!(reader.await.unwrap(), "{came}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_stream_starts_small_while_the_budget_is_full_and_whole_once_it_is_read() {
+    for credit in [BrowserCredit::Chrome, BrowserCredit::Firefox] {
+        let budget = small_budget(MIB);
+        let sender = dial_lowering(credit, &budget).await;
+        let mut first = [download(&sender, format!("0/0/{}", 4 * MIB)).await];
+        tokio::time::sleep(SECOND).await;
+        assert_eq!(held(&mut first), FULL);
+        let stopped = fill(&budget).await;
+        let told = download(&sender, format!("0/0/{}", 4 * MIB)).await;
+        tokio::time::sleep(SECOND).await;
+        let mut late = [download(&sender, format!("0/0/{}", 4 * MIB)).await];
+        tokio::time::sleep(SECOND).await;
+        assert!(held(&mut late) <= LOWERED, "{}", held(&mut late));
+        assert!(whole_within(&mut late[0], 4 * MIB, 60 * SECOND).await);
+        drop((first, told, late, stopped));
+        tokio::time::sleep(SECOND).await;
+        let mut again = [download(&sender, format!("0/0/{}", 4 * MIB)).await];
+        tokio::time::sleep(SECOND).await;
+        assert_eq!(held(&mut again), FULL);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn who_reads_gets_all_of_it_whatever_the_others_do_to_the_windows() {
+    for seed in 0..60 {
+        let mut dice = Dice(seed * 7919 + 1);
+        let credit = [BrowserCredit::Chrome, BrowserCredit::Firefox][seed as usize % 2];
+        let budget = small_budget(MIB << dice.roll(2));
+        let senders = [
+            dial_lowering(credit, &budget).await,
+            dial_lowering(credit, &budget).await,
+        ];
+        let (mut stopped, mut readers) = (Vec::new(), Vec::new());
+        for _ in 0..80 {
+            let sender = &senders[dice.roll(2)];
+            let (first, pause) = (dice.roll(400) * KIB, dice.roll(4000));
+            let size = (1 + dice.roll(3000)) * KIB;
+            let mut body = download(sender, format!("{first}/{pause}/{size}")).await;
+            match dice.roll(4) {
+                0 | 1 => stopped.push(body),
+                2 => readers.push(tokio::spawn(async move {
+                    whole_within(&mut body, first + size, 300 * SECOND).await
+                })),
+                _ if !stopped.is_empty() => {
+                    let at = dice.roll(stopped.len());
+                    drop(stopped.swap_remove(at));
+                }
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_millis(dice.roll(300) as u64)).await;
+        }
+        for reader in readers {
+            assert!(reader.await.unwrap(), "seed {seed}");
+        }
+    }
+}
+
+async fn held_by_those_who_read_and_stopped(own: Option<usize>) -> usize {
+    let budget = ReceiveBudget::with_own_for_all(8 * MIB, 8 * MIB, 120 * SECOND, 2, own);
+    let _stopped = fill(&budget).await;
+    let mut apps = Vec::new();
+    for _ in 0..6 {
+        let sender = dial_lowering(BrowserCredit::Chrome, &budget).await;
+        let mut app = App::open(&sender, format!("0/0/{}", 64 * MIB)).await;
+        apps.push(tokio::spawn(async move {
+            app.relay(16 * MIB, true).await;
+            app.body
+        }));
+    }
+    let mut bodies = Vec::new();
+    for app in apps {
+        bodies.push(app.await.unwrap());
+    }
+    tokio::time::sleep(SECOND).await;
+    held(&mut bodies)
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_connections_have_past_the_budget_is_one_for_all_of_them() {
+    let each = held_by_those_who_read_and_stopped(None).await;
+    let of_all = held_by_those_who_read_and_stopped(Some(MIB)).await;
+    assert!(of_all <= 6 * FULL + MIB, "{of_all}");
+    assert!(each >= 2 * of_all, "{each} {of_all}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn streams_that_only_wait_leave_what_readers_have_to_one_that_reads() {
+    let budget = small_budget(MIB);
+    let sender = dial_lowering(BrowserCredit::Chrome, &budget).await;
+    let mut calls = Vec::new();
+    for _ in 0..12 {
+        let mut body = download(&sender, format!("{}/600000/1", KIB)).await;
+        calls.push(tokio::spawn(
+            async move { is_whole(&mut body, KIB + 1).await },
+        ));
+    }
+    let _stopped = fill(&budget).await;
+    let _told = download(&sender, format!("0/0/{}", 4 * MIB)).await;
+    tokio::time::sleep(SECOND).await;
+    let mut video = download(&sender, format!("0/0/{}", 16 * MIB)).await;
+    let started = Instant::now();
+    assert!(whole_within(&mut video, 16 * MIB, 60 * SECOND).await);
+    let took = started.elapsed();
+    assert!(took < 6 * SECOND, "{took:?}");
+}
+
+async fn told_the_budget_is_full(
+    credit: BrowserCredit,
+    budget: &Arc<ReceiveBudget>,
+) -> (Sender, Vec<RecvStream>) {
+    let sender = dial_lowering(credit, budget).await;
+    let mut stopped = fill(budget).await;
+    stopped.push(download(&sender, format!("0/0/{}", 4 * MIB)).await);
+    tokio::time::sleep(SECOND).await;
+    (sender, stopped)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_goes_on_beside_streams_that_took_its_whole_connection() {
+    for credit in [BrowserCredit::Chrome, BrowserCredit::Firefox] {
+        for (rounds, round_trip) in [(1, ROUND_TRIP), (4, ROUND_TRIP), (1, 2 * SECOND)] {
+            let budget = small_budget(MIB);
+            let sender = dial_lowering_far(credit, &budget, round_trip).await;
+            let path = format!("{}/3000/{}", 64 * KIB, 4 * MIB);
+            let mut video = download(&sender, path).await;
+            let size = 4 * MIB + 64 * KIB;
+            let reader = tokio::spawn(async move { is_whole(&mut video, size).await });
+            let mut opened = Vec::new();
+            for _ in 0..rounds {
+                for _ in 0..64 / rounds {
+                    let sender = sender.clone();
+                    opened.push(tokio::spawn(async move {
+                        download(&sender, format!("0/0/{}", 4 * MIB)).await
+                    }));
+                }
+                tokio::time::sleep(SECOND / 5).await;
+            }
+            let read = tokio::time::timeout(30 * SECOND + 60 * round_trip, reader).await;
+            assert!(read.is_ok_and(|whole| whole.unwrap()), "{rounds}");
+            assert_eq!(opened.len(), 64);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_opened_small_has_its_whole_window_for_good_once_there_is_room() {
+    for credit in [BrowserCredit::Chrome, BrowserCredit::Firefox] {
+        let budget = small_budget(MIB);
+        let (sender, stopped) = told_the_budget_is_full(credit, &budget).await;
+        let path = format!("{}/5000/{}", 16 * KIB, 4 * MIB);
+        let mut late = [download(&sender, path).await];
+        read(&mut late[0], 16 * KIB).await;
+        drop(stopped);
+        let mut again = [download(&sender, "0/0/1").await];
+        assert!(is_whole(&mut again[0], 1).await);
+        tokio::time::sleep(SECOND).await;
+        read(&mut late[0], 16 * KIB).await;
+        for size in [0, FULL] {
+            read(&mut late[0], size).await;
+            tokio::time::sleep(SECOND).await;
+            let held = held(&mut late);
+            assert!(held > 470 * KIB, "{held} after {size}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_small_window_doubles_and_does_not_leap_to_the_whole_one() {
+    let budget = small_budget(4 * MIB);
+    let (sender, _stopped) = told_the_budget_is_full(BrowserCredit::Chrome, &budget).await;
+    let mut late = [download(&sender, format!("0/0/{}", 4 * MIB)).await];
+    read(&mut late[0], LOWERED + 32 * KIB).await;
+    tokio::time::sleep(SECOND).await;
+    let held = held(&mut late);
+    assert!((LOWERED..=2 * LOWERED).contains(&held), "{held}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_little_room_does_not_widen_the_windows_again() {
+    let budget = small_budget(MIB);
+    let (sender, mut stopped) = told_the_budget_is_full(BrowserCredit::Chrome, &budget).await;
+    while held(&mut stopped) > 6 * MIB {
+        stopped.pop();
+    }
+    tokio::time::sleep(SECOND).await;
+    let mut told = download(&sender, "0/0/1").await;
+    assert!(is_whole(&mut told, 1).await);
+    tokio::time::sleep(SECOND).await;
+    let mut late = [download(&sender, format!("0/0/{}", 4 * MIB)).await];
+    tokio::time::sleep(SECOND).await;
+    assert!(held(&mut late) <= LOWERED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_a_reader_had_past_the_budget_is_there_for_the_next_one() {
+    let budget = small_budget(MIB);
+    let (sender, _stopped) = told_the_budget_is_full(BrowserCredit::Chrome, &budget).await;
+    let mut took = Vec::new();
+    for _ in 0..12 {
+        let started = Instant::now();
+        let mut body = download(&sender, format!("0/0/{}", 8 * MIB)).await;
+        assert!(is_whole(&mut body, 8 * MIB).await);
+        took.push(started.elapsed());
+    }
+    assert!(took[11] < took[0] * 5 / 4, "{took:?}");
+}
+
+struct RawServer {
+    io: DuplexStream,
+    connection: i64,
+    initial: i64,
+    windows: Vec<i64>,
+    unacknowledged: Vec<i64>,
+}
+
+impl RawServer {
+    async fn accept(io: DuplexStream) -> Self {
+        let mut server = RawServer {
+            io,
+            connection: 65_535,
+            initial: 65_535,
+            windows: Vec::new(),
+            unacknowledged: Vec::new(),
+        };
+        server.io.read_exact(&mut [0; 24]).await.unwrap();
+        server.send(4, 0, 0, &[]).await;
+        server
+    }
+
+    async fn send(&mut self, kind: u8, flags: u8, stream: usize, payload: &[u8]) {
+        let mut frame = (payload.len() as u32).to_be_bytes()[1..].to_vec();
+        frame.extend([kind, flags]);
+        frame.extend((stream as u32).to_be_bytes());
+        frame.extend(payload);
+        self.io.write_all(&frame).await.unwrap();
+    }
+
+    async fn acknowledge(&mut self) {
+        for initial in std::mem::take(&mut self.unacknowledged) {
+            for window in &mut self.windows {
+                *window += initial - self.initial;
+            }
+            self.initial = initial;
+            self.send(4, 1, 0, &[]).await;
+        }
+    }
+
+    async fn hear(&mut self) {
+        let mut head = [0; 9];
+        while tokio::time::timeout(SECOND, self.io.read_exact(&mut head))
+            .await
+            .is_ok_and(|read| read.is_ok())
+        {
+            let number = |at: &[u8]| u32::from_be_bytes(at[..4].try_into().unwrap());
+            let mut payload = vec![0; (number(&head) >> 8) as usize];
+            self.io.read_exact(&mut payload).await.unwrap();
+            let stream = number(&head[5..]) as usize;
+            match head[3] {
+                1 => {
+                    self.windows.push(self.initial);
+                    self.send(1, 4, stream, &[0x88]).await;
+                }
+                4 if head[4] == 0 => {
+                    let initial = payload.chunks(6).find(|entry| entry[1] == 4);
+                    let initial = initial.map_or(self.initial, |at| number(&at[2..]).into());
+                    self.unacknowledged.push(initial);
+                }
+                8 if stream == 0 => self.connection += i64::from(number(&payload)),
+                8 => self.windows[stream / 2] += i64::from(number(&payload)),
+                _ => {}
+            }
+        }
+    }
+
+    async fn offer(&mut self, stream: usize, size: usize) -> usize {
+        let mut sent = 0;
+        for _ in 0..40 {
+            sent += self.data(stream, size - sent).await;
+            self.hear().await;
+        }
+        sent
+    }
+
+    async fn data(&mut self, stream: usize, most: usize) -> usize {
+        let mut sent = 0;
+        while sent < most {
+            let room = self.connection.min(self.windows[stream / 2]).max(0) as usize;
+            let len = room.min(16 * KIB).min(most - sent);
+            if len == 0 {
+                break;
+            }
+            self.connection -= len as i64;
+            self.windows[stream / 2] -= len as i64;
+            self.send(0, 0, stream, &vec![0; len]).await;
+            sent += len;
+        }
+        sent
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_spent_to_the_last_byte_before_the_windows_are_lowered_goes_on() {
+    for credit in [BrowserCredit::Chrome, BrowserCredit::Firefox] {
+        let (io, server) = link(ROUND_TRIP);
+        let server = tokio::spawn(async move {
+            let mut server = RawServer::accept(server).await;
+            server.hear().await;
+            server.acknowledge().await;
+            while server.windows.len() < 65 {
+                server.hear().await;
+            }
+            for _ in 0..4 {
+                for stream in 1..65 {
+                    server.data(2 * stream + 1, 4 * MIB).await;
+                }
+                server.hear().await;
+            }
+            assert_eq!(server.connection, 0);
+            server.acknowledge().await;
+            let first = server.offer(1, MIB).await;
+            while server.windows.len() < 129 {
+                server.hear().await;
+            }
+            for _ in 0..40 {
+                for stream in 65..129 {
+                    server.data(2 * stream + 1, 4 * MIB).await;
+                }
+                server.hear().await;
+            }
+            (first, server.offer(1, MIB).await)
+        });
+        let budget = small_budget(MIB);
+        let sender = lowering(credit, &budget, io).await;
+        let mut video = download(&sender, 0).await;
+        tokio::spawn(async move { while read_some(&mut video).await {} });
+        let mut stopped = Vec::new();
+        for wave in [0, 100] {
+            tokio::time::sleep(wave * SECOND).await;
+            for _ in 0..64 {
+                stopped.push(download(&sender, 0).await);
+            }
+        }
+        assert_eq!(server.await.unwrap(), (MIB, MIB));
+    }
+}
+
+async fn read_some(body: &mut RecvStream) -> bool {
+    let Some(Ok(data)) = body.data().await else {
+        return false;
+    };
+    body.flow_control().release_capacity(data.len()).is_ok()
 }

@@ -213,6 +213,11 @@ where
         me.actions.recv.lend_lowered_windows();
     }
 
+    pub fn lower_windows_with_budget(&self, to: WindowSize) {
+        let mut me = self.inner.lock().unwrap();
+        me.actions.recv.lower_windows_with_budget(to);
+    }
+
     pub fn due(&self) -> Arc<Due> {
         self.inner.lock().unwrap().actions.recv.due.clone()
     }
@@ -456,6 +461,7 @@ where
             });
         }
 
+        me.actions.recv.open_window(&mut stream);
         let mut stream = me.store.insert(stream.id, stream);
 
         let sent = me.actions.send.send_headers(

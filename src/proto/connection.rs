@@ -211,6 +211,10 @@ where
         self.inner.streams.stalled_past(unread);
     }
 
+    pub(crate) fn lower_windows_with_budget(&self, to: WindowSize) {
+        self.inner.streams.lower_windows_with_budget(to);
+    }
+
     pub(crate) fn lend_lowered_windows(&self) {
         self.inner.streams.lend_lowered_windows();
     }

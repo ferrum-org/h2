@@ -25,6 +25,8 @@ const LOWERED_WINDOW: WindowSize = 16 << 10;
 /// A stream's own part of the full one, where the rest is lent.
 const LENT_PAST: WindowSize = 64 << 10;
 
+const LEFT_FOR_READERS: WindowSize = 256 << 10;
+
 #[derive(Debug, Default)]
 pub(crate) struct Due {
     initial_window: AtomicBool,
@@ -63,6 +65,8 @@ pub(super) struct Recv {
     full_init_window_sz: WindowSize,
 
     stalled_past: WindowSize,
+
+    lowered_to: Option<WindowSize>,
     lent_past: WindowSize,
     least_window: Option<WindowSize>,
 
@@ -228,6 +232,7 @@ impl Recv {
             init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             full_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             stalled_past: 0,
+            lowered_to: None,
             lent_past: WindowSize::MAX,
             least_window: None,
             unacknowledged: Some(u64::from(DEFAULT_INITIAL_WINDOW_SIZE) + UNACKNOWLEDGED),
@@ -262,7 +267,22 @@ impl Recv {
     /// XRAY PATCH (section 23): what a new local stream's window grows by
     /// after its HEADERS.
     pub fn stream_boost(&self) -> WindowSize {
-        self.stream_boost
+        match self.is_lowered() {
+            true => 0,
+            false => self.stream_boost,
+        }
+    }
+
+    fn is_lowered(&self) -> bool {
+        self.init_window_sz < self.full_init_window_sz
+    }
+
+    pub fn open_window(&self, stream: &mut Stream) {
+        if self.is_lowered() {
+            let start = self.lent_past.min(self.full_init_window_sz);
+            stream.taken_back = i64::from(start - self.init_window_sz);
+            stream.short = self.start_window() - start;
+        }
     }
 
     /// Returns the initial receive window size
@@ -317,10 +337,8 @@ impl Recv {
         // out of `ReservedRemote`. As a result, `recv_open` reports each of them
         // as initial. Only account for the stream once.
         if is_initial {
-            if self.init_window_sz < self.full_init_window_sz {
-                let start = self.lent_past.min(self.full_init_window_sz);
-                stream.taken_back = i64::from(start - self.init_window_sz);
-                stream.short = self.full_init_window_sz - start;
+            if !counts.peer().is_local_init(frame.stream_id()) {
+                self.open_window(stream);
             }
             if frame.stream_id() > self.last_processed_id {
                 self.last_processed_id = frame.stream_id();
@@ -695,6 +713,17 @@ impl Recv {
         }
     }
 
+    /// While new streams get the lowered window, the streams that stopped fit
+    /// what is left to them in the connection's window and those that read
+    /// still have some of it.
+    fn owed_to_readers(&self) -> WindowSize {
+        if self.lowered_to.is_none() || !self.is_lowered() {
+            return 0;
+        }
+        let window = self.flow.available().as_size();
+        (LEFT_FOR_READERS.saturating_sub(window)).min(self.in_flight_data)
+    }
+
     pub fn pay_connection(&mut self, task: &mut Option<Waker>) {
         let due = self.fits_budget(self.in_flight_data);
         if self.account.is_some() && due > 0 {
@@ -911,7 +940,7 @@ impl Recv {
         let reader_waits = stream.in_flight_recv_data == 0;
         let left = stream.recv_flow.window_size();
         if stream.supply.arrived(left, reader_waits) {
-            let start = self.start_window();
+            let start = self.start_window() - stream.short;
             let account = self.account.as_ref().expect("checked above");
             stream.loan.earn_twice(start, account);
         }
@@ -966,7 +995,10 @@ impl Recv {
     }
 
     fn lent(&self) -> WindowSize {
-        self.full_init_window_sz.saturating_sub(self.lent_past)
+        match self.is_lowered() {
+            true => self.full_init_window_sz.saturating_sub(self.lent_past),
+            false => 0,
+        }
     }
 
     pub fn stalled_past(&mut self, unread: WindowSize) {
@@ -974,12 +1006,29 @@ impl Recv {
         self.due.initial_window.store(true, Relaxed);
     }
 
+    pub fn lower_windows_with_budget(&mut self, to: WindowSize) {
+        self.lowered_to = Some(to);
+        self.lent_past = to;
+        self.due.initial_window.store(true, Relaxed);
+    }
+
     /// XRAY PATCH (section 31): the INITIAL_WINDOW_SIZE to announce: a small one
     /// for new streams while the connection holds more than `stalled_past`
     /// unread, the full one again once it holds less than a quarter of that.
     fn due_initial_window(&self) -> Option<WindowSize> {
-        let account = self.account.as_ref().filter(|_| self.stalled_past > 0)?;
-        let lowered = self.init_window_sz < self.full_init_window_sz;
+        let account = self.account.as_ref()?;
+        if self.lowered_to.is_some() {
+            let window = match self.is_lowered() {
+                true if !account.is_half_spent() => self.full_init_window_sz,
+                false if account.is_over() => self.lowered_window(),
+                _ => return None,
+            };
+            return Some(window).filter(|&window| window != self.init_window_sz);
+        }
+        if self.stalled_past == 0 {
+            return None;
+        }
+        let lowered = self.is_lowered();
         if !lowered && !self.unread_past_own() && !account.is_over() {
             return None;
         }
@@ -1040,7 +1089,8 @@ impl Recv {
     }
 
     fn lowered_window(&self) -> WindowSize {
-        LOWERED_WINDOW.min(self.full_init_window_sz)
+        let lowered = self.lowered_to.unwrap_or(LOWERED_WINDOW);
+        lowered.min(self.full_init_window_sz)
     }
 
     pub fn take_initial_window(&mut self) -> Option<WindowSize> {
@@ -1054,20 +1104,22 @@ impl Recv {
         self.unacknowledged = Some(u64::from(self.flow.window_size()) + UNACKNOWLEDGED);
     }
 
-    fn give_back(
-        stream: &mut Stream,
-        account: Option<&Account>,
-        lent: WindowSize,
-    ) -> Result<(), proto::Error> {
+    fn give_back(&self, stream: &mut Stream) -> Result<(), proto::Error> {
+        let lent = self.lent();
         let mut credit = std::mem::take(&mut stream.taken_back);
-        if let Some(account) = account.filter(|_| lent > stream.short) {
+        if let Some(account) = self.account.as_ref().filter(|_| lent > stream.short) {
             stream.short = lent;
-            credit += i64::from(stream.loan.earn(account, lent)) - i64::from(lent);
+            credit -= i64::from(lent);
+            if self.lowered_to.is_none() {
+                credit += i64::from(stream.loan.earn(account, lent));
+            }
         }
         stream.taken_back = credit.min(0);
         (stream.recv_flow)
             .assign_capacity(credit.max(0) as WindowSize)
-            .map_err(proto::Error::library_go_away)
+            .map_err(proto::Error::library_go_away)?;
+        stream.recv_flow.check_short(self.window_updates);
+        Ok(())
     }
 
     fn has_enough(&self, stream: &Stream) -> bool {
@@ -1181,7 +1233,8 @@ impl Recv {
             let old_sz = self.init_window_sz;
             self.init_window_sz = target;
             let own = [self.full_init_window_sz, self.lowered_window(), 0];
-            let held = self.stalled_past > 0 && own.contains(&old_sz) && own.contains(&target);
+            let lowers = self.stalled_past > 0 || self.lowered_to.is_some();
+            let held = lowers && own.contains(&old_sz) && own.contains(&target);
             if !held {
                 self.full_init_window_sz = target;
                 self.count_waits();
@@ -1209,7 +1262,6 @@ impl Recv {
                 Ordering::Less => {
                     // We must decrease the (local) window on every open stream.
                     let dec = old_sz - target;
-                    let lent = self.lent();
                     tracing::trace!("decrementing all windows; dec={}", dec);
 
                     store.try_for_each(|mut stream| {
@@ -1221,9 +1273,8 @@ impl Recv {
                             stream.taken_back += i64::from(dec);
                         }
                         if held && stream.recv_task.is_some() {
-                            let account = self.account.as_ref();
-                            Self::give_back(&mut stream, account, lent)?;
-                            if let Some(account) = account {
+                            self.give_back(&mut stream)?;
+                            if let Some(account) = &self.account {
                                 stream.loan.ran_dry(account);
                             }
                             self.pending_window_updates.push(&mut stream);
@@ -1258,6 +1309,10 @@ impl Recv {
                     })?;
                 }
                 Ordering::Equal => (),
+            }
+            let due = self.owed_to_readers();
+            if due > 0 {
+                self.release_connection_capacity(due, &mut None);
             }
         }
 
@@ -1389,7 +1444,7 @@ impl Recv {
                     account.watch();
                 }
                 if account.is_refused() {
-                    0
+                    self.owed_to_readers()
                 } else {
                     self.fits_budget(sz)
                 }
@@ -1918,7 +1973,7 @@ impl Recv {
         task: &mut Option<Waker>,
     ) -> Poll<Option<Result<DataEvent, proto::Error>>> {
         if stream.taken_back > 0 && stream.state.is_recv_streaming() {
-            Self::give_back(stream, self.account.as_ref(), self.lent())?;
+            self.give_back(stream)?;
             self.queue_window_update(stream, task);
         }
         match stream.pending_recv.pop_front(&mut self.buffer) {

@@ -79,6 +79,7 @@ pub struct ReceiveBudget {
     most_unread: usize,
     promised: Pool,
     unread_seconds: u64,
+    own: Option<Pool>,
     silent: Mutex<Silent>,
     start: Instant,
     freed: Notify,
@@ -214,8 +215,21 @@ impl ReceiveBudget {
         unread_for: Duration,
         stream_part: usize,
     ) -> Arc<Self> {
+        Self::with_own_for_all(size, most_unread, unread_for, stream_part, None)
+    }
+
+    /// The same, but `own` bytes are all that its connections have of their own past
+    /// the budget, not 1 MiB each, and 4 MiB for streams that are read.
+    pub fn with_own_for_all(
+        size: usize,
+        most_unread: usize,
+        unread_for: Duration,
+        stream_part: usize,
+        own: Option<usize>,
+    ) -> Arc<Self> {
         Arc::new(ReceiveBudget {
             stream_part,
+            own: own.map(Pool::new),
             pool: Pool::new(size),
             unread: Pool::new(size),
             most_unread,
@@ -475,10 +489,48 @@ impl NetworkWait {
     }
 }
 
+/// What a connection lends its streams past the budget.
+#[derive(Debug)]
+struct Own {
+    budget: Arc<ReceiveBudget>,
+    lent: AtomicUsize,
+}
+
+impl Own {
+    fn left(&self, of: usize) -> usize {
+        let left = of.saturating_sub(self.lent.load(SeqCst));
+        let of_all = self.budget.own.as_ref();
+        of_all.map_or(left, |own| left.min(own.free()))
+    }
+
+    fn left_for_a_reader(&self, growth: usize) -> usize {
+        match &self.budget.own {
+            None => self
+                .left(OWN_OF_READERS)
+                .min(OWN_OF_A_READER.saturating_sub(growth)),
+            Some(own) => (own.free() / 2).saturating_sub(growth),
+        }
+    }
+
+    fn lend(&self, most: usize) -> usize {
+        let of_all = self.budget.own.as_ref();
+        let lent = of_all.map_or(most, |own| own.take(most));
+        self.lent.fetch_add(lent, SeqCst);
+        lent
+    }
+
+    fn give(&self, bytes: usize) {
+        self.lent.fetch_sub(bytes, SeqCst);
+        if let Some(own) = &self.budget.own {
+            own.give(bytes);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Account {
     budget: Arc<ReceiveBudget>,
-    own: Arc<AtomicUsize>,
+    own: Arc<Own>,
     unread: usize,
     past_share_since: u64,
     max: WindowSize,
@@ -487,9 +539,13 @@ pub(super) struct Account {
 
 impl Account {
     pub(super) fn new(budget: Arc<ReceiveBudget>) -> Self {
+        let own = Own {
+            budget: budget.clone(),
+            lent: Default::default(),
+        };
         Account {
             budget,
-            own: Default::default(),
+            own: Arc::new(own),
             unread: 0,
             past_share_since: 0,
             max: 0,
@@ -587,10 +643,6 @@ impl Account {
         let part = (self.budget.free() + self.unread) / CONNECTIONS;
         part.max(OWN).min(most as usize) as u64
     }
-
-    fn own_left(&self, of: usize) -> usize {
-        of.saturating_sub(self.own.load(SeqCst))
-    }
 }
 
 impl Drop for Account {
@@ -622,7 +674,7 @@ impl Pace {
 
 #[derive(Debug, Default)]
 pub(super) struct Loan {
-    lender: Option<Lender>,
+    lender: Option<Arc<Own>>,
     own: usize,
     shared: usize,
     promised: usize,
@@ -635,12 +687,6 @@ pub(super) struct Loan {
     waited: Duration,
     dry: Option<Dry>,
     proven: Option<bool>,
-}
-
-#[derive(Debug)]
-struct Lender {
-    budget: Arc<ReceiveBudget>,
-    own: Arc<AtomicUsize>,
 }
 
 /// The reader has read all there was.
@@ -668,7 +714,7 @@ impl Loan {
         let Some(lender) = self.lender.as_ref().filter(|_| self.own > 0) else {
             return;
         };
-        lender.own.fetch_sub(self.own, SeqCst);
+        lender.give(self.own);
         lender.budget.pool.add(self.own);
         self.speak();
         self.shared += std::mem::take(&mut self.own);
@@ -679,12 +725,9 @@ impl Loan {
 
     fn own_left(&self, account: &Account) -> usize {
         match self.proven {
-            None => account.own_left(OWN),
+            None => account.own.left(OWN),
             Some(false) => 0,
-            Some(true) => {
-                let most = OWN_OF_A_READER.saturating_sub(self.growth as usize);
-                account.own_left(OWN_OF_READERS).min(most)
-            }
+            Some(true) => account.own.left_for_a_reader(self.growth as usize),
         }
     }
 
@@ -820,7 +863,7 @@ impl Loan {
         let more = (allowed - self.growth) as usize;
         let covered = more.min(self.own + self.shared - self.growth as usize);
         let own = (more - covered).min(self.own_left(account));
-        account.own.fetch_add(own, SeqCst);
+        let own = account.own.lend(own);
         let wanted = (more - covered - own).min(account.budget.free_for_growth());
         let shared = account.budget.pool.take(wanted);
         self.borrow(account, own, shared);
@@ -851,10 +894,7 @@ impl Loan {
     fn borrow(&mut self, account: &Account, own: usize, shared: usize) {
         self.own += own;
         self.shared += shared;
-        self.lender.get_or_insert_with(|| Lender {
-            budget: account.budget.clone(),
-            own: account.own.clone(),
-        });
+        self.lender.get_or_insert_with(|| account.own.clone());
     }
 
     fn settle(&mut self, held: WindowSize) {
@@ -867,7 +907,7 @@ impl Loan {
             return;
         };
         let own = back.min(self.own);
-        lender.own.fetch_sub(own, SeqCst);
+        lender.give(own);
         lender.budget.give(back - own);
         self.own -= own;
         self.shared -= back - own;

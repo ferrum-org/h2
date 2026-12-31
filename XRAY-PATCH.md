@@ -920,6 +920,32 @@ does the same, so it must tell its probes apart and drop a lost one.
   Not for a connection whose credit is held to look like another server's
   (ferrum's `credit_as_target` holds up to half of the full window): 64 KiB
   never gets past it.
+- `client::Connection::lower_windows_with_budget(to)` (off by default): once the
+  budget is full, INITIAL_WINDOW_SIZE is `to` until half of it is free, for a client
+  whose whole memory is a few dozen MiB (an iOS extension: 512 KiB, 96 KiB when full).
+  With 512 KiB kept, 48 stopped downloads and 16 uploads held 21 MiB of unread DATA; with
+  96 KiB from the start every page over a far path was slower. It is lowered as above, but:
+  - nothing is given back at once, neither to a stream that waits nor to one opened
+    since: 416 KiB each for five idle ones was all that readers have past the budget,
+    and one that stopped after it held it. A stream that runs out of its window grows
+    as any other does. Test:
+    `streams_that_only_wait_leave_what_readers_have_to_one_that_reads`;
+  - a window that is short is credit due at once whatever the browser's rule
+    (`give_back`): a stream that had read all it got reads no more, so nothing else
+    would ever send it. Test:
+    `a_reader_that_waits_goes_on_after_its_window_is_lowered`;
+  - `Recv::stream_boost` is not sent (Firefox), and `short` counts it, so the stream has
+    it once the window is raised;
+  - past `most_unread` the connection still has 256 KiB for those that read
+    (`owed_to_readers`): what stopped takes 96 KiB at most and the rest passes. Test:
+    `a_connection_spent_to_the_last_byte_before_the_windows_are_lowered_goes_on`.
+  A connection learns that the budget is full from its next DATA, so a quiet one opens
+  its next stream with the full window.
+- `ReceiveBudget::with_own_for_all(.., own)`: what connections have past the budget (1 MiB
+  each, 4 MiB for streams that are read) is `own` bytes for all of them together, and one
+  stream gets half of what is left. With 4 MiB each, every connection opened past a full
+  budget added its own to a memory that has a limit. Test:
+  `what_connections_have_past_the_budget_is_one_for_all_of_them`.
 - While the window is lowered, DATA past a stream's window is taken up to what
   was lowered (`FlowControl::takes`): x/net takes a frame out of its window
   before it writes it, and may acknowledge the SETTINGS in between.
