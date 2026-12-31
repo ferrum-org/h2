@@ -2942,6 +2942,61 @@ async fn what_connections_have_past_the_budget_is_one_for_all_of_them() {
     assert!(each >= 2 * of_all, "{each} {of_all}");
 }
 
+fn answer_without_end(server: DuplexStream) {
+    tokio::spawn(async move {
+        let mut connection = server::handshake(server).await.unwrap();
+        while let Some(Ok((_, mut respond))) = connection.accept().await {
+            let send = respond.send_response(http::Response::new(()), false);
+            tokio::spawn(async move {
+                let mut send = send.unwrap();
+                loop {
+                    send.reserve_capacity(16 * KIB);
+                    let Some(Ok(n)) = std::future::poll_fn(|cx| send.poll_capacity(cx)).await
+                    else {
+                        return;
+                    };
+                    if send.send_data(vec![0; n].into(), false).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_that_grows_over_what_its_stream_holds_is_paid_for_as_any_other() {
+    for read in [MIB, 2 * MIB, 4 * MIB] {
+        let budget = small_budget(2 * MIB);
+        let (io, server) = tokio::io::duplex(32 * KIB);
+        answer_without_end(server);
+        let mut builder = client::Builder::new();
+        builder
+            .eager_window_updates(true)
+            .initial_window_size(FULL as u32)
+            .initial_connection_window_size(12 * MIB as u32)
+            .receive_budget(&budget);
+        let (sender, mut connection) = builder.handshake(io).await.unwrap();
+        connection.grow_receive_windows(6 * MIB as u32);
+        connection.lower_windows_with_budget(LOWERED as u32);
+        tokio::spawn(connection);
+        let mut stopped = Vec::new();
+        for _ in 0..48 {
+            let mut body = download(&sender, 0).await;
+            let mut taken = 0;
+            while taken < read {
+                let data = body.data().await.unwrap().unwrap();
+                taken += data.len();
+                body.flow_control().release_capacity(data.len()).unwrap();
+                tokio::task::yield_now().await;
+            }
+            stopped.push(body);
+        }
+        let held = held(&mut stopped);
+        assert!(held <= 18 * MIB, "{read}: {held}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn streams_that_only_wait_leave_what_readers_have_to_one_that_reads() {
     let budget = small_budget(MIB);

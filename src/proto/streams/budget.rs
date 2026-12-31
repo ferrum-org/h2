@@ -893,7 +893,11 @@ impl Loan {
             return read - back;
         }
         let more = (allowed - self.growth) as usize;
-        let covered = more.min(self.own + self.shared - self.growth as usize);
+        let past_part = match account.budget.own {
+            Some(_) => more.min((allowed as usize).saturating_sub(self.part(account))),
+            None => 0,
+        };
+        let covered = (more - past_part).min(self.own + self.shared - self.growth as usize);
         let own = (more - covered).min(self.own_left(account));
         let own = account.own.lend(own);
         let wanted = (more - covered - own).min(account.budget.free_for_growth());
@@ -914,7 +918,7 @@ impl Loan {
         }
     }
 
-    fn most_growth(&self, account: &Account) -> WindowSize {
+    fn part(&self, account: &Account) -> usize {
         let budget = &account.budget;
         let part_of = match budget.own.is_some() && budget.pool.is_lent_to_one(self.shared) {
             true => 1,
@@ -922,8 +926,13 @@ impl Loan {
         };
         let part = (budget.free_for_growth() + self.shared) / part_of;
         let promised = (budget.promised.free() + self.promised) / part_of;
-        let part = part.min(OWN + promised);
-        let most = part.max(self.growth as usize + self.own_left(account));
+        part.min(OWN + promised)
+    }
+
+    fn most_growth(&self, account: &Account) -> WindowSize {
+        let most = self
+            .part(account)
+            .max(self.growth as usize + self.own_left(account));
         most.min(self.earned as usize) as WindowSize
     }
 
@@ -942,7 +951,10 @@ impl Loan {
         let Some(lender) = self.lender.as_ref().filter(|_| back > 0) else {
             return;
         };
-        let own = back.min(self.own);
+        let own = match lender.budget.own {
+            Some(_) => back.saturating_sub(self.shared),
+            None => back.min(self.own),
+        };
         lender.give(own);
         lender.budget.give(back - own);
         self.own -= own;
