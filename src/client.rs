@@ -603,17 +603,10 @@ where
     B: Buf,
 {
     /// XRAY PATCH (section 31): the budget is full, so DATA for this connection
-    /// is paid for only as it is read, and its streams may be sent all that is
-    /// left of its window: if nobody reads them, a new stream gets nothing.
+    /// may soon be paid for only as it is read, and its streams may be sent all
+    /// that is left of its window: if nobody reads them, a new one gets nothing.
     pub fn may_run_out_of_credit(&self) -> bool {
         self.inner.may_run_out_of_credit()
-    }
-
-    /// XRAY PATCH (section 31): until the budget has room again, DATA for this
-    /// connection is paid for as it arrives: no other connection can take its
-    /// new streams, and what its streams may be sent is all that bounds it.
-    pub fn overdraw(&self) {
-        self.inner.overdraw();
     }
 
     /// Returns protocol-active streams, excluding retained closed reset entries.

@@ -529,12 +529,6 @@ where
         me.actions.recv.may_run_out_of_credit(&mut me.store)
     }
 
-    pub fn overdraw(&self) {
-        let mut me = self.inner.lock().unwrap();
-        let Actions { recv, task, .. } = &mut me.actions;
-        recv.overdraw(task);
-    }
-
     pub fn current_max_recv_streams(&self) -> usize {
         let me = self.inner.lock().unwrap();
         me.counts.max_recv_streams()
@@ -641,11 +635,9 @@ impl Inner {
         (self.store.stored()).for_each(|stream| recv.ask_taker(stream, now));
     }
 
-    pub(super) fn first_unread(&mut self, now: u64, unread_seconds: u64) -> Option<Turn> {
+    pub(super) fn first_unread(&mut self, now: u64) -> Option<Turn> {
         let recv = &self.actions.recv;
-        let unread_seconds = recv.unread_seconds(unread_seconds);
-        let turn = |stream: &Stream| Some(recv.unread(stream)?.turn(now, unread_seconds));
-        Some(self.store.find_first(turn)?.0)
+        Some(self.store.find_first(|stream| recv.turn(stream, now))?.0)
     }
 
     pub(super) fn pay_connection(&mut self) {
@@ -653,15 +645,11 @@ impl Inner {
         recv.pay_connection(task);
     }
 
-    pub(super) fn cancel_unread(&mut self, turn: Turn, now: u64, unread_seconds: u64) {
+    pub(super) fn cancel_unread(&mut self, turn: Turn, now: u64) {
         let Actions {
             recv, send, task, ..
         } = &mut self.actions;
-        let unread_seconds = recv.unread_seconds(unread_seconds);
-        let chosen = |stream: &Stream| {
-            let own = recv.unread(stream)?.turn(now, unread_seconds);
-            Some(own).filter(|&own| own == turn)
-        };
+        let chosen = |stream: &Stream| recv.turn(stream, now).filter(|&own| own == turn);
         let Some((_, stream)) = self.store.find_first(chosen) else {
             return;
         };

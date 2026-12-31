@@ -1,4 +1,4 @@
-use super::budget::{Account, Pace, Unread, UNREAD_FOR};
+use super::budget::{Account, Pace, Turn, Unread};
 use super::supply::Supply;
 use super::*;
 use crate::codec::UserError;
@@ -65,8 +65,6 @@ pub(super) struct Recv {
     stalled_past: WindowSize,
     lent_past: WindowSize,
     least_window: Option<WindowSize>,
-    overdrawn: bool,
-    refused_credit: bool,
 
     unacknowledged: Option<u64>,
 
@@ -232,8 +230,6 @@ impl Recv {
             stalled_past: 0,
             lent_past: WindowSize::MAX,
             least_window: None,
-            overdrawn: false,
-            refused_credit: false,
             unacknowledged: Some(u64::from(DEFAULT_INITIAL_WINDOW_SIZE) + UNACKNOWLEDGED),
             flow,
             in_flight_data: 0 as WindowSize,
@@ -708,8 +704,8 @@ impl Recv {
     }
 
     fn fits_budget(&self, credit: WindowSize) -> WindowSize {
-        let least = self.least_window.filter(|_| !self.overdrawn);
-        let (Some(account), Some(least)) = (&self.account, least) else {
+        let within = self.account.as_ref().filter(|account| !account.is_over());
+        let (Some(account), Some(least)) = (within, self.least_window) else {
             return credit;
         };
         let most = account.room().max(least);
@@ -726,26 +722,6 @@ impl Recv {
             stream.conn_owed = stream.conn_owed.saturating_sub(owed);
             self.release_connection_capacity(owed, task);
         }
-    }
-
-    pub fn overdraw(&mut self, task: &mut Option<Waker>) {
-        self.overdrawn = self.account.as_ref().is_some_and(Account::may_overdraw);
-        self.refused_credit = !self.overdrawn && self.is_budget_spent_twice();
-        if self.overdrawn {
-            self.pay_connection(task);
-        }
-    }
-
-    pub fn unread_seconds(&self, of_budget: u64) -> u64 {
-        if self.refused_credit && self.is_budget_spent_twice() {
-            of_budget.min(UNREAD_FOR.as_secs() + 1)
-        } else {
-            of_budget
-        }
-    }
-
-    fn is_budget_spent_twice(&self) -> bool {
-        self.account.as_ref().is_some_and(Account::is_spent_twice)
     }
 
     pub fn may_run_out_of_credit(&self, store: &mut Store) -> bool {
@@ -1042,6 +1018,12 @@ impl Recv {
         let past_share = self.account.as_ref()?.past_share_since()?;
         let since = stream.unread_since.unwrap_or(past_share);
         Some(Unread { since, held })
+    }
+
+    pub fn turn(&self, stream: &Stream, now: u64) -> Option<Turn> {
+        let unread = self.unread(stream)?;
+        let unread_seconds = self.account.as_ref()?.unread_seconds(stream.taker.as_ref());
+        Some(unread.turn(now, unread_seconds))
     }
 
     pub fn ask_taker(&self, stream: &mut Stream, now: u64) {
@@ -1406,9 +1388,7 @@ impl Recv {
                 if account.is_half_spent() {
                     account.watch();
                 }
-                let is_over = account.is_over();
-                self.overdrawn &= account.may_overdraw();
-                if is_over && !self.overdrawn {
+                if account.is_refused() {
                     0
                 } else {
                     self.fits_budget(sz)

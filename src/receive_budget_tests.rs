@@ -835,7 +835,7 @@ async fn whole_responses_nobody_reads_end_with_an_error_and_not_early() {
     assert!((1..6).contains(&cancelled), "{cancelled}");
 }
 
-async fn download(sender: &Sender, size: usize) -> RecvStream {
+async fn download(sender: &Sender, size: impl std::fmt::Display) -> RecvStream {
     let mut sender = sender.clone().ready().await.unwrap();
     let request = http::Request::builder()
         .uri(format!("https://localhost/{size}"))
@@ -850,8 +850,15 @@ fn answer_sizes(server: DuplexStream) {
         let mut connection = server::handshake(server).await.unwrap();
         while let Some(Ok((request, mut respond))) = connection.accept().await {
             let size = request.uri().path()[1..].parse().unwrap();
+            let later = request
+                .uri()
+                .query()
+                .map_or(0, |later| later.parse().unwrap());
             let send = respond.send_response(http::Response::new(()), false);
-            tokio::spawn(send_all(send.unwrap(), size, true));
+            tokio::spawn(async move {
+                tokio::time::sleep(later * SECOND).await;
+                send_all(send.unwrap(), size, true).await;
+            });
         }
     });
 }
@@ -1301,57 +1308,62 @@ async fn past_a_full_budget_only_apps_that_read_grow_and_one_that_paused_makes_r
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_connection_refused_credit_past_two_budgets_gives_up_what_was_unread_for_30_s() {
-    let budget = ReceiveBudget::with_unread_for(32 * MIB, 120 * SECOND);
+fn past_the_budget() -> Arc<ReceiveBudget> {
+    ReceiveBudget::with_stream_part(32 * MIB, 64 * MIB, 120 * SECOND, 4)
+}
+
+fn held(bodies: &mut [RecvStream]) -> usize {
     let unread = |body: &mut RecvStream| body.flow_control().used_capacity();
-    let held = |stopped: &mut Vec<RecvStream>| stopped.iter_mut().map(unread).sum::<usize>();
-    let sender = dial_wide(&budget, 2 * MIB, 128 * MIB, 4 * MIB).await;
-    let mut stopped = Vec::new();
-    for _ in 0..64 {
-        stopped.push(download(&sender, 4 * MIB).await);
-    }
-    tokio::time::sleep(2 * SECOND).await;
-    let filled = held(&mut stopped);
-    assert!(filled >= 64 * MIB, "{filled}");
-    tokio::time::sleep(50 * SECOND).await;
-    assert_eq!(held(&mut stopped), filled);
-    let mut new = download(&sender, MIB).await;
-    sender.overdraw();
-    let answer = tokio::time::timeout(4 * SECOND, is_whole(&mut new, MIB)).await;
-    assert_eq!(answer, Ok(true));
-    tokio::time::sleep(40 * SECOND).await;
-    let left = held(&mut stopped);
-    assert!(
-        left < 64 * MIB && left >= filled / 5 * 2,
-        "{left} of {filled}"
-    );
+    bodies.iter_mut().map(unread).sum()
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_overdrawn_connection_answers_past_a_full_budget() {
-    let budget = ReceiveBudget::with_unread_for(32 * MIB, 120 * SECOND);
+async fn past_all_it_may_hold_a_budget_gives_up_what_was_never_read_after_30_s() {
+    let budget = past_the_budget();
+    let sender = dial_wide(&budget, 2 * MIB, 128 * MIB, 4 * MIB).await;
+    let mut paused = App::download(&sender, 4 * MIB).await;
+    paused.relay(3 * MIB / 2, true).await;
+    let mut forgotten = Vec::new();
+    for _ in 0..64 {
+        forgotten.push(App::download(&sender, 4 * MIB).await);
+    }
+    tokio::time::sleep(100 * SECOND).await;
+    let mut resets = 0;
+    for mut app in forgotten {
+        resets += usize::from(!is_whole(&mut app.body, 4 * MIB).await);
+    }
+    assert!((1..=40).contains(&resets), "{resets} of 64");
+    while let Some(data) = paused.body.data().await {
+        let data = data.expect("a paused download");
+        (paused.body.flow_control().release_capacity(data.len())).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_open_or_new_is_answered_past_a_full_budget_until_all_it_may_hold_is_unread() {
+    let budget = past_the_budget();
     let sender = dial_narrowing(&budget, 2 * MIB, 4 * MIB).await;
+    let mut idle = download(&sender, format!("{MIB}?6")).await;
     let mut stopped = Vec::new();
-    for _ in 0..40 {
+    for _ in 0..24 {
+        stopped.push(download(&sender, 4 * MIB).await);
+    }
+    tokio::time::sleep(4 * SECOND).await;
+    let filled = held(&mut stopped);
+    assert!(filled >= 32 * MIB, "{filled}");
+    assert!(!sender.may_run_out_of_credit());
+    let mut new = download(&sender, MIB).await;
+    for body in [&mut new, &mut idle] {
+        let answer = tokio::time::timeout(2 * SECOND, is_whole(body, MIB)).await;
+        assert_eq!(answer, Ok(true));
+    }
+    for _ in 0..80 {
         stopped.push(download(&sender, 4 * MIB).await);
     }
     tokio::time::sleep(2 * SECOND).await;
     assert!(sender.may_run_out_of_credit());
-    let mut new = download(&sender, MIB).await;
-    let answer = tokio::time::timeout(10 * SECOND, is_whole(&mut new, MIB)).await;
-    assert!(answer.is_err());
-    sender.overdraw();
-    let answer = tokio::time::timeout(SECOND, is_whole(&mut new, MIB)).await;
-    assert_eq!(answer, Ok(true));
-    for _ in 0..40 {
-        sender.overdraw();
-        stopped.push(download(&sender, 4 * MIB).await);
-    }
-    tokio::time::sleep(2 * SECOND).await;
-    let unread = |body: &mut RecvStream| body.flow_control().used_capacity();
-    let held: usize = stopped.iter_mut().map(unread).sum();
-    assert!((60 * MIB..=100 * MIB).contains(&held), "{held}");
+    let held = held(&mut stopped);
+    assert!((64 * MIB..=(64 + 33) * MIB).contains(&held), "{held}");
 }
 
 #[tokio::test(start_paused = true)]

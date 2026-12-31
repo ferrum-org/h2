@@ -873,14 +873,23 @@ does the same, so it must tell its probes apart and drop a lost one.
   path (128 MiB over h2mux; with 16 MiB 16 downloads got 587 Mbit/s of 933 at 100 ms)
   holds past the budget what one of `least` would. Test:
   `a_wide_connection_narrows_as_what_nobody_reads_fills_the_budget`.
-- `client::SendRequest::overdraw()`: for a connection that may run out of credit when no
-  other can be opened. Its DATA is paid for as it arrives until the budget has room, so
-  new streams are answered at once and what nobody reads is bounded by the streams' own windows
-  and by twice the budget, whichever is less. Test: `an_overdrawn_connection_answers_past_a_full_budget`.
-  While both are spent and such a connection is refused, its streams wait 30 s and not the
-  budget's own time (`Recv::unread_seconds`): nothing else gives its new streams credit. What
-  other connections hold keeps its time, and so does the rest once there is room. Test:
-  `a_connection_refused_credit_past_two_budgets_gives_up_what_was_unread_for_30_s`.
+- `ReceiveBudget::with_stream_part(size, most_unread, ..)`: a full budget (`size` unread)
+  stops growth and starts the count for what nobody reads, but DATA is still paid for as
+  it comes until `most_unread` bytes are unread; past it a connection holding more than
+  256 KiB gets credit only for what is read. Between the two the connection's window is
+  not narrowed. With the credit refused at `size`, what one connection's stopped streams
+  held stopped all its others: 100 forgotten downloads of 4 MiB kept a live one, and a
+  tunnel idle until then, for the budget's 120 s. Asking takers which stream starves is no
+  way out: one idle for longer than between two asks took nothing, and what the server
+  has for it nobody knows. A window given before `most_unread` was reached still comes: at
+  most `most_unread` and the connections' windows are held. `with_unread_for` and `new`
+  refuse at `size` (servers, small budgets). Test:
+  `a_stream_open_or_new_is_answered_past_a_full_budget_until_all_it_may_hold_is_unread`.
+- Once `most_unread` (past `size`) is unread, a stream whose taker has taken less than
+  1 MiB in all is given up after 30 s, not the budget's own time: nothing else gives the
+  others credit. One that took more has been read and only paused: it keeps the
+  budget's time. Test:
+  `past_all_it_may_hold_a_budget_gives_up_what_was_never_read_after_30_s`.
 - When all are read and the budget is full, a new stream waits for what the
   others read: 100 downloads at 50 KB/s, each with 6 MiB granted, kept one for
   34 to 40 s. Credit belongs to the connection, so it cannot be kept for one.

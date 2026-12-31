@@ -22,8 +22,9 @@ const STREAM_PART: usize = 4;
 const NOT_FOR_GROWTH: usize = 8;
 const SHARE: usize = 256 << 10;
 const COUNTED_EVERY: usize = 64 << 10;
-pub(super) const UNREAD_FOR: Duration = Duration::from_secs(30);
+const UNREAD_FOR: Duration = Duration::from_secs(30);
 const TAKERS_ASKED_EVERY: Duration = Duration::from_secs(15);
+const NEVER_READ: u64 = 1 << 20;
 const ASKED_WHEN_FULL_EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
@@ -58,10 +59,6 @@ impl Pool {
         self.used.load(SeqCst) >= self.size
     }
 
-    fn is_spent_twice(&self) -> bool {
-        self.used.load(SeqCst) / 2 >= self.size
-    }
-
     fn give(&self, bytes: usize) -> bool {
         let used = self.used.fetch_sub(bytes, SeqCst);
         used >= self.size && used - bytes < self.size
@@ -79,6 +76,7 @@ pub struct ReceiveBudget {
     stream_part: usize,
     pool: Pool,
     unread: Pool,
+    most_unread: usize,
     promised: Pool,
     unread_seconds: u64,
     silent: Mutex<Silent>,
@@ -136,6 +134,10 @@ impl Taker {
         self.grown_at = None;
     }
 
+    fn has_never_read(&self) -> bool {
+        self.seen < Some(NEVER_READ)
+    }
+
     fn has_taken_since_growth(&mut self, window: WindowSize) -> bool {
         let taken = (self.taken)();
         taken.saturating_sub(*self.grown_at.get_or_insert(taken)) >= u64::from(window)
@@ -160,12 +162,15 @@ impl Watch<'_> {
             let wait = if budget.unread.is_full() {
                 (budget.cancel_longest_unread()).map(|turn| turn.min(ASKED_WHEN_FULL_EVERY))
             } else {
-                budget.pay_connections();
                 if !budget.unread.is_half_spent() {
+                    budget.pay_connections();
                     return;
                 }
                 Some(TAKERS_ASKED_EVERY)
             };
+            if !budget.is_spent() {
+                budget.pay_connections();
+            }
             match wait {
                 None => tokio::task::yield_now().await,
                 Some(wait) => {
@@ -197,16 +202,23 @@ impl ReceiveBudget {
 
     /// The same, but once full it resets streams unread for `unread_for`, not 30 s.
     pub fn with_unread_for(size: usize, unread_for: Duration) -> Arc<Self> {
-        Self::with_stream_part(size, unread_for, STREAM_PART)
+        Self::with_stream_part(size, size, unread_for, STREAM_PART)
     }
 
-    /// The same, and a stream may take one part of `stream_part` of what is left, not
-    /// a quarter: a small budget has few streams that need more than the others.
-    pub fn with_stream_part(size: usize, unread_for: Duration, stream_part: usize) -> Arc<Self> {
+    /// The same, but connections are refused credit only once `most_unread` bytes are
+    /// unread, and a stream may take one part of `stream_part` of what is left, not a
+    /// quarter: a small budget has few streams that need more than the others.
+    pub fn with_stream_part(
+        size: usize,
+        most_unread: usize,
+        unread_for: Duration,
+        stream_part: usize,
+    ) -> Arc<Self> {
         Arc::new(ReceiveBudget {
             stream_part,
             pool: Pool::new(size),
             unread: Pool::new(size),
+            most_unread,
             promised: Pool::new(size),
             unread_seconds: unread_for.as_secs() + 1,
             silent: Default::default(),
@@ -230,6 +242,10 @@ impl ReceiveBudget {
     fn give(&self, bytes: usize) {
         self.pool.give(bytes);
         self.freed.notify_waiters();
+    }
+
+    fn is_spent(&self) -> bool {
+        self.unread.used.load(SeqCst) >= self.most_unread
     }
 
     fn take_unread(&self, bytes: usize) {
@@ -294,10 +310,7 @@ impl ReceiveBudget {
         let now = self.second();
         let connections = self.connections();
         let first = connections.iter().filter_map(|connection| {
-            let turn = connection
-                .lock()
-                .ok()?
-                .first_unread(now, self.unread_seconds)?;
+            let turn = connection.lock().ok()?.first_unread(now)?;
             Some((turn, connection))
         });
         let Some((turn, connection)) = first.min_by_key(|first| first.0) else {
@@ -307,7 +320,7 @@ impl ReceiveBudget {
             return Some(Duration::from_secs(turn.wait));
         }
         if let Ok(mut connection) = connection.lock() {
-            connection.cancel_unread(turn, now, self.unread_seconds);
+            connection.cancel_unread(turn, now);
         }
         None
     }
@@ -535,12 +548,18 @@ impl Account {
         self.unread > SHARE && self.budget.unread.is_full()
     }
 
-    pub(super) fn may_overdraw(&self) -> bool {
-        self.is_over() && !self.budget.unread.is_spent_twice()
+    pub(super) fn is_refused(&self) -> bool {
+        self.unread > SHARE && self.budget.is_spent()
     }
 
-    pub(super) fn is_spent_twice(&self) -> bool {
-        self.budget.unread.is_spent_twice()
+    pub(super) fn unread_seconds(&self, taker: Option<&Taker>) -> u64 {
+        let budget = &self.budget;
+        let is_past_budget = budget.is_spent() && budget.most_unread > budget.unread.size;
+        if is_past_budget && taker.is_some_and(Taker::has_never_read) {
+            budget.unread_seconds.min(UNREAD_FOR.as_secs() + 1)
+        } else {
+            budget.unread_seconds
+        }
     }
 
     pub(super) fn watch(&self) {
