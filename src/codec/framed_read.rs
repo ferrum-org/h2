@@ -275,11 +275,9 @@ impl<T> FramedRead<T> {
                 buf.advance(LEN);
                 continue;
             };
-            let sum = total.size_increment() + next.size_increment();
-            if sum > crate::proto::MAX_WINDOW_SIZE {
+            if !total.merge(&next) {
                 break;
             }
-            *total = frame::WindowUpdate::new(total.stream_id(), sum);
             buf.advance(LEN);
         }
     }

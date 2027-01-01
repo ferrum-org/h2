@@ -220,6 +220,8 @@ does the same, so it must tell its probes apart and drop a lost one.
   2^31-1 ends the run. Increments add up and nothing is written between
   frames of one read, so the peer cannot tell this from frame-by-frame
   processing.
+  The sum keeps how many frames are in it and the largest of them: section 41
+  tells clients apart by the credits they sent, not by what one read added up.
 - Why: Go's x/net client sends a stream and a connection WINDOW_UPDATE for
   every ~8 KiB of response body it reads, about 214k frames per GB of an
   XHTTP h2 download, and each cost a full trip through the connection loop
@@ -1183,6 +1185,10 @@ there.
     after a lost link, unless that was lost for 5 minutes. A client that credits
     by half of what is left (this crate, hyper) gives small credit only as its
     window empties, which the quarter leaves out.
+    Each frame counts, those section 10 added up too: a server short of CPU
+    reads many at once, took their sum for one large credit, and sent a Go
+    client 2 MiB of every stopped download instead of 192 KiB. One that also
+    gave a larger credit is held at that at least.
   - Any other, and any not shown yet: half the window and a 64th, or the largest
     credit the connection has seen. A 64th is for what is on its way when the
     client compares with half.

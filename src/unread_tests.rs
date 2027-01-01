@@ -494,6 +494,26 @@ async fn credit_a_lost_link_piled_up_is_no_proof() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn credit_of_a_go_client_read_all_at_once_is_proof() {
+    let now = Instant::now();
+    let held = now + FAR..now + FAR * 20;
+    let (client, server) = link_lost(FAR, held);
+    serve(server, 64 * MIB, Some(UnreadShare::new(SHARE)));
+    let sender = XNET.connect(client).await;
+    let mut first = XNET.open(&sender).await;
+    first.read(2 * MIB).await;
+    tokio::time::sleep(SETTLED).await;
+    let mut idle = open_all(XNET, &sender, 32).await;
+    tokio::time::sleep(SETTLED).await;
+    let mut unread = first.left_unread().await;
+    for download in &mut idle {
+        unread += download.left_unread().await;
+    }
+    let most = SHARE + 33 * LEAST;
+    assert!(unread < most, "{} KiB", unread / KIB);
+}
+
+#[tokio::test(start_paused = true)]
 async fn credit_given_by_the_clock_for_minutes_is_no_proof() {
     let (client, server) = link(Duration::from_millis(40));
     let pause = Duration::from_secs(4);

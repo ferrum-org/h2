@@ -91,9 +91,10 @@ impl Credit {
         self.is_prompt = false;
     }
 
-    pub(super) fn returned(&mut self, stream: &mut Stream, credit: WindowSize) {
-        self.largest = self.largest.max(credit);
-        let is_small = credit as usize <= LEAST && credit < stream.send_flow.window_size() / 4;
+    pub(super) fn returned(&mut self, stream: &mut Stream, credit: &frame::WindowUpdate) {
+        let largest = credit.largest();
+        self.largest = self.largest.max(largest);
+        let is_small = largest as usize <= LEAST && largest < stream.send_flow.window_size() / 4;
         if self.own.is_none() || self.is_prompt || !is_small {
             return;
         }
@@ -103,17 +104,14 @@ impl Credit {
             unread.since = now;
             unread.small = 0;
         }
-        unread.small += 1;
+        unread.small += credit.merged();
         self.is_prompt = unread.small >= PROOF;
     }
 
     fn step(&self) -> usize {
         let half = self.initial / 2 + self.initial / 64;
-        if self.is_prompt {
-            LEAST
-        } else {
-            self.largest.max(half) as usize
-        }
+        let least = if self.is_prompt { LEAST } else { half as usize };
+        least.max(self.largest as usize)
     }
 
     pub(super) fn count(&self, stream: &mut Stream) {

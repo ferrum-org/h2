@@ -8,6 +8,8 @@ const SIZE_INCREMENT_MASK: u32 = 1 << 31;
 pub struct WindowUpdate {
     stream_id: StreamId,
     size_increment: u32,
+    largest: u32,
+    merged: u32,
 }
 
 impl WindowUpdate {
@@ -15,7 +17,28 @@ impl WindowUpdate {
         WindowUpdate {
             stream_id,
             size_increment,
+            largest: size_increment,
+            merged: 1,
         }
+    }
+
+    pub(crate) fn merge(&mut self, next: &WindowUpdate) -> bool {
+        let sum = self.size_increment + next.size_increment;
+        if sum > crate::proto::MAX_WINDOW_SIZE {
+            return false;
+        }
+        self.size_increment = sum;
+        self.largest = self.largest.max(next.largest);
+        self.merged += next.merged;
+        true
+    }
+
+    pub(crate) fn largest(&self) -> u32 {
+        self.largest
+    }
+
+    pub(crate) fn merged(&self) -> u32 {
+        self.merged
     }
 
     pub fn stream_id(&self) -> StreamId {
@@ -41,10 +64,7 @@ impl WindowUpdate {
             return Err(Error::InvalidWindowUpdateValue);
         }
 
-        Ok(WindowUpdate {
-            stream_id: head.stream_id(),
-            size_increment,
-        })
+        Ok(WindowUpdate::new(head.stream_id(), size_increment))
     }
 
     pub fn encode<B: BufMut>(&self, dst: &mut B) {
