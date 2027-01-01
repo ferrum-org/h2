@@ -277,6 +277,30 @@ async fn downloads_stopped_beside_a_fast_one_are_sent_no_more_than_a_step() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn downloads_left_before_the_first_credit_are_sent_no_more_than_half_a_window() {
+    let (client, server) = link(FAR);
+    serve(server, 64 * MIB, Some(UnreadShare::new(SHARE)));
+    let sender = CHROMIUM.connect(client).await;
+    let mut idle = open_all(CHROMIUM, &sender, 32).await;
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let mut unread = 0;
+    for download in &mut idle {
+        unread += download.left_unread().await;
+    }
+    let most = SHARE + 32 * (CHROMIUM.window / 2 + CHROMIUM.window / 64);
+    assert!(unread < most, "{} KiB", unread / KIB);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_download_through_nginx_never_stands() {
+    let (client, server) = link(Duration::from_millis(40));
+    serve(server, 2048 * MIB, Some(UnreadShare::new(SHARE)));
+    let sender = NGINX.connect(client).await;
+    let mut download = NGINX.open(&sender).await;
+    download.read(1600 * MIB).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_download_that_is_read_never_stands() {
     let halves = [512 * KIB, 6 * MIB, 32 * MIB, 64 * MIB].map(|window| Credit {
         window,
@@ -310,9 +334,17 @@ async fn downloads_are_as_fast_as_without_the_share() {
                     let (client, server) = link(Duration::from_millis(round_trip));
                     serve(server, 256 * MIB, is_held.then(|| UnreadShare::new(SHARE)));
                     let sender = credit.connect(client).await;
-                    let downloads = open_all(credit, &sender, live).await;
                     let start = Instant::now();
-                    all(downloads, |_| 128 * MIB / live).await;
+                    let mut reads = Vec::new();
+                    for _ in 0..live {
+                        let sender = sender.clone();
+                        reads.push(tokio::spawn(async move {
+                            credit.open(&sender).await.read(128 * MIB / live).await;
+                        }));
+                    }
+                    for read in reads {
+                        read.await.unwrap();
+                    }
                     took.push(start.elapsed().as_millis());
                 }
                 if took[1] > took[0] * 5 / 4 {

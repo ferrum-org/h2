@@ -1173,8 +1173,9 @@ there.
   stream is sent DATA while it has less unread than the share has left, as a
   switch divides a shared buffer among its ports: one stream gets its whole
   window, 4 get 4 MiB of 20 each, 16 get 1.2.
-- A stream is never held below the step its client returns credit by. The step is
-  not guessed: there are two kinds of client, told apart on each connection.
+- A stream is not held below the step its client returns credit by, as long as
+  that step is no more than half the window. The step is not guessed: there are
+  two kinds of client, told apart on each connection.
   - One that credits as it reads (x/net, 8 to 16 KiB at a time): shown by 64
     credits to one stream within 20 s, each no more than 192 KiB and less than a
     quarter of the window the stream has left. Its streams are held at 192 KiB
@@ -1195,7 +1196,12 @@ there.
   | h2, hyper | by half of the window left | half the window |
   | nginx (`grpc_pass`) | on arrival, by 1.5 GiB | its window |
 
-- Until a connection's first credit windows alone hold.
+- Until a connection's first credit a client is held as one not shown yet, unless
+  its initial window is more than half the share: then windows alone hold. nginx
+  gives its first credit after three quarters of 2 GiB, which half a window would
+  not let it reach.
+- A client with a window of up to half the share that credits by more than half of
+  it, and has given no credit yet, stands once the share is spent. None is known.
 - Known limit: a client that returns credit by 3 MiB cannot be told a stopped
   stream from a read one before that. Those it stopped keep up to a step each, 12
   to 20 fit in 50 MB. Holding them to less stops streams that are read.

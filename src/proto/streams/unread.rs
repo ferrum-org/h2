@@ -70,7 +70,7 @@ pub(super) struct Credit {
     own: Option<Arc<UnreadShare>>,
     initial: WindowSize,
     set_at: Instant,
-    largest: Option<WindowSize>,
+    largest: WindowSize,
     is_prompt: bool,
 }
 
@@ -80,7 +80,7 @@ impl Credit {
             own: config.unread_size.map(UnreadShare::new),
             initial: config.remote_init_window_sz,
             set_at: Instant::now(),
-            largest: None,
+            largest: 0,
             is_prompt: false,
         }
     }
@@ -92,7 +92,7 @@ impl Credit {
     }
 
     pub(super) fn returned(&mut self, stream: &mut Stream, credit: WindowSize) {
-        self.largest = self.largest.max(Some(credit));
+        self.largest = self.largest.max(credit);
         let is_small = credit as usize <= LEAST && credit < stream.send_flow.window_size() / 4;
         if self.own.is_none() || self.is_prompt || !is_small {
             return;
@@ -107,10 +107,13 @@ impl Credit {
         self.is_prompt = unread.small >= PROOF;
     }
 
-    fn step(&self) -> Option<usize> {
+    fn step(&self) -> usize {
         let half = self.initial / 2 + self.initial / 64;
-        let step = self.largest?.max(half) as usize;
-        Some(if self.is_prompt { LEAST } else { step })
+        if self.is_prompt {
+            LEAST
+        } else {
+            self.largest.max(half) as usize
+        }
     }
 
     pub(super) fn count(&self, stream: &mut Stream) {
@@ -136,11 +139,14 @@ impl Credit {
 
     pub(super) fn window(&self, stream: &Stream) -> WindowSize {
         let window = stream.send_flow.window_size();
-        let (Some(held), Some(step)) = (&stream.unread.held, self.step()) else {
+        let Some(held) = &stream.unread.held else {
             return window;
         };
+        if self.largest == 0 && self.initial as usize > held.share.size / 2 {
+            return window;
+        }
         let free = held.share.size.saturating_sub(held.share.held());
-        let limit = free.max(step) as i64;
+        let limit = free.max(self.step()) as i64;
         let room = limit - stream.send_flow.unread_of(self.initial);
         room.clamp(0, i64::from(window)) as WindowSize
     }
