@@ -590,11 +590,7 @@ impl Account {
     }
 
     pub(super) fn connection_max(&self) -> WindowSize {
-        let part_of = match self.budget.own {
-            Some(_) => 1,
-            None => self.budget.stream_part,
-        };
-        let promised = self.budget.promised.free() / part_of;
+        let promised = self.budget.promised.free() / self.budget.stream_part;
         (OWN + promised).min(self.max as usize) as WindowSize
     }
 
