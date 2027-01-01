@@ -3,7 +3,7 @@ use super::*;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
@@ -32,6 +32,15 @@ const ASKED_WHEN_FULL_EVERY: Duration = Duration::from_secs(2);
 struct Pool {
     size: usize,
     used: AtomicUsize,
+    shared: OnceLock<Shared>,
+}
+
+struct Shared(Box<dyn Fn(usize) -> usize + std::marker::Send + Sync>);
+
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Shared")
+    }
 }
 
 impl Pool {
@@ -39,7 +48,13 @@ impl Pool {
         Pool {
             size,
             used: AtomicUsize::new(0),
+            shared: OnceLock::new(),
         }
+    }
+
+    fn size_with(&self, used: usize) -> usize {
+        let of_all = self.shared.get();
+        of_all.map_or(self.size, |Shared(left)| left(used).min(self.size))
     }
 
     fn take(&self, most: usize) -> usize {
@@ -53,20 +68,24 @@ impl Pool {
     }
 
     fn is_half_spent(&self) -> bool {
-        self.used.load(SeqCst) >= self.size / 2
+        let used = self.used.load(SeqCst);
+        used >= self.size_with(used) / 2
     }
 
     fn is_full(&self) -> bool {
-        self.used.load(SeqCst) >= self.size
+        let used = self.used.load(SeqCst);
+        used >= self.size_with(used)
     }
 
     fn give(&self, bytes: usize) -> bool {
         let used = self.used.fetch_sub(bytes, SeqCst);
-        used >= self.size && used - bytes < self.size
+        let size = self.size_with(used - bytes);
+        used >= size && used - bytes < size
     }
 
     fn free(&self) -> usize {
-        self.size.saturating_sub(self.used.load(SeqCst))
+        let used = self.used.load(SeqCst);
+        self.size_with(used).saturating_sub(used)
     }
 }
 
@@ -247,6 +266,12 @@ impl ReceiveBudget {
         })
     }
 
+    /// Memory for unread data shared with others than its connections: `left` is told
+    /// what these hold unread each time that is counted, and says how much they may.
+    pub fn share_unread(&self, left: impl Fn(usize) -> usize + std::marker::Send + Sync + 'static) {
+        let _ = self.unread.shared.set(Shared(Box::new(left)));
+    }
+
     /// The bytes no stream holds or may be sent.
     pub fn free(&self) -> usize {
         self.pool.free()
@@ -262,7 +287,10 @@ impl ReceiveBudget {
     }
 
     fn is_spent(&self) -> bool {
-        self.unread.used.load(SeqCst) >= self.most_unread
+        match self.unread.shared.get() {
+            Some(_) => self.unread.is_full(),
+            None => self.unread.used.load(SeqCst) >= self.most_unread,
+        }
     }
 
     fn take_unread(&self, bytes: usize) {

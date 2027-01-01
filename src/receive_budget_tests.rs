@@ -7,7 +7,7 @@ use crate::{
 };
 
 use bytes::Bytes;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -2929,6 +2929,37 @@ async fn what_connections_have_past_the_budget_is_one_for_all_of_them() {
     let of_all = held_by_those_who_read_and_stopped(Some(MIB)).await;
     assert!(of_all <= 6 * FULL + MIB, "{of_all}");
     assert!(each >= 2 * of_all, "{each} {of_all}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_others_hold_leaves_less_to_streams_nobody_reads() {
+    let budget = small_budget(MIB);
+    let [told, beside] = [(); 2].map(|()| Arc::new(AtomicUsize::new(0)));
+    let (tells, others) = (told.clone(), beside.clone());
+    budget.share_unread(move |held| {
+        tells.store(held, Ordering::SeqCst);
+        8 * MIB - others.load(Ordering::SeqCst)
+    });
+    let mut stopped = fill(&budget).await;
+    tokio::time::sleep(200 * SECOND).await;
+    let alone = held(&mut stopped);
+    assert!((6 * MIB..8 * MIB).contains(&alone), "{alone}");
+    assert!(told.load(Ordering::SeqCst).abs_diff(alone) < MIB);
+    beside.store(4 * MIB, Ordering::SeqCst);
+    let new = dial_lowering(BrowserCredit::Chrome, &budget).await;
+    assert!(
+        is_whole(
+            &mut download(&new, format!("0/0/{}", 2 * MIB)).await,
+            2 * MIB
+        )
+        .await
+    );
+    tokio::time::sleep(20 * SECOND).await;
+    let beside_others = held(&mut stopped);
+    assert!(
+        (2 * MIB..4 * MIB).contains(&beside_others),
+        "{beside_others}"
+    );
 }
 
 fn answer_without_end(server: DuplexStream) {
