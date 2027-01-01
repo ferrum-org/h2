@@ -2704,10 +2704,10 @@ async fn lowering(credit: BrowserCredit, budget: &Arc<ReceiveBudget>, io: Duplex
     let mut builder = with_browser_receive(receive, client::Builder::new);
     builder
         .initial_window_size(window as u32)
-        .initial_connection_window_size(12 * MIB as u32)
+        .initial_connection_window_size(8 * MIB as u32)
         .receive_budget(budget);
     let (sender, mut connection) = builder.handshake(io).await.unwrap();
-    connection.grow_receive_windows(6 * MIB as u32);
+    connection.grow_receive_windows(4 * MIB as u32);
     connection.lower_windows_with_budget(LOWERED as u32);
     tokio::spawn(connection);
     sender
@@ -2848,17 +2848,6 @@ async fn many_that_hold_a_lowered_window_lower_it_and_those_that_wait_do_not_cou
         tokio::time::sleep(SECOND).await;
     }
     assert!(held(&mut late[2..]) <= LOWERED);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_download_alone_may_take_nearly_all_of_a_small_budget_and_two_do_not() {
-    for (streams, least, most) in [(1, 11 * MIB / 2, 6 * MIB), (2, 4 * MIB, 8 * MIB)] {
-        let budget = small_budget(2 * MIB);
-        let sender = dial_lowering_far(BrowserCredit::Chrome, &budget, 3 * ROUND_TRIP).await;
-        let mut stopped = read_and_stopped(&sender, streams, 32 * MIB).await;
-        let held = held(&mut stopped);
-        assert!((least..=most).contains(&held), "{streams}: {}", held / KIB);
-    }
 }
 
 #[tokio::test(start_paused = true)]

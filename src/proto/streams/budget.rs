@@ -52,10 +52,6 @@ impl Pool {
         self.used.fetch_add(bytes, SeqCst);
     }
 
-    fn is_lent_to_one(&self, bytes: usize) -> bool {
-        self.used.load(SeqCst) == bytes
-    }
-
     fn is_half_spent(&self) -> bool {
         self.used.load(SeqCst) >= self.size / 2
     }
@@ -225,8 +221,7 @@ impl ReceiveBudget {
     }
 
     /// The same, but `own` bytes are all that its connections have of their own past
-    /// the budget, not 1 MiB each, and 4 MiB for streams that are read. A stream that
-    /// has all that is lent may take the rest.
+    /// the budget, not 1 MiB each, and 4 MiB for streams that are read.
     pub fn with_own_for_all(
         size: usize,
         most_unread: usize,
@@ -920,12 +915,8 @@ impl Loan {
 
     fn part(&self, account: &Account) -> usize {
         let budget = &account.budget;
-        let part_of = match budget.own.is_some() && budget.pool.is_lent_to_one(self.shared) {
-            true => 1,
-            false => budget.stream_part,
-        };
-        let part = (budget.free_for_growth() + self.shared) / part_of;
-        let promised = (budget.promised.free() + self.promised) / part_of;
+        let part = (budget.free_for_growth() + self.shared) / budget.stream_part;
+        let promised = (budget.promised.free() + self.promised) / budget.stream_part;
         part.min(OWN + promised)
     }
 
