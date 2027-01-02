@@ -450,8 +450,8 @@ impl Send {
             .recv_connection_window_update(frame.size_increment(), store, counts)
     }
 
-    pub fn credit_returned(&mut self, size: WindowSize, stream: &mut store::Ptr) {
-        self.prioritize.credit_returned(size, stream);
+    pub fn credit_returned(&mut self, credit: &frame::WindowUpdate, stream: &mut store::Ptr) {
+        self.prioritize.credit_returned(credit, stream);
     }
 
     pub fn recv_stream_window_update<B>(

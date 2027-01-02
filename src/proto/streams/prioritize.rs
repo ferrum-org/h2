@@ -116,8 +116,12 @@ impl Prioritize {
         self.credit.set_initial(size);
     }
 
-    pub(super) fn credit_returned(&mut self, size: WindowSize, stream: &mut store::Ptr) {
-        self.credit.returned(stream, size);
+    pub(super) fn credit_returned(
+        &mut self,
+        credit: &frame::WindowUpdate,
+        stream: &mut store::Ptr,
+    ) {
+        self.credit.returned(stream, credit);
     }
 
     pub(crate) fn max_buffer_size(&self) -> usize {

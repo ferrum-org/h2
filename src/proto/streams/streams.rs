@@ -979,8 +979,7 @@ impl Inner {
                     return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
                 }
 
-                let credit = frame.size_increment();
-                self.actions.send.credit_returned(credit, &mut stream);
+                self.actions.send.credit_returned(&frame, &mut stream);
                 let res = self
                     .actions
                     .send
