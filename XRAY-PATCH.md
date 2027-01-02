@@ -960,13 +960,8 @@ does the same, so it must tell its probes apart and drop a lost one.
   With 4 MiB each, every connection opened past a full
   budget added its own to a memory that has a limit. Test:
   `what_connections_have_past_the_budget_is_one_for_all_of_them`.
-- `ReceiveBudget::share_unread(left)`: the memory for unread data is shared with others
-  than h2's connections, ferrum's HTTP/3 ones on iOS. `left` is told what h2 holds unread each
-  time that is counted, and returns how much it may; `size` stays the most. All that goes by a full
-  or half full budget follows: resets, credit, lowered windows. Nothing wakes h2 when the
-  others take memory: a budget more than half full looks every 15 s, a full one every 2 s,
-  any other at its next DATA. Test:
-  `what_others_hold_leaves_less_to_streams_nobody_reads`.
+- `ReceiveBudget::unread()` is what its streams hold unread: ferrum's HTTP/3
+  connections on iOS have that much less memory for theirs.
 - While the window is lowered, DATA past a stream's window is taken up to what
   was lowered (`FlowControl::takes`): x/net takes a frame out of its window
   before it writes it, and may acknowledge the SETTINGS in between.
